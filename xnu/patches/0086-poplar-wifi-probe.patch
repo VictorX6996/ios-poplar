@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7383 @@
+@@ -0,0 +1,7397 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -180,6 +180,7 @@ new file mode 100644
 +void sweet_poplar_wifi_probe(void);
 +extern bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
 +extern bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
++extern bool poplar_rpm_mss_proxy_votes(void);
 +
 +/*
 + * Verified Base Addresses from Poplar Device Tree (dtb/live.dtb)
@@ -2643,6 +2644,19 @@ new file mode 100644
 +	}
 +
 +	printf("WIFI PROBE: [4.5] Gate: wlan_stage4_5_load=1 ACTIVE.\n");
++
++	int mss_proxy = 0;
++	(void)PE_parse_boot_argn("wlan_mss_proxy", &mss_proxy, sizeof(mss_proxy));
++	if (mss_proxy == 1) {
++		if (!poplar_rpm_mss_proxy_votes()) {
++			printf("WIFI PROBE: [D8-H] RPM proxy vote failed; skipping MBA boot.\n");
++			return;
++		}
++		printf("WIFI PROBE: [D8-H] All four RPM proxy votes acknowledged before MBA boot.\n");
++	} else {
++		printf("WIFI PROBE: [D8-H] Proxy votes disabled (wlan_mss_proxy=0).\n");
++	}
++
 +	printf("WIFI PROBE: [4.5] Streaming mba.mbn from stock UFS 'modem' partition (offset 0x%llx, %u B) to pil_mba_region@94100000...\n",
 +	    (unsigned long long)s_mba_part_off, s_mba_size);
 +
@@ -7524,3 +7538,104 @@ new file mode 100644
 +	printf("=======================================================\n\n");
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
+--- a/bsd/dev/sweet_poplar_touch.c
++++ b/bsd/dev/sweet_poplar_touch.c
+@@ -30,6 +30,7 @@
+ void sweet_poplar_touch_init(void);
+ bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
+ bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
++bool poplar_rpm_mss_proxy_votes(void);
+ 
+ /*
+  * =========================================================================
+@@ -368,6 +369,89 @@
+ 	rpm_release();
+ 	printf("SWEET RPM: L%u %u uV: %s\n", ldo, uv, acked && !err ? "ok" : "FAILED");
+ 	return acked && !err;
++}
++
++bool
++poplar_rpm_mss_proxy_votes(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t resource, id, size;
++		uint32_t kvps[9];
++	} votes[] = {
++		/* pil_mss_make_proxy_votes() enables MX before the Q6 proxy votes. */
++		{ "MX", 0x786d7772u, 0u, 24u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u } },
++		{ "XO", 0x306b6c63u, 0u, 12u, { 0x62616e45u, 4u, 1u } },
++		/* QDSS is a rate clock: Android RPM handoff rounds INT_MAX Hz up to kHz. */
++		{ "QDSS", 0x306b6c63u, 1u, 12u, { 0x54415453u, 4u, (0x7fffffffu + 999u) / 1000u } },
++		{ "CX", 0x78637772u, 0u, 36u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u,
++		    0x0000616du, 4u, 100u } },
++	};
++
++	rpm_acquire();
++	if (!poplar_rpm_open()) {
++		rpm_release();
++		return false;
++	}
++
++	for (unsigned v = 0; v < sizeof(votes) / sizeof(votes[0]); v++) {
++		uint32_t id = ++rpm.msg_id;
++		uint32_t size = votes[v].size;
++		uint32_t w[20] = {
++			CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
++			0x00716572u, 20u + size, id, 0u, votes[v].resource, votes[v].id, size,
++		};
++		memcpy(w + 11, votes[v].kvps, size);
++		rpm.resp_ready = false;
++		if (!rpm_send(w, 44u + size)) {
++			printf("SWEET RPM: MSS proxy %s: send failed\n", votes[v].name);
++			rpm_release();
++			return false;
++		}
++
++		bool acked = false, error = false;
++		for (unsigned t = 0; t < 1000 && !acked; t++) {
++			while (rpm_rx_one()) {
++				if (!rpm.resp_ready) {
++					continue;
++				}
++				rpm.resp_ready = false;
++				if (rpm.resp_len < 8u) {
++					continue;
++				}
++				uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
++				for (uint32_t i = 2; bytes >= 8u;) {
++					uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
++					if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
++						break;
++					}
++					if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
++						acked = true;
++					} else if (type == 0x00727265u) {
++						error = true;
++					}
++					uint32_t span = 8u + ((len + 3u) & ~3u);
++					i += span / 4u;
++					bytes -= span;
++				}
++				if (acked) {
++					break;
++				}
++				error = false;
++			}
++			if (!acked) {
++				delay(1000);
++			}
++		}
++		printf("SWEET RPM: MSS proxy %s: %s\n", votes[v].name,
++		    !acked ? "no matching ACK" : error ? "RPM rejected" : "ACK");
++		if (!acked || error) {
++			rpm_release();
++			return false;
++		}
++	}
++	rpm_release();
++	return true;
+ }
+ 
+ bool

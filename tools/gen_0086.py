@@ -9,6 +9,110 @@ Includes:
   - Sub-Phase 4.3: In-kernel sweet_ufs_read_part() and VFAT directory auditor.
 """
 
+from difflib import unified_diff
+from pathlib import Path
+
+
+def mss_proxy_diff():
+    path = "bsd/dev/sweet_poplar_touch.c"
+    baseline = Path("xnu/patches/0085-poplar-touch-synaptics-rmi4-qup.patch").read_text(encoding="utf-8")
+    _, added = baseline.split(f"+++ b/{path}\n", 1)
+    old = "".join(line[1:] for line in added.splitlines(keepends=True) if line.startswith("+"))
+    declaration = "bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);\n"
+    anchor = "bool\npoplar_rpm_clka(unsigned clk_id, uint32_t enable)\n"
+    assert old.count(declaration) == old.count(anchor) == 1
+    vote_code = r"""bool
+poplar_rpm_mss_proxy_votes(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t resource, id, size;
+		uint32_t kvps[9];
+	} votes[] = {
+		/* pil_mss_make_proxy_votes() enables MX before the Q6 proxy votes. */
+		{ "MX", 0x786d7772u, 0u, 24u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u } },
+		{ "XO", 0x306b6c63u, 0u, 12u, { 0x62616e45u, 4u, 1u } },
+		/* QDSS is a rate clock: Android RPM handoff rounds INT_MAX Hz up to kHz. */
+		{ "QDSS", 0x306b6c63u, 1u, 12u, { 0x54415453u, 4u, (0x7fffffffu + 999u) / 1000u } },
+		{ "CX", 0x78637772u, 0u, 36u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u,
+		    0x0000616du, 4u, 100u } },
+	};
+
+	rpm_acquire();
+	if (!poplar_rpm_open()) {
+		rpm_release();
+		return false;
+	}
+
+	for (unsigned v = 0; v < sizeof(votes) / sizeof(votes[0]); v++) {
+		uint32_t id = ++rpm.msg_id;
+		uint32_t size = votes[v].size;
+		uint32_t w[20] = {
+			CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
+			0x00716572u, 20u + size, id, 0u, votes[v].resource, votes[v].id, size,
+		};
+		memcpy(w + 11, votes[v].kvps, size);
+		rpm.resp_ready = false;
+		if (!rpm_send(w, 44u + size)) {
+			printf("SWEET RPM: MSS proxy %s: send failed\n", votes[v].name);
+			rpm_release();
+			return false;
+		}
+
+		bool acked = false, error = false;
+		for (unsigned t = 0; t < 1000 && !acked; t++) {
+			while (rpm_rx_one()) {
+				if (!rpm.resp_ready) {
+					continue;
+				}
+				rpm.resp_ready = false;
+				if (rpm.resp_len < 8u) {
+					continue;
+				}
+				uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
+				for (uint32_t i = 2; bytes >= 8u;) {
+					uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
+					if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
+						break;
+					}
+					if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
+						acked = true;
+					} else if (type == 0x00727265u) {
+						error = true;
+					}
+					uint32_t span = 8u + ((len + 3u) & ~3u);
+					i += span / 4u;
+					bytes -= span;
+				}
+				if (acked) {
+					break;
+				}
+				error = false;
+			}
+			if (!acked) {
+				delay(1000);
+			}
+		}
+		printf("SWEET RPM: MSS proxy %s: %s\n", votes[v].name,
+		    !acked ? "no matching ACK" : error ? "RPM rejected" : "ACK");
+		if (!acked || error) {
+			rpm_release();
+			return false;
+		}
+	}
+	rpm_release();
+	return true;
+}
+
+"""
+    new = old.replace(declaration, declaration + "bool poplar_rpm_mss_proxy_votes(void);\n", 1)
+    new = new.replace(anchor, vote_code + anchor, 1)
+    return f"diff --git a/{path} b/{path}\n" + "".join(
+        unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                     fromfile=f"a/{path}", tofile=f"b/{path}")
+    )
+
+
 def generate_patch():
     c_source = open("scratch/sweet_poplar_wifi_probe.c", "r", encoding="utf-8").read().strip()
     c_lines = c_source.split("\n")
@@ -160,7 +264,7 @@ new file mode 100644
 
     file_diff = "\n".join("+" + line for line in c_lines) + "\n"
 
-    full_patch = header + file_diff
+    full_patch = header + file_diff + mss_proxy_diff()
     with open("xnu/patches/0086-poplar-wifi-probe.patch", "w", encoding="utf-8", newline="\n") as f:
         f.write(full_patch)
     print(f"Generated xnu/patches/0086-poplar-wifi-probe.patch ({len(full_patch)} bytes, {num_lines} lines of C source).")

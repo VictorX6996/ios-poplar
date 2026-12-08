@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7397 @@
+@@ -0,0 +1,7423 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3910,6 +3910,9 @@ new file mode 100644
 +	uint32_t    qrtr_lookup_other_count;
 +	uint32_t    qrtr_new_server_rx_count;
 +	uint32_t    qrtr_del_client_count;
++	bool        qrtr_resume_endpoint;
++	uint32_t    qrtr_resume_attempts;
++	uint32_t    qrtr_resume_failures;
 +
 +	/* RMTFS open client handles */
 +	uint32_t    rmtfs_caller_id[8];
@@ -6661,8 +6664,23 @@ new file mode 100644
 +	}
 +	const uint8_t *body = pkt + 32u;
 +
-+	if (confirm_rx != 0u) {
-+		s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_RESUME_TX, dst_node, dst_port, 0u, 0u);
++	if (type == QRTR_TYPE_DATA && confirm_rx != 0u) {
++		uint8_t resume[20] = {0};
++		s5b_wr_le32(resume + 0, QRTR_TYPE_RESUME_TX);
++		s5b_wr_le32(resume + 4, dst_node);
++		s5b_wr_le32(resume + 8, dst_port);
++		uint32_t tx_src_port = s5b.qrtr_resume_endpoint ? dst_port : QRTR_PORT_CTRL;
++		uint32_t tx_dst_port = s5b.qrtr_resume_endpoint ? src_port : QRTR_PORT_CTRL;
++		s5b.qrtr_resume_attempts++;
++		s5b.qrtr_ctrl_tx_count++;
++		bool sent = s5b_ipcrtr_send(QRTR_TYPE_RESUME_TX, tx_src_port, src_node,
++		    tx_dst_port, resume, sizeof(resume));
++		if (!sent) {
++			s5b.qrtr_resume_failures++;
++		}
++		printf("WIFI PROBE: [5B.3] QRTR confirm_rx=%u data %u:%x -> %u:%x; RESUME_TX %u:%x -> %u:%x %s\n",
++		    confirm_rx, src_node, src_port, dst_node, dst_port, QRTR_NODE_APPS,
++		    tx_src_port, src_node, tx_dst_port, sent ? "sent" : "failed");
 +	}
 +
 +	if (dst_port == QRTR_PORT_CTRL || type != QRTR_TYPE_DATA) {
@@ -7252,6 +7270,11 @@ new file mode 100644
 +	}
 +
 +	memset(&s5b, 0, sizeof(s5b));
++	int resume_endpoint = 1;
++	(void)PE_parse_boot_argn("wlan_qrtr_resume_endpoint", &resume_endpoint, sizeof(resume_endpoint));
++	s5b.qrtr_resume_endpoint = resume_endpoint != 0;
++	printf("WIFI PROBE: [5B] QRTR RESUME_TX route: %s\n",
++	    s5b.qrtr_resume_endpoint ? "endpoint ports" : "control ports");
 +	printf("WIFI PROBE: [5B] Gate: wlan_stage5b_wlfw=1 ACTIVE (wlanmdsp=%u B, /IMAGE/ entries=%u) [Experiment D8-G].\n",
 +	    s_fw_wlanmdsp.size, s_img_dir_cnt);
 +
@@ -7347,6 +7370,9 @@ new file mode 100644
 +		delay(1000);
 +	}
 +
++	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
++	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
++	    s5b.qrtr_resume_failures);
 +	if (!s5b.wlfw_up) {
 +		printf("WIFI PROBE: [5B.4] NOTICE: WLFW (0x45) did not arrive within 25000 ms (hello=%d notif=%d wlan_pd=%d st=0x%x).\n\n",
 +		    s5b.hello_recvd ? 1 : 0, s5b.servreg_notif_up ? 1 : 0, s5b.wlan_pd_started ? 1 : 0, s5b.wlan_pd_state);

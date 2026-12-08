@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7423 @@
+@@ -0,0 +1,7488 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4398,6 +4398,63 @@ new file mode 100644
 +}
 +
 +static void
++s5b_dump_smem_log_tail(const char *checkpoint)
++{
++	const uint32_t map_size = 0xc1000u;
++	const uint32_t index_entry = 0xd0u + 78u * 16u;
++	const uint32_t events_entry = 0xd0u + 79u * 16u;
++	enum { RECORD_COUNT = 2000, TAIL_COUNT = 32, WORDS = 5 };
++	uint32_t records[TAIL_COUNT][WORDS];
++
++	if (!s_smem_base_va) {
++		s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, map_size);
++	}
++	vm_offset_t va = s_smem_base_va;
++	if (!va || probe_rd32(va, 0u) == 0x54525024u || probe_rd32(va, 0xc0u) != 1u ||
++	    probe_rd32(va, index_entry) == 0u || probe_rd32(va, events_entry) == 0u) {
++		printf("WIFI PROBE: [5B] SMEM event tail %s: global log unavailable\n", checkpoint);
++		return;
++	}
++
++	uint32_t index_off = probe_rd32(va, index_entry + 4u);
++	uint32_t events_off = probe_rd32(va, events_entry + 4u);
++	const uint32_t ring_bytes = RECORD_COUNT * WORDS * sizeof(uint32_t);
++	if ((index_off & 3u) || (events_off & 3u) ||
++	    index_off > map_size - sizeof(uint32_t) || events_off > map_size - ring_bytes ||
++	    probe_rd32(va, index_entry + 8u) < sizeof(uint32_t) ||
++	    probe_rd32(va, events_entry + 8u) != ring_bytes ||
++	    (probe_rd32(va, index_entry + 12u) & ~3u) ||
++	    (probe_rd32(va, events_entry + 12u) & ~3u)) {
++		printf("WIFI PROBE: [5B] SMEM event tail %s: invalid global log layout\n", checkpoint);
++		return;
++	}
++
++	/* Sony's SMEM index points to the next slot to write. */
++	uint32_t next = probe_rd32(va, index_off);
++	if (next >= RECORD_COUNT) {
++		printf("WIFI PROBE: [5B] SMEM event tail %s: invalid next=%u\n", checkpoint, next);
++		return;
++	}
++	uint32_t first = (next + RECORD_COUNT - TAIL_COUNT) % RECORD_COUNT;
++	for (unsigned i = 0; i < TAIL_COUNT; i++) {
++		uint32_t slot = (first + i) % RECORD_COUNT;
++		for (unsigned w = 0; w < WORDS; w++) {
++			records[i][w] = probe_rd32(va, events_off + (slot * WORDS + w) * 4u);
++		}
++	}
++	uint32_t next_after = probe_rd32(va, index_off);
++	printf("WIFI PROBE: [5B] SMEM event tail %s: next=%u next_after=%u slots=%u%s\n",
++	    checkpoint, next, next_after, TAIL_COUNT, next == next_after ? "" : " (writer advanced)");
++	for (unsigned i = 0; i < TAIL_COUNT; i++) {
++		if (records[i][0] != 0u) {
++			printf("WIFI PROBE: [5B] SMEM event %s slot=%u id=%08x tick=%08x data=%08x %08x %08x\n",
++			    checkpoint, (first + i) % RECORD_COUNT, records[i][0], records[i][1],
++			    records[i][2], records[i][3], records[i][4]);
++		}
++	}
++}
++
++static void
 +s5b_dump_mpss_crash_reason(void)
 +{
 +	if (s5b.mpss_err_fatal_dumped) {
@@ -4408,6 +4465,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
++	s5b_dump_smem_log_tail("ERR-FATAL");
 +
 +	if (s_rmb_va) {
 +		probe_dump_rmb_regs("5B-CRASH", s_rmb_va);
@@ -5788,6 +5846,7 @@ new file mode 100644
 +{
 +	uint8_t resp[96];
 +	uint32_t roff = 0u;
++	bool dump_smem_tail = false;
 +
 +	if (msg_id == 0x0001u) { /* OPEN_REQ */
 +		uint16_t plen = 0u;
@@ -5884,6 +5943,9 @@ new file mode 100644
 +						}
 +						sweet_dcache_clean_poc(s_rmtfs_va + phys_off, (size_t)bytes);
 +						s5b.rmtfs_read_count++;
++						if (rw_err == 0 && s5b.rmtfs_read_count == 3u) {
++							dump_smem_tail = true;
++						}
 +						s5b.last_rmtfs_ms = s5b.current_ms;
 +						printf("WIFI PROBE: [5B.3] RMTFS READ '%s' sec=%u+%u -> err=%d\n",
 +						    part, sec_addr, nsec, rw_err);
@@ -5911,6 +5973,9 @@ new file mode 100644
 +
 +	s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_RMTFS,
 +	    src_node, src_port, resp, (uint16_t)roff);
++	if (dump_smem_tail) {
++		s5b_dump_smem_log_tail("RMTFS-read-3");
++	}
 +}
 +
 +static void

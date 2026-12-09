@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7784 @@
+@@ -0,0 +1,7774 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -6692,11 +6692,6 @@ new file mode 100644
 +					printf("WIFI PROBE: [5B.3] *** wlan_pd state is ONLINE (0x1fffffff)! ***\n");
 +				} else if (curr_st == 0x7fffffffu) {
 +					printf("WIFI PROBE: [5B.3] wlan_pd state is UNINIT (0x7fffffff)\n");
-+					if (s5b.servreg_restart_stage == 0u) {
-+						s5b.servreg_restart_stage = 1u;
-+						printf("WIFI PROBE: [5B.3] [Experiment D8-G] Triggering SERVREG RESTART_PD stage 1 for 'msm/modem/wlan_pd'...\n");
-+						s5b_servreg_restart_pd(src_node, src_port, "msm/modem/wlan_pd", false);
-+					}
 +				}
 +			} else if (txn == s5b.servreg_root_pd_txn) {
 +				s5b.root_pd_registered = true;
@@ -7700,7 +7695,7 @@ new file mode 100644
 +			    s5b.qrtr_ctrl_rx_count, s5b.qrtr_ctrl_tx_count, s5b.qrtr_hello_count,
 +			    s5b.qrtr_lookup_count, s5b.qrtr_lookup_tftp_count, s5b.qrtr_lookup_other_count,
 +			    s5b.qrtr_new_server_rx_count, s5b.qrtr_del_client_count);
-+			/* Experiment D8-G: Poll wlan_pd state via REGISTER_LISTENER if UNINIT & ensure RESTART_PD sent */
++			/* Poll wlan_pd state via REGISTER_LISTENER if UNINIT. */
 +			if (s5b.servreg_notif_up && s5b.wlan_pd_state == 0x7fffffffu &&
 +			    (ms % 2000u) == 0u) {
 +				if (!captured_pre_poll) {
@@ -7711,11 +7706,6 @@ new file mode 100644
 +				}
 +				s5b_servreg_register_listener(s5b.servreg_notif_node, s5b.servreg_notif_port,
 +				    "msm/modem/wlan_pd", &s5b.servreg_wlan_pd_txn);
-+				if (s5b.servreg_restart_stage == 0u) {
-+					s5b.servreg_restart_stage = 1u;
-+					printf("WIFI PROBE: [5B.3] [Experiment D8-G] Heartbeat triggering SERVREG RESTART_PD stage 1 for 'msm/modem/wlan_pd'...\n");
-+					s5b_servreg_restart_pd(s5b.servreg_notif_node, s5b.servreg_notif_port, "msm/modem/wlan_pd", false);
-+				}
 +			}
 +
 +			/* Experiment D8-C: Re-advertise TFTP & core servers during early boot (2s, 4s) */

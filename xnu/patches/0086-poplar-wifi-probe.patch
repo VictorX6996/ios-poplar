@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7724 @@
+@@ -0,0 +1,7776 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3701,6 +3701,10 @@ new file mode 100644
 +#define QRTR_LOCAL_PORT_TFTP_1      8u
 +#define QRTR_LOCAL_PORT_TFTP_SESS0  16u
 +#define QRTR_LOCAL_PORT_WLFW_CLNT   32u
++#define QRTR_LOCAL_PORT_DIAG_CTRL   40u
++#define QRTR_LOCAL_PORT_DIAG_DATA   41u
++#define QRTR_LOCAL_PORT_DIAG_DCI    42u
++#define QRTR_SVC_DIAG               0x1001u
 +
 +#define QMI_MSG_REQUEST             0u
 +#define QMI_MSG_RESPONSE            2u
@@ -4486,7 +4490,15 @@ new file mode 100644
 +			found = found && !(off & 3u) && off < map_size && size <= map_size - off;
 +		}
 +		if (!found) {
-+			printf("WIFI PROBE: [5B] SMD DIAG %s table=%u unavailable\n", checkpoint, tables[t]);
++			uint32_t entry = 0xd0u + tables[t] * 16u;
++			if (s_smem_base_va && probe_rd32(s_smem_base_va, 0xc0u) == 1u) {
++				printf("WIFI PROBE: [5B] SMD DIAG %s table=%u unavailable global alloc=%u off=0x%x size=%u flags=0x%x\n",
++				    checkpoint, tables[t], probe_rd32(s_smem_base_va, entry),
++				    probe_rd32(s_smem_base_va, entry + 4u), probe_rd32(s_smem_base_va, entry + 8u),
++				    probe_rd32(s_smem_base_va, entry + 12u));
++			} else {
++				printf("WIFI PROBE: [5B] SMD DIAG %s table=%u unavailable global heap invalid\n", checkpoint, tables[t]);
++			}
 +			continue;
 +		}
 +		uint32_t count = size / 32u;
@@ -5776,6 +5788,9 @@ new file mode 100644
 +static void
 +s5b_advertise_apps_servers(uint32_t dst_node)
 +{
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
 +	/* Advertise pd-mapper (0x40), rmtfs (0x0e), and tqftpserv (0x1000) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, (1u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, 1u,              QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_0);
@@ -7038,6 +7053,10 @@ new file mode 100644
 +			} else if (svc == QRTR_SVC_RMTFS) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
 +				    resp_inst, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++			} else if (svc == QRTR_SVC_DIAG) {
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
 +			} else {
 +				s5b.qrtr_lookup_other_count++;
 +				printf("WIFI PROBE: [5B.3]   -> Unhandled LOOKUP: svc=0x%04x inst=%u from %u:%u\n",
@@ -7053,6 +7072,39 @@ new file mode 100644
 +		} else {
 +			printf("WIFI PROBE: [5B.3] IPCRTR CTRL cmd=%u type=%u src=%u:%u dst=%u:%u sz=%u\n",
 +			    cmd, type, src_node, src_port, dst_node, dst_port, size);
++		}
++		return;
++	}
++
++	if (dst_port == QRTR_LOCAL_PORT_DIAG_CTRL || dst_port == QRTR_LOCAL_PORT_DIAG_DATA ||
++	    dst_port == QRTR_LOCAL_PORT_DIAG_DCI) {
++		static uint32_t captured[3];
++		static uint32_t feature_node, feature_port;
++		static bool feature_sent;
++		unsigned channel = dst_port - QRTR_LOCAL_PORT_DIAG_CTRL;
++		printf("WIFI PROBE: [5B] IPC DIAG RX port=%u from=%u:%u size=%u\n", dst_port, src_node, src_port, size);
++		uint32_t n = size < 4096u - captured[channel] ? size : 4096u - captured[channel];
++		for (uint32_t off = 0u; off < n; off += 16u) {
++			char line[49];
++			uint32_t count = n - off < 16u ? n - off : 16u;
++			for (uint32_t i = 0u; i < count; i++) snprintf(line + i * 3u, sizeof(line) - i * 3u, "%02x ", body[off + i]);
++			line[count * 3u] = '\0';
++			printf("WIFI PROBE: [5B] IPC DIAG port=%u offset=%u hex=%s\n", dst_port, off, line);
++		}
++		captured[channel] += n;
++		if (dst_port == QRTR_LOCAL_PORT_DIAG_CTRL &&
++		    (!feature_sent || feature_node != src_node || feature_port != src_port)) {
++			uint8_t feature[14] = { 0 };
++			s5b_wr_le32(feature, 8u);
++			s5b_wr_le32(feature + 4u, 6u);
++			s5b_wr_le32(feature + 8u, 2u);
++			feature[12] = 1u;
++			feature[13] = 0x20u;
++			bool sent = s5b_ipcrtr_send(QRTR_TYPE_DATA, dst_port, src_node, src_port, feature, sizeof(feature));
++			feature_sent = sent;
++			feature_node = src_node;
++			feature_port = src_port;
++			printf("WIFI PROBE: [5B] IPC DIAG feature mask sent=%d to=%u:%u\n", sent ? 1 : 0, src_node, src_port);
 +		}
 +		return;
 +	}

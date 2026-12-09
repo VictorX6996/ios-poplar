@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7488 @@
+@@ -0,0 +1,7494 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4398,13 +4398,14 @@ new file mode 100644
 +}
 +
 +static void
-+s5b_dump_smem_log_tail(const char *checkpoint)
++s5b_dump_smem_log_tail(const char *checkpoint, unsigned slots)
 +{
 +	const uint32_t map_size = 0xc1000u;
 +	const uint32_t index_entry = 0xd0u + 78u * 16u;
 +	const uint32_t events_entry = 0xd0u + 79u * 16u;
-+	enum { RECORD_COUNT = 2000, TAIL_COUNT = 32, WORDS = 5 };
-+	uint32_t records[TAIL_COUNT][WORDS];
++	enum { RECORD_COUNT = 2000, MAX_TAIL = 128, WORDS = 5 };
++	uint32_t records[MAX_TAIL][WORDS];
++	slots = slots < MAX_TAIL ? slots : MAX_TAIL;
 +
 +	if (!s_smem_base_va) {
 +		s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, map_size);
@@ -4435,8 +4436,8 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B] SMEM event tail %s: invalid next=%u\n", checkpoint, next);
 +		return;
 +	}
-+	uint32_t first = (next + RECORD_COUNT - TAIL_COUNT) % RECORD_COUNT;
-+	for (unsigned i = 0; i < TAIL_COUNT; i++) {
++	uint32_t first = (next + RECORD_COUNT - slots) % RECORD_COUNT;
++	for (unsigned i = 0; i < slots; i++) {
 +		uint32_t slot = (first + i) % RECORD_COUNT;
 +		for (unsigned w = 0; w < WORDS; w++) {
 +			records[i][w] = probe_rd32(va, events_off + (slot * WORDS + w) * 4u);
@@ -4444,8 +4445,8 @@ new file mode 100644
 +	}
 +	uint32_t next_after = probe_rd32(va, index_off);
 +	printf("WIFI PROBE: [5B] SMEM event tail %s: next=%u next_after=%u slots=%u%s\n",
-+	    checkpoint, next, next_after, TAIL_COUNT, next == next_after ? "" : " (writer advanced)");
-+	for (unsigned i = 0; i < TAIL_COUNT; i++) {
++	    checkpoint, next, next_after, slots, next == next_after ? "" : " (writer advanced)");
++	for (unsigned i = 0; i < slots; i++) {
 +		if (records[i][0] != 0u) {
 +			printf("WIFI PROBE: [5B] SMEM event %s slot=%u id=%08x tick=%08x data=%08x %08x %08x\n",
 +			    checkpoint, (first + i) % RECORD_COUNT, records[i][0], records[i][1],
@@ -4465,7 +4466,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
-+	s5b_dump_smem_log_tail("ERR-FATAL");
++	s5b_dump_smem_log_tail("ERR-FATAL", 32u);
 +
 +	if (s_rmb_va) {
 +		probe_dump_rmb_regs("5B-CRASH", s_rmb_va);
@@ -5974,7 +5975,7 @@ new file mode 100644
 +	s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_RMTFS,
 +	    src_node, src_port, resp, (uint16_t)roff);
 +	if (dump_smem_tail) {
-+		s5b_dump_smem_log_tail("RMTFS-read-3");
++		s5b_dump_smem_log_tail("RMTFS-read-3", 32u);
 +	}
 +}
 +
@@ -7388,6 +7389,7 @@ new file mode 100644
 +	}
 +
 +	/* Pump IPCRTR up to 25 seconds for PD/TFTP/RMTFS traffic & WLFW (0x45) server arrival */
++	bool captured_pre_poll = false;
 +	printf("WIFI PROBE: [5B.3] Pumping IPCRTR up to 25000 ms for MPSS services & wlan_pd...\n");
 +	for (unsigned ms = 0u; ms < 25000u; ms++) {
 +		s5b.current_ms = ms;
@@ -7418,6 +7420,10 @@ new file mode 100644
 +			/* Experiment D8-G: Poll wlan_pd state via REGISTER_LISTENER if UNINIT & ensure RESTART_PD sent */
 +			if (s5b.servreg_notif_up && s5b.wlan_pd_state == 0x7fffffffu &&
 +			    (ms % 2000u) == 0u) {
++				if (!captured_pre_poll) {
++					captured_pre_poll = true;
++					s5b_dump_smem_log_tail("before-SERVREG-poll", 128u);
++				}
 +				s5b_servreg_register_listener(s5b.servreg_notif_node, s5b.servreg_notif_port,
 +				    "msm/modem/wlan_pd", &s5b.servreg_wlan_pd_txn);
 +				if (s5b.servreg_restart_stage == 0u) {

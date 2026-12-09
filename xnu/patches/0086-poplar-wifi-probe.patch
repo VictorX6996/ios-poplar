@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7494 @@
+@@ -0,0 +1,7503 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -5890,6 +5890,8 @@ new file mode 100644
 +		if (req_sz <= POPLAR_RMTFS_CARVEOUT_SIZE) {
 +			uint8_t addr_le[8];
 +			s5b_wr_le64(addr_le, POPLAR_RMTFS_CARVEOUT_PA);
++			printf("WIFI PROBE: [5B.3] RMTFS shared buffer: base=0x%llx size=0x%llx\n",
++			    POPLAR_RMTFS_CARVEOUT_PA, POPLAR_RMTFS_CARVEOUT_SIZE);
 +			roff = s5b_qmi_put_result(resp, roff, 0u, 0u);
 +			roff = s5b_qmi_put_tlv(resp, roff, 0x10u, 8u, addr_le);
 +		} else {
@@ -5915,11 +5917,18 @@ new file mode 100644
 +						uint32_t sec_addr = s5b_rd_le32(ev + 0);
 +						uint32_t phys_raw = s5b_rd_le32(ev + 4);
 +						uint32_t nsec     = s5b_rd_le32(ev + 8);
-+						uint32_t phys_off = (phys_raw >= (uint32_t)POPLAR_RMTFS_CARVEOUT_PA) ?
++						bool absolute = phys_raw >= (uint32_t)POPLAR_RMTFS_CARVEOUT_PA;
++						uint32_t phys_off = absolute ?
 +						    (phys_raw - (uint32_t)POPLAR_RMTFS_CARVEOUT_PA) : phys_raw;
 +						uint64_t bytes    = (uint64_t)nsec * 512ULL;
-+						if (phys_off > POPLAR_RMTFS_CARVEOUT_SIZE ||
-+						    bytes > POPLAR_RMTFS_CARVEOUT_SIZE - phys_off) {
++						bool in_range = phys_off <= POPLAR_RMTFS_CARVEOUT_SIZE &&
++						    bytes <= POPLAR_RMTFS_CARVEOUT_SIZE - phys_off;
++						printf("WIFI PROBE: [5B.3] RMTFS IOVEC txn=%u cid=%u entry=%u/%u part=%s sec=%u+%u raw=0x%08x mode=%s off=0x%08x dst=0x%llx len=0x%llx range=%s\n",
++						    txn, cid, e + 1u, nent, part, sec_addr, nsec, phys_raw,
++						    absolute ? "absolute" : "relative", phys_off,
++						    POPLAR_RMTFS_CARVEOUT_PA + phys_off, (unsigned long long)bytes,
++						    in_range ? "ok" : "invalid");
++						if (!in_range) {
 +							rw_err = EINVAL;
 +							break;
 +						}
@@ -5948,8 +5957,8 @@ new file mode 100644
 +							dump_smem_tail = true;
 +						}
 +						s5b.last_rmtfs_ms = s5b.current_ms;
-+						printf("WIFI PROBE: [5B.3] RMTFS READ '%s' sec=%u+%u -> err=%d\n",
-+						    part, sec_addr, nsec, rw_err);
++						printf("WIFI PROBE: [5B.3] RMTFS READ '%s' sec=%u+%u -> err=%d copied=0x%x\n",
++						    part, sec_addr, nsec, rw_err, done);
 +						if (rw_err != 0) {
 +							break;
 +						}

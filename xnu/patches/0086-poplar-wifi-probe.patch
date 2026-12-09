@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7776 @@
+@@ -0,0 +1,7785 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -5642,6 +5642,15 @@ new file mode 100644
 +		s5b_fifo_advance_rx(frame_len);
 +		if (p1 == s5b.ipcrtr_rcid && left == 0u) {
 +			uint32_t plen = s5b.rx_pkt_active ? s5b.rx_pkt_len : 0u;
++			uint32_t depth = (s5b.rxq_head + IPCRTR_RXQ_SLOTS - s5b.rxq_tail) % IPCRTR_RXQ_SLOTS;
++			uint32_t next = (s5b.rxq_head + 1u) % IPCRTR_RXQ_SLOTS;
++			uint32_t type = plen >= 32u ? s5b_rd_le32(s_5b_rx_pkt_buf + 4) : 0u;
++			uint32_t port = plen >= 32u ? s5b_rd_le32(s_5b_rx_pkt_buf + 28) : 0u;
++			uint32_t service = plen >= 44u && type == QRTR_TYPE_NEW_SERVER ? s5b_rd_le32(s_5b_rx_pkt_buf + 36) : 0u;
++			const char *outcome = !plen ? "drop-reassembly" : !s5b.in_intent_wait ? "dispatch" :
++			    next == s5b.rxq_tail ? "drop-full" : plen > sizeof(s5b.rxq[0].data) ? "drop-size" : "queue";
++			printf("WIFI PROBE: [5B] IPCRTR frame len=%u type=%u service=0x%x dst_port=%u depth=%u wait=%u outcome=%s\n",
++			    plen, type, service, port, depth, s5b.in_intent_wait ? 1u : 0u, outcome);
 +			s5b.rx_pkt_active = false;
 +			s5b.rx_pkt_len = 0u;
 +			if (s5b.glink_reuse) {

@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7668 @@
+@@ -0,0 +1,7724 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4464,6 +4464,53 @@ new file mode 100644
 +}
 +
 +static void
++s5b_trace_smd_diag(const char *checkpoint)
++{
++	static const uint16_t tables[] = { 13u, 266u };
++	const uint32_t map_size = 0xc1000u;
++	if (!s_smem_base_va) s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, map_size);
++	for (unsigned t = 0u; t < 2u; t++) {
++		uint32_t off = 0u, size = 0u;
++		vm_offset_t va = s5b.part_va;
++		const char *where = "p[07]";
++		bool found = s5b_smem_get_item(tables[t], &off, &size);
++		found = found && !(off & 3u) && off < s_smem_p07_sz && size <= s_smem_p07_sz - off;
++		if (!found && s_smem_base_va && probe_rd32(s_smem_base_va, 0xc0u) == 1u &&
++		    probe_rd32(s_smem_base_va, 0u) != 0x54525024u) {
++			uint32_t entry = 0xd0u + tables[t] * 16u;
++			va = s_smem_base_va;
++			where = "global";
++			found = probe_rd32(va, entry) != 0u && !(probe_rd32(va, entry + 12u) & ~3u);
++			off = probe_rd32(va, entry + 4u);
++			size = probe_rd32(va, entry + 8u);
++			found = found && !(off & 3u) && off < map_size && size <= map_size - off;
++		}
++		if (!found) {
++			printf("WIFI PROBE: [5B] SMD DIAG %s table=%u unavailable\n", checkpoint, tables[t]);
++			continue;
++		}
++		uint32_t count = size / 32u;
++		if (count > 64u) count = 64u;
++		uint32_t matches = 0u;
++		for (uint32_t i = 0u; i < count; i++) {
++			uint32_t pos = off + i * 32u;
++			char name[21] = { 0 };
++			for (unsigned w = 0u; w < 5u; w++) {
++				uint32_t value = probe_rd32(va, pos + w * 4u);
++				for (unsigned b = 0u; b < 4u; b++) name[w * 4u + b] = (char)(value >> (8u * b));
++			}
++			if (strncmp(name, "DIAG", 4u) != 0) continue;
++			matches++;
++			printf("WIFI PROBE: [5B] SMD DIAG %s %s table=%u slot=%u name='%s' cid=%u type=0x%x refs=%u\n",
++			    checkpoint, where, tables[t], i, name, probe_rd32(va, pos + 20u),
++			    probe_rd32(va, pos + 24u), probe_rd32(va, pos + 28u));
++		}
++		printf("WIFI PROBE: [5B] SMD DIAG %s %s table=%u size=%u entries=%u matches=%u\n",
++		    checkpoint, where, tables[t], size, count, matches);
++	}
++}
++
++static void
 +s5b_dump_smem_log_tail(const char *checkpoint, unsigned slots)
 +{
 +	const uint32_t map_size = 0xc1000u;
@@ -4533,6 +4580,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	s5b_dump_smem_log_tail("ERR-FATAL", 32u);
++	s5b_trace_smd_diag("ERR-FATAL");
 +	s5b_log_mpss_reason("ERR-FATAL");
 +
 +	if (s_rmb_va) {
@@ -6915,6 +6963,11 @@ new file mode 100644
 +	if (dst_port == QRTR_PORT_CTRL || type != QRTR_TYPE_DATA) {
 +		s5b.qrtr_ctrl_rx_count++;
 +		uint32_t cmd = (size >= 4u) ? s5b_rd_le32(body + 0) : type;
++		if ((cmd == QRTR_TYPE_NEW_SERVER || cmd == QRTR_TYPE_DEL_SERVER ||
++		    cmd == QRTR_TYPE_NEW_LOOKUP) && size >= 12u && s5b_rd_le32(body + 4u) == 0x1001u) {
++			printf("WIFI PROBE: [5B] IPC ROUTER DIAG service=0x1001 cmd=%u instance=0x%x from=%u:%u size=%u\n",
++			    cmd, s5b_rd_le32(body + 8u), src_node, src_port, size);
++		}
 +		if (cmd == QRTR_TYPE_HELLO) {
 +			s5b.qrtr_hello_count++;
 +			if (!s5b.hello_recvd || s5b.mpss_node_id != src_node) {
@@ -7550,6 +7603,7 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B] ABORT: SMEM GLINK setup failed.\n\n");
 +		return;
 +	}
++	s5b_trace_smd_diag("GLINK-ready");
 +
 +	/* Pump IPCRTR up to 25 seconds for PD/TFTP/RMTFS traffic & WLFW (0x45) server arrival */
 +	bool captured_pre_poll = false;
@@ -7562,6 +7616,7 @@ new file mode 100644
 +		}
 +		if ((ms % 2000u) == 0u && ms > 0u) {
 +			if (s5b.mpss_err_fatal_dumped && (ms == 18000u || ms == 22000u)) {
++				s5b_trace_smd_diag("post-fatal");
 +				s5b_log_mpss_reason("post-fatal retry");
 +				printf("WIFI PROBE: [5B] SSCTL failure reason response received=%d\n",
 +				    s5b.ssctl_sfr_recvd ? 1 : 0);
@@ -7591,6 +7646,7 @@ new file mode 100644
 +				if (!captured_pre_poll) {
 +					captured_pre_poll = true;
 +					s5b_dump_smem_log_tail("before-SERVREG-poll", 128u);
++					s5b_trace_smd_diag("before-SERVREG-poll");
 +					s5b_log_mpss_reason("before-SERVREG-poll");
 +				}
 +				s5b_servreg_register_listener(s5b.servreg_notif_node, s5b.servreg_notif_port,

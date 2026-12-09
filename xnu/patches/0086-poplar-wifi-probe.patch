@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7537 @@
+@@ -0,0 +1,7668 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -316,6 +316,9 @@ new file mode 100644
 +#define GLINK_LCID_IPCRTR           1u
 +#define GLINK_LCID_SSM_RTR          2u
 +#define GLINK_LCID_SSR              3u
++#define GLINK_LCID_DIAG_FIRST       4u
++#define GLINK_DIAG_INTENT_SIZE      4096u
++#define GLINK_DIAG_CAPTURE_BYTES    4096u /* per channel */
 +
 +/* Qualcomm SMD RPM Resource & Key Constants */
 +#define QCOM_SMD_RPM_LDOA           0x616f646cu   /* "ldoa" in little-endian */
@@ -3823,6 +3826,13 @@ new file mode 100644
 +	bool        intents_seeded;
 +	uint32_t    ipcrtr_rcid;
 +	uint32_t    next_liid;
++	struct {
++		uint16_t remote_id;
++		bool open_sent;
++		bool open_acked;
++		uint32_t captured;
++		uint32_t packets;
++	} diag[2];
 +	struct glink_rem_intent rem_intents[MPSS_MAX_REM_INTENTS];
 +	uint32_t    rx_pkt_len;
 +	bool        rx_pkt_active;
@@ -4186,23 +4196,59 @@ new file mode 100644
 +}
 +
 +static void
-+s5b_log_mpss_reason(const char *checkpoint)
++s5b_log_mpss_item(const char *checkpoint, const char *heap, uint16_t item,
++    vm_offset_t va, uint32_t off, uint32_t size)
 +{
-+	uint32_t off = 0u, size = 0u;
-+	if (!s5b_smem_get_item(421u, &off, &size)) {
-+		printf("WIFI PROBE: [5B] MSS reason %s: item 421 unavailable in p[07]\n", checkpoint);
-+		return;
-+	}
 +	char reason[256] = { 0 };
 +	uint32_t limit = size < sizeof(reason) - 1u ? size : (uint32_t)sizeof(reason) - 1u;
 +	for (uint32_t i = 0u; i < limit; i++) {
-+		uint32_t word = s5b_part_rd32(off + (i & ~3u));
++		uint32_t word = probe_rd32(va, off + (i & ~3u));
 +		char ch = (char)(word >> ((i & 3u) * 8u));
 +		if (ch == '\0') break;
 +		reason[i] = (ch >= 32 && ch <= 126) ? ch : '.';
 +	}
-+	printf("WIFI PROBE: [5B] MSS reason %s: p[07] item 421 size=%u text='%s'\n",
-+	    checkpoint, size, reason);
++	if (item == 408u && strncmp(reason, "ERR", 3u) != 0) {
++		printf("WIFI PROBE: [5B] MSS reason %s: %s item 408 has no ERR header (size=%u)\n",
++		    checkpoint, heap, size);
++		return;
++	}
++	printf("WIFI PROBE: [5B] MSS reason %s: %s item %u size=%u text='%s'\n",
++	    checkpoint, heap, item, size, reason);
++}
++
++static void
++s5b_log_mpss_reason(const char *checkpoint)
++{
++	static const uint16_t items[] = { 408u, 421u };
++	const uint32_t map_size = 0xc1000u;
++	if (!s_smem_base_va) {
++		s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, map_size);
++	}
++	vm_offset_t va = s_smem_base_va;
++	bool global = va && probe_rd32(va, 0xc0u) == 1u && probe_rd32(va, 0u) != 0x54525024u;
++	for (unsigned i = 0u; i < sizeof(items) / sizeof(items[0]); i++) {
++		uint16_t item = items[i];
++		uint32_t off, size;
++		if (s5b_smem_get_item(item, &off, &size) && !(off & 3u) &&
++		    off <= s_smem_p07_sz && size <= s_smem_p07_sz - off) {
++			s5b_log_mpss_item(checkpoint, "p[07]", item, s5b.part_va, off, size);
++		} else {
++			printf("WIFI PROBE: [5B] MSS reason %s: p[07] item %u unavailable\n", checkpoint, item);
++		}
++		uint32_t entry = 0xd0u + item * 16u;
++		if (!global || !probe_rd32(va, entry)) {
++			printf("WIFI PROBE: [5B] MSS reason %s: global item %u unavailable\n", checkpoint, item);
++			continue;
++		}
++		off = probe_rd32(va, entry + 4u);
++		size = probe_rd32(va, entry + 8u);
++		if ((off & 3u) || off < 0x20d0u || off >= map_size || size > map_size - off ||
++		    (probe_rd32(va, entry + 12u) & ~3u)) {
++			printf("WIFI PROBE: [5B] MSS reason %s: global item %u invalid layout\n", checkpoint, item);
++			continue;
++		}
++		s5b_log_mpss_item(checkpoint, "global", item, va, off, size);
++	}
 +}
 +
 +static bool
@@ -5116,6 +5162,43 @@ new file mode 100644
 +	s5b_glink_seed_channel_intents(GLINK_LCID_IPCRTR, count, sz);
 +}
 +
++static const char *const s5b_diag_names[] = { "DIAG_CTRL", "DIAG_DATA" };
++
++static int
++s5b_diag_channel(uint16_t remote_id)
++{
++	for (unsigned i = 0u; i < sizeof(s5b_diag_names) / sizeof(s5b_diag_names[0]); i++) {
++		if (remote_id != 0u && remote_id == s5b.diag[i].remote_id) return (int)i;
++	}
++	return -1;
++}
++
++static void
++s5b_diag_capture(unsigned channel, uint16_t cmd, uint32_t intent, uint32_t chunk, uint32_t left)
++{
++	static const char hex[] = "0123456789abcdef";
++	uint32_t remaining = GLINK_DIAG_CAPTURE_BYTES - s5b.diag[channel].captured;
++	uint32_t captured = chunk < remaining ? chunk : remaining;
++	if (captured == 0u) return;
++	printf("WIFI PROBE: [5B] MPSS DIAG %s fragment: cmd=%u intent=%u chunk=%u left=%u captured=%u\n",
++	    s5b_diag_names[channel], cmd, intent, chunk, left, captured);
++	for (uint32_t off = 0u; off < captured; ) {
++		uint8_t bytes[32];
++		char line[sizeof(bytes) * 2u + 1u];
++		uint32_t len = captured - off;
++		if (len > sizeof(bytes)) len = sizeof(bytes);
++		s5b_fifo_peek_bytes(16u + off, bytes, len);
++		for (uint32_t i = 0u; i < len; i++) {
++			line[2u * i] = hex[bytes[i] >> 4];
++			line[2u * i + 1u] = hex[bytes[i] & 15u];
++		}
++		line[2u * len] = '\0';
++		printf("WIFI PROBE: [5B] MPSS DIAG %s hex +%u %s\n", s5b_diag_names[channel], off, line);
++		off += len;
++	}
++	s5b.diag[channel].captured += captured;
++}
++
 +static void s5b_ipcrtr_rx_packet(const uint8_t *pkt, uint32_t len);
 +static bool s5b_glink_rx_step(void);
 +
@@ -5226,6 +5309,13 @@ new file mode 100644
 +		cname[clen] = '\0';
 +		s5b_fifo_advance_rx(frame_len);
 +		(void)s5b_glink_send_cmd(GLINK_CMD_OPEN_ACK, p1, 0u);
++		for (unsigned i = 0u; i < sizeof(s5b_diag_names) / sizeof(s5b_diag_names[0]); i++) {
++			if (strcmp(cname, s5b_diag_names[i]) != 0) continue;
++			s5b.diag[i].remote_id = p1;
++			if (!s5b.diag[i].open_sent) {
++				s5b.diag[i].open_sent = s5b_glink_send_open(GLINK_LCID_DIAG_FIRST + i, s5b_diag_names[i]);
++			}
++		}
 +		if (strcmp(cname, "IPCRTR") == 0) {
 +			s5b.ipcrtr_rcid = p1;
 +			s5b.ipcrtr_rem_open = true;
@@ -5279,6 +5369,18 @@ new file mode 100644
 +				s5b.intents_seeded = true;
 +				s5b_glink_seed_intents(8u, 8192u);
 +			}
++			for (unsigned i = 0u; i < sizeof(s5b_diag_names) / sizeof(s5b_diag_names[0]); i++) {
++				if (!s5b.diag[i].open_sent) {
++					s5b.diag[i].open_sent = s5b_glink_send_open(GLINK_LCID_DIAG_FIRST + i, s5b_diag_names[i]);
++				}
++			}
++		} else if (p1 >= GLINK_LCID_DIAG_FIRST && p1 < GLINK_LCID_DIAG_FIRST + 2u) {
++			unsigned i = p1 - GLINK_LCID_DIAG_FIRST;
++			if (!s5b.diag[i].open_acked) {
++				s5b.diag[i].open_acked = true;
++				printf("WIFI PROBE: [5B] MPSS DIAG %s open acknowledged\n", s5b_diag_names[i]);
++				s5b_glink_seed_channel_intents(p1, 2u, GLINK_DIAG_INTENT_SIZE);
++			}
 +		} else if (p1 == GLINK_LCID_SSM_RTR) {
 +			s5b.ssm_open_acked = true;
 +			printf("WIFI PROBE: [5B.2] GLINK SSM local open lcid=%u ACKED by modem (rcid=%u)\n",
@@ -5301,6 +5403,9 @@ new file mode 100644
 +	case GLINK_CMD_CLOSE:
 +		s5b_fifo_advance_rx(8u);
 +		(void)s5b_glink_send_cmd(GLINK_CMD_CLOSE_ACK, p1, 0u);
++		for (unsigned i = 0u; i < sizeof(s5b_diag_names) / sizeof(s5b_diag_names[0]); i++) {
++			if (p1 == s5b.diag[i].remote_id) s5b.diag[i].remote_id = 0u;
++		}
 +		if (p1 == s5b.ipcrtr_rcid) {
 +			s5b.ipcrtr_rem_open = false;
 +		} else if (p1 == s5b.ssm_rcid || p1 == GLINK_LCID_SSM_RTR) {
@@ -5382,9 +5487,15 @@ new file mode 100644
 +		}
 +		break;
 +
-+	case GLINK_CMD_RX_INTENT_REQ:
++	case GLINK_CMD_RX_INTENT_REQ: {
 +		s5b_fifo_advance_rx(8u);
-+		if (p1 == s5b.ipcrtr_rcid) {
++		int diag = s5b_diag_channel(p1);
++		if (diag >= 0) {
++			uint16_t lcid = GLINK_LCID_DIAG_FIRST + diag;
++			bool granted = p2 <= GLINK_DIAG_INTENT_SIZE;
++			(void)s5b_glink_send_cmd(GLINK_CMD_RX_INTENT_REQ_ACK, lcid, granted);
++			if (granted) s5b_glink_seed_channel_intents(lcid, 1u, GLINK_DIAG_INTENT_SIZE);
++		} else if (p1 == s5b.ipcrtr_rcid) {
 +			uint32_t grant_sz = (p2 > 8192u) ? 8192u : ((p2 < 2048u) ? 2048u : p2);
 +			s5b_glink_seed_intents(1u, grant_sz);
 +			(void)s5b_glink_send_cmd(GLINK_CMD_RX_INTENT_REQ_ACK, 1u, 1u);
@@ -5402,6 +5513,7 @@ new file mode 100644
 +			(void)s5b_glink_send_cmd(GLINK_CMD_RX_INTENT_REQ_ACK, 0u, 0u);
 +		}
 +		break;
++	}
 +
 +	case GLINK_CMD_RX_INTENT_REQ_ACK:
 +		s5b_fifo_advance_rx(8u);
@@ -5416,9 +5528,22 @@ new file mode 100644
 +		uint32_t liid  = s5b_rd_le32(h + 4);
 +		uint32_t chunk = s5b_rd_le32(h + 8);
 +		uint32_t left  = s5b_rd_le32(h + 12);
++		if (chunk > s5b.rx_fifo_len - 16u) return false;
 +		uint32_t frame_len = (16u + chunk + 7u) & ~7u;
 +		if (avail < frame_len) {
 +			return false;
++		}
++		int diag = s5b_diag_channel(p1);
++		if (diag >= 0) {
++			s5b_diag_capture((unsigned)diag, cmd, liid, chunk, left);
++			s5b_fifo_advance_rx(frame_len);
++			if (left == 0u) {
++				uint16_t lcid = GLINK_LCID_DIAG_FIRST + diag;
++				s5b.diag[diag].packets++;
++				(void)s5b_glink_send_cmd(s5b.glink_reuse ? GLINK_CMD_RX_DONE_W_REUSE : GLINK_CMD_RX_DONE, lcid, liid);
++				if (!s5b.glink_reuse) s5b_glink_seed_channel_intents(lcid, 1u, GLINK_DIAG_INTENT_SIZE);
++			}
++			break;
 +		}
 +		if (p1 == s5b.ipcrtr_rcid) {
 +			if (cmd == GLINK_CMD_TX_DATA) {
@@ -7466,6 +7591,7 @@ new file mode 100644
 +				if (!captured_pre_poll) {
 +					captured_pre_poll = true;
 +					s5b_dump_smem_log_tail("before-SERVREG-poll", 128u);
++					s5b_log_mpss_reason("before-SERVREG-poll");
 +				}
 +				s5b_servreg_register_listener(s5b.servreg_notif_node, s5b.servreg_notif_port,
 +				    "msm/modem/wlan_pd", &s5b.servreg_wlan_pd_txn);
@@ -7484,6 +7610,11 @@ new file mode 100644
 +		delay(1000);
 +	}
 +
++	for (unsigned i = 0u; i < sizeof(s5b_diag_names) / sizeof(s5b_diag_names[0]); i++) {
++		printf("WIFI PROBE: [5B] MPSS DIAG %s summary: sent=%d ack=%d rcid=%u packets=%u captured=%u\n",
++		    s5b_diag_names[i], s5b.diag[i].open_sent, s5b.diag[i].open_acked,
++		    s5b.diag[i].remote_id, s5b.diag[i].packets, s5b.diag[i].captured);
++	}
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);

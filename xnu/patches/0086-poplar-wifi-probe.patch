@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7503 @@
+@@ -0,0 +1,7537 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4185,6 +4185,26 @@ new file mode 100644
 +	return false;
 +}
 +
++static void
++s5b_log_mpss_reason(const char *checkpoint)
++{
++	uint32_t off = 0u, size = 0u;
++	if (!s5b_smem_get_item(421u, &off, &size)) {
++		printf("WIFI PROBE: [5B] MSS reason %s: item 421 unavailable in p[07]\n", checkpoint);
++		return;
++	}
++	char reason[256] = { 0 };
++	uint32_t limit = size < sizeof(reason) - 1u ? size : (uint32_t)sizeof(reason) - 1u;
++	for (uint32_t i = 0u; i < limit; i++) {
++		uint32_t word = s5b_part_rd32(off + (i & ~3u));
++		char ch = (char)(word >> ((i & 3u) * 8u));
++		if (ch == '\0') break;
++		reason[i] = (ch >= 32 && ch <= 126) ? ch : '.';
++	}
++	printf("WIFI PROBE: [5B] MSS reason %s: p[07] item 421 size=%u text='%s'\n",
++	    checkpoint, size, reason);
++}
++
 +static bool
 +s5b_smem_alloc_unc(uint16_t item, uint32_t payload_sz, uint32_t *out_off)
 +{
@@ -4467,6 +4487,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	s5b_dump_smem_log_tail("ERR-FATAL", 32u);
++	s5b_log_mpss_reason("ERR-FATAL");
 +
 +	if (s_rmb_va) {
 +		probe_dump_rmb_regs("5B-CRASH", s_rmb_va);
@@ -5933,6 +5954,7 @@ new file mode 100644
 +							break;
 +						}
 +						uint32_t done = 0u;
++						uint32_t source_hash = 2166136261u;
 +						while (done < (uint32_t)bytes) {
 +							uint32_t chunk = (uint32_t)bytes - done;
 +							if (chunk > sizeof(s_5b_rmtfs_io_buf)) {
@@ -5947,11 +5969,18 @@ new file mode 100644
 +							}
 +							for (uint32_t k = 0u; k < chunk; k += 4u) {
 +								uint32_t w = s5b_rd_le32(s_5b_rmtfs_io_buf + k);
++								source_hash = (source_hash ^ w) * 16777619u;
 +								probe_wr32(s_rmtfs_va, phys_off + done + k, w);
 +							}
 +							done += chunk;
 +						}
 +						sweet_dcache_clean_poc(s_rmtfs_va + phys_off, (size_t)bytes);
++						uint32_t shared_hash = 2166136261u;
++						for (uint32_t k = 0u; k < done; k += 4u) {
++							shared_hash = (shared_hash ^ probe_rd32(s_rmtfs_va, phys_off + k)) * 16777619u;
++						}
++						printf("WIFI PROBE: [5B.3] RMTFS host readback cid=%u bytes=0x%x source=%08x shared=%08x match=%d\n",
++						    cid, done, source_hash, shared_hash, source_hash == shared_hash ? 1 : 0);
 +						s5b.rmtfs_read_count++;
 +						if (rw_err == 0 && s5b.rmtfs_read_count == 3u) {
 +							dump_smem_tail = true;
@@ -7407,6 +7436,11 @@ new file mode 100644
 +			break;
 +		}
 +		if ((ms % 2000u) == 0u && ms > 0u) {
++			if (s5b.mpss_err_fatal_dumped && (ms == 18000u || ms == 22000u)) {
++				s5b_log_mpss_reason("post-fatal retry");
++				printf("WIFI PROBE: [5B] SSCTL failure reason response received=%d\n",
++				    s5b.ssctl_sfr_recvd ? 1 : 0);
++			}
 +			uint32_t t_rel = (s5b.last_rmtfs_ms > 0u && ms >= s5b.last_rmtfs_ms) ?
 +			    (ms - s5b.last_rmtfs_ms) : 0u;
 +			printf("WIFI PROBE: [5B.3] Heartbeat (%u ms, t_rel_efs=+%u ms): hello=%d notif=%d wlan_pd=%d (st=0x%x) wlfw=%d rmtfs_reads=%u tftp_reqs=%u\n",

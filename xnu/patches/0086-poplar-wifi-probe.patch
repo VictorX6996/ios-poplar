@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7768 @@
+@@ -0,0 +1,7845 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3656,6 +3656,8 @@ new file mode 100644
 +#define POPLAR_SMMU_ANOC2_FULL_SIZE 0x40000u      /* Full 256 KiB ANOC2 SMMU aperture (GR0 + GR1 + CBs) */
 +#define POPLAR_RMTFS_CARVEOUT_PA    0x93c00000ULL /* pil_video_region@93c00000 (5 MiB unused) */
 +#define POPLAR_RMTFS_CARVEOUT_SIZE  0x00200000ULL /* 2 MiB */
++#define POPLAR_MEMSHARE_PA          0x94300000ULL /* unused SLPI carveout */
++#define POPLAR_MEMSHARE_SIZE        0x00500000u
 +#define POPLAR_SMEM_HWLOCK_PA       0x01f43000u   /* TCSR SFPB Mutex #3 */
 +#define POPLAR_APCS_IPC_PAGE_PA     0x17911000u   /* APCS IPC register page (+0x08 doorbell) */
 +#define APCS_IPC_MPSS_SMP2P_MASK    0x00004000u   /* BIT(14): SMEM SMP2P Modem doorbell */
@@ -3686,6 +3688,7 @@ new file mode 100644
 +
 +#define QRTR_SVC_RMTFS              0x000eu
 +#define QRTR_SVC_SSCTL              0x002bu
++#define QRTR_SVC_MEMSHARE           0x0034u
 +#define QRTR_SVC_SERVREG_LOC        0x0040u
 +#define QRTR_SVC_SERVREG_NOTIF      0x0042u
 +#define QRTR_SVC_WLFW               0x0045u
@@ -3699,6 +3702,7 @@ new file mode 100644
 +#define QRTR_LOCAL_PORT_SSCTL       6u
 +#define QRTR_LOCAL_PORT_TFTP_180    7u
 +#define QRTR_LOCAL_PORT_TFTP_1      8u
++#define QRTR_LOCAL_PORT_MEMSHARE    9u
 +#define QRTR_LOCAL_PORT_TFTP_SESS0  16u
 +#define QRTR_LOCAL_PORT_WLFW_CLNT   32u
 +#define QRTR_LOCAL_PORT_DIAG_CTRL   40u
@@ -5797,6 +5801,7 @@ new file mode 100644
 +static void
 +s5b_advertise_apps_servers(uint32_t dst_node)
 +{
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
@@ -6056,6 +6061,54 @@ new file mode 100644
 +	case 6u: return "fsg";
 +	default: return NULL;
 +	}
++}
++
++static bool s5b_memshare_ready;
++
++static void
++s5b_handle_memshare_qmi(uint32_t src_node, uint32_t src_port,
++    uint16_t txn, uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
++{
++	uint8_t resp[64], value[13];
++	uint32_t off = 0u;
++	uint16_t len = 0u;
++	const uint8_t *client = s5b_qmi_find_tlv(sdu, sdu_len,
++	    msg_id == 0x24u ? 0x01u : 0x02u, &len);
++	uint32_t cid = client && len == 4u ? s5b_rd_le32(client) : 0xffffffffu;
++	const uint8_t *proc = s5b_qmi_find_tlv(sdu, sdu_len,
++	    msg_id == 0x24u ? 0x10u : 0x03u, &len);
++	uint32_t pid = proc && len == 4u ? s5b_rd_le32(proc) : 0xffffffffu;
++	if (msg_id == 0x24u && !proc) {
++		pid = 0u;
++	}
++	if (msg_id == 0x24u && cid == 1u && pid == 0u && s5b_memshare_ready) {
++		off = s5b_qmi_put_result(resp, off, 0u, 0u);
++		s5b_wr_le32(value, POPLAR_MEMSHARE_SIZE);
++		off = s5b_qmi_put_tlv(resp, off, 0x10u, 4u, value);
++		printf("WIFI PROBE: [5B] MEMSHARE query client=%u proc=%u size=%u\n", cid, pid, POPLAR_MEMSHARE_SIZE);
++	} else if (msg_id == 0x22u && cid == 1u && pid == 0u && s5b_memshare_ready) {
++		const uint8_t *bytes = s5b_qmi_find_tlv(sdu, sdu_len, 0x01u, &len);
++		uint32_t requested = bytes && len == 4u ? s5b_rd_le32(bytes) : 0xffffffffu;
++		const uint8_t *seq = s5b_qmi_find_tlv(sdu, sdu_len, 0x04u, &len);
++		if (requested <= POPLAR_MEMSHARE_SIZE && seq && len == 4u) {
++			off = s5b_qmi_put_result(resp, off, 0u, 0u);
++			off = s5b_qmi_put_tlv(resp, off, 0x10u, 4u, seq);
++			value[0] = 1u;
++			s5b_wr_le64(value + 1, POPLAR_MEMSHARE_PA);
++			s5b_wr_le32(value + 9, POPLAR_MEMSHARE_SIZE);
++			off = s5b_qmi_put_tlv(resp, off, 0x11u, 13u, value);
++		} else {
++			off = s5b_qmi_put_result(resp, off, 1u, 3u);
++		}
++		printf("WIFI PROBE: [5B] MEMSHARE alloc client=%u proc=%u requested=%u success=%d\n",
++		    cid, pid, requested, requested <= POPLAR_MEMSHARE_SIZE && seq && len == 4u);
++	} else {
++		off = s5b_qmi_put_result(resp, off, 1u, 3u);
++		printf("WIFI PROBE: [5B] MEMSHARE rejected msg=0x%x client=%u proc=%u ready=%d\n",
++		    msg_id, cid, pid, s5b_memshare_ready);
++	}
++	s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_MEMSHARE,
++	    src_node, src_port, resp, (uint16_t)off);
 +}
 +
 +static void
@@ -7050,6 +7103,9 @@ new file mode 100644
 +			} else if (svc == QRTR_SVC_RMTFS) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
 +				    resp_inst, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++			} else if (svc == QRTR_SVC_MEMSHARE) {
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE,
++				    0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
 +			} else if (svc == QRTR_SVC_DIAG) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
@@ -7146,6 +7202,12 @@ new file mode 100644
 +		s5b_qmi_dump_packet("RX", src_node, src_port, QRTR_NODE_APPS, dst_port,
 +		    qtype, qtxn, qmsg, qsdu, qlen);
 +		s5b_handle_ssctl_client(src_node, src_port, qtype, qtxn, qmsg, qsdu, qlen);
++	} else if (dst_port == QRTR_LOCAL_PORT_MEMSHARE) {
++		s5b_qmi_dump_packet("RX", src_node, src_port, QRTR_NODE_APPS, dst_port,
++		    qtype, qtxn, qmsg, qsdu, qlen);
++		if (qtype == QMI_MSG_REQUEST) {
++			s5b_handle_memshare_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
++		}
 +	} else if (dst_port == QRTR_LOCAL_PORT_RMTFS) {
 +		if (qtype == QMI_MSG_REQUEST) {
 +			s5b_handle_rmtfs_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
@@ -7644,6 +7706,21 @@ new file mode 100644
 +		(void)sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u);
 +	}
++	vm_offset_t memshare_va = ml_io_map_unmappable(POPLAR_MEMSHARE_PA,
++	    POPLAR_MEMSHARE_SIZE, SWEET_VM_WIMG_WCOMB);
++	if (memshare_va) {
++		uint32_t src[1] = { QCOM_SCM_VMID_HLOS };
++		uint32_t dst[2] = { QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA };
++		uint32_t perms[2] = { QCOM_SCM_PERM_RW, QCOM_SCM_PERM_RW };
++		if (sweet_scm_assign_mem_multi(POPLAR_MEMSHARE_PA, POPLAR_MEMSHARE_SIZE,
++		    src, 1u, dst, perms, 2u) == 0) {
++			sweet_io_zero((void *)memshare_va, POPLAR_MEMSHARE_SIZE);
++			sweet_dcache_clean_poc(memshare_va, POPLAR_MEMSHARE_SIZE);
++			s5b_memshare_ready = true;
++		}
++	}
++	printf("WIFI PROBE: [5B] MEMSHARE buffer pa=0x%llx size=%u ready=%d\n",
++	    POPLAR_MEMSHARE_PA, POPLAR_MEMSHARE_SIZE, s5b_memshare_ready);
 +	sweet_io_zero((void *)s_mba_va, (size_t)PIL_MBA_DP_SIZE);
 +	sweet_dcache_clean_poc(s_mba_va, (size_t)PIL_MBA_DP_SIZE);
 +

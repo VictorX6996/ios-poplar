@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7845 @@
+@@ -0,0 +1,7877 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3773,6 +3773,7 @@ new file mode 100644
 +	uint32_t size;
 +	bool     valid;
 +	bool     in_use;
++	uint8_t  trace_ctrl;
 +};
 +
 +#define MPSS_MAX_REM_INTENTS 128u
@@ -5284,7 +5285,18 @@ new file mode 100644
 +static bool
 +s5b_glink_tx_data(const uint8_t *payload, uint32_t len)
 +{
++	uint8_t trace_ctrl = 0u;
++	if (len >= 52u && s5b_rd_le32(payload + 4) == QRTR_TYPE_HELLO) {
++		trace_ctrl = 1u;
++	} else if (len >= 52u && s5b_rd_le32(payload + 4) == QRTR_TYPE_NEW_SERVER &&
++	    s5b_rd_le32(payload + 36) == QRTR_SVC_MEMSHARE) {
++		trace_ctrl = 2u;
++	}
 +	if (!s5b.ipcrtr_open_acked || !s5b.ipcrtr_rem_open || len > sizeof(s_5b_tx_pkt_buf) - 16u) {
++		if (trace_ctrl) {
++			printf("WIFI PROBE: [5B] CTRL trace kind=%u result=channel-not-ready ack=%d remote=%d len=%u\n",
++			    trace_ctrl, s5b.ipcrtr_open_acked, s5b.ipcrtr_rem_open, len);
++		}
 +		return false;
 +	}
 +
@@ -5309,6 +5321,7 @@ new file mode 100644
 +
 +	if (slot < 0) {
 +		printf("WIFI PROBE: [5B] WARN: no MPSS RX intent available for len=%u\n", len);
++		if (trace_ctrl) printf("WIFI PROBE: [5B] CTRL trace kind=%u result=no-intent\n", trace_ctrl);
 +		return false;
 +	}
 +
@@ -5321,7 +5334,21 @@ new file mode 100644
 +	s5b_wr_le32(s_5b_tx_pkt_buf + 8, len);
 +	s5b_wr_le32(s_5b_tx_pkt_buf + 12, 0u);
 +	memcpy(s_5b_tx_pkt_buf + 16, payload, len);
-+	return s5b_glink_send_raw(s_5b_tx_pkt_buf, 16u + len);
++	uint32_t head_before = s5b_part_rd32(s5b.descs_off + s5b.tx_head_idx * 4u);
++	uint32_t tail_before = s5b_part_rd32(s5b.descs_off + s5b.tx_tail_idx * 4u);
++	bool sent = s5b_glink_send_raw(s_5b_tx_pkt_buf, 16u + len);
++	if (sent) {
++		s5b.rem_intents[slot].trace_ctrl = trace_ctrl;
++	} else {
++		s5b.rem_intents[slot].in_use = false;
++	}
++	if (trace_ctrl) {
++		printf("WIFI PROBE: [5B] CTRL trace kind=%u sent=%d intent=%u ack=%d remote=%d head=%u tail=%u head_after=%u tail_after=%u\n",
++		    trace_ctrl, sent, riid, s5b.ipcrtr_open_acked, s5b.ipcrtr_rem_open,
++		    head_before, tail_before, s5b_part_rd32(s5b.descs_off + s5b.tx_head_idx * 4u),
++		    s5b_part_rd32(s5b.descs_off + s5b.tx_tail_idx * 4u));
++	}
++	return sent;
 +}
 +
 +static bool
@@ -5533,6 +5560,11 @@ new file mode 100644
 +		if (p1 == s5b.ipcrtr_rcid) {
 +			for (unsigned s = 0u; s < MPSS_MAX_REM_INTENTS; s++) {
 +				if (s5b.rem_intents[s].valid && s5b.rem_intents[s].iid == p2) {
++					if (s5b.rem_intents[s].trace_ctrl) {
++						printf("WIFI PROBE: [5B] CTRL trace kind=%u remote-rx-done intent=%u reuse=%d\n",
++						    s5b.rem_intents[s].trace_ctrl, p2, cmd == GLINK_CMD_RX_DONE_W_REUSE);
++						s5b.rem_intents[s].trace_ctrl = 0u;
++					}
 +					if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
 +						s5b.rem_intents[s].in_use = false;
 +					} else {

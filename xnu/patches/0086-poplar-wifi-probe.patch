@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7877 @@
+@@ -0,0 +1,7938 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3687,6 +3687,7 @@ new file mode 100644
 +#define QRTR_TYPE_NEW_LOOKUP        10u
 +
 +#define QRTR_SVC_RMTFS              0x000eu
++#define QRTR_SVC_RFSA               0x001cu
 +#define QRTR_SVC_SSCTL              0x002bu
 +#define QRTR_SVC_MEMSHARE           0x0034u
 +#define QRTR_SVC_SERVREG_LOC        0x0040u
@@ -3703,6 +3704,7 @@ new file mode 100644
 +#define QRTR_LOCAL_PORT_TFTP_180    7u
 +#define QRTR_LOCAL_PORT_TFTP_1      8u
 +#define QRTR_LOCAL_PORT_MEMSHARE    9u
++#define QRTR_LOCAL_PORT_RFSA        10u
 +#define QRTR_LOCAL_PORT_TFTP_SESS0  16u
 +#define QRTR_LOCAL_PORT_WLFW_CLNT   32u
 +#define QRTR_LOCAL_PORT_DIAG_CTRL   40u
@@ -3935,6 +3937,10 @@ new file mode 100644
 +
 +	/* RMTFS open client handles */
 +	uint32_t    rmtfs_caller_id[8];
++	bool        rmtfs_buffer_shared;
++	uint32_t    rfsa_addr_replies;
++	uint32_t    rmtfs_alloc_zero;
++	uint32_t    memshare_client1_queries;
 +	struct tftp_session tftp[TFTP_MAX_SESS];
 +
 +	/* SSCTL client state */
@@ -5834,6 +5840,7 @@ new file mode 100644
 +s5b_advertise_apps_servers(uint32_t dst_node)
 +{
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
@@ -5960,7 +5967,7 @@ new file mode 100644
 +	}
 +}
 +
-+static void
++static bool
 +s5b_qmi_send_sdu(uint8_t msg_type, uint16_t txn_id, uint16_t msg_id,
 +    uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
 +    const uint8_t *sdu, uint16_t sdu_len)
@@ -5969,7 +5976,7 @@ new file mode 100644
 +	    msg_type, txn_id, msg_id, sdu, sdu_len);
 +
 +	if (7u + sdu_len > sizeof(s_5b_qmi_tx_buf)) {
-+		return;
++		return false;
 +	}
 +	s_5b_qmi_tx_buf[0] = msg_type;
 +	s5b_wr_le16(s_5b_qmi_tx_buf + 1, txn_id);
@@ -5978,7 +5985,7 @@ new file mode 100644
 +	if (sdu_len > 0u && sdu != NULL) {
 +		memcpy(s_5b_qmi_tx_buf + 7, sdu, sdu_len);
 +	}
-+	(void)s5b_ipcrtr_send(QRTR_TYPE_DATA, src_port, dst_node, dst_port,
++	return s5b_ipcrtr_send(QRTR_TYPE_DATA, src_port, dst_node, dst_port,
 +	    s_5b_qmi_tx_buf, 7u + sdu_len);
 +}
 +
@@ -6098,6 +6105,39 @@ new file mode 100644
 +static bool s5b_memshare_ready;
 +
 +static void
++s5b_handle_rfsa_qmi(uint32_t src_node, uint32_t src_port, uint16_t txn,
++    uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
++{
++	uint8_t resp[18], address[8];
++	uint16_t client_len = 0, size_len = 0;
++	const uint8_t *client = s5b_qmi_find_tlv(sdu, sdu_len, 0x01u, &client_len);
++	const uint8_t *size = s5b_qmi_find_tlv(sdu, sdu_len, 0x02u, &size_len);
++	uint32_t cid = client && client_len == 4u ? s5b_rd_le32(client) : 0u;
++	uint32_t requested = size && size_len == 4u ? s5b_rd_le32(size) : 0u;
++	uint16_t error = 0u;
++	if (msg_id != 0x0023u) {
++		error = 0x005eu; /* QMI_ERR_NOT_SUPPORTED */
++	} else if (cid != 1u || !requested || requested > POPLAR_RMTFS_CARVEOUT_SIZE) {
++		error = 0x0030u; /* QMI_ERR_INVALID_ARG */
++	} else if (!s5b.rmtfs_buffer_shared) {
++		error = 0x0002u; /* QMI_ERR_NO_MEMORY */
++	}
++	uint32_t len = s5b_qmi_put_result(resp, 0u, error != 0u, error);
++	if (!error) {
++		s5b_wr_le64(address, POPLAR_RMTFS_CARVEOUT_PA);
++		len = s5b_qmi_put_tlv(resp, len, 0x10u, sizeof(address), address);
++	}
++	bool sent = s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_RFSA,
++	    src_node, src_port, resp, (uint16_t)len);
++	if (!error && sent) {
++		s5b.rfsa_addr_replies++;
++	}
++	printf("WIFI PROBE: [5B] RFSA msg=0x%x txn=%u peer=%u:%u client=%u requested=%u shared=%d addr=0x%llx error=%u sent=%d\n",
++	    msg_id, txn, src_node, src_port, cid, requested, s5b.rmtfs_buffer_shared,
++	    error ? 0ULL : POPLAR_RMTFS_CARVEOUT_PA, error, sent);
++}
++
++static void
 +s5b_handle_memshare_qmi(uint32_t src_node, uint32_t src_port,
 +    uint16_t txn, uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
 +{
@@ -6112,6 +6152,11 @@ new file mode 100644
 +	uint32_t pid = proc && len == 4u ? s5b_rd_le32(proc) : 0xffffffffu;
 +	if (msg_id == 0x24u && !proc) {
 +		pid = 0u;
++	}
++	if (msg_id == 0x24u && cid == 1u && pid == 0u) {
++		s5b.memshare_client1_queries++;
++		printf("WIFI PROBE: [5B] MEMSHARE client 1 query txn=%u rfsa_addr_replies=%u rmtfs_alloc_zero=%u\n",
++		    txn, s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero);
 +	}
 +	if (msg_id == 0x24u && cid == 1u && pid == 0u && s5b_memshare_ready) {
 +		off = s5b_qmi_put_result(resp, off, 0u, 0u);
@@ -6187,8 +6232,13 @@ new file mode 100644
 +	} else if (msg_id == 0x0004u) { /* ALLOC_BUFF_REQ */
 +		uint16_t sl = 0u;
 +		const uint8_t *sv = s5b_qmi_find_tlv(sdu, sdu_len, 0x02u, &sl);
-+		uint32_t req_sz = (sv && sl >= 4u) ? s5b_rd_le32(sv) : 0u;
-+		printf("WIFI PROBE: [5B.3] RMTFS ALLOC_BUFF req_sz=%u\n", req_sz);
++		bool size_valid = sv && sl == 4u;
++		uint32_t req_sz = size_valid ? s5b_rd_le32(sv) : 0xffffffffu;
++		if (size_valid && req_sz == 0u) {
++			s5b.rmtfs_alloc_zero++;
++		}
++		printf("WIFI PROBE: [5B.3] RMTFS ALLOC_BUFF req_sz=%u size_valid=%d txn=%u rfsa_addr_replies=%u\n",
++		    req_sz, size_valid, txn, s5b.rfsa_addr_replies);
 +		if (req_sz <= POPLAR_RMTFS_CARVEOUT_SIZE) {
 +			uint8_t addr_le[8];
 +			s5b_wr_le64(addr_le, POPLAR_RMTFS_CARVEOUT_PA);
@@ -7135,6 +7185,9 @@ new file mode 100644
 +			} else if (svc == QRTR_SVC_RMTFS) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
 +				    resp_inst, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++			} else if (svc == QRTR_SVC_RFSA && (inst == 0u || inst == 0x101u)) {
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA,
++				    0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
 +			} else if (svc == QRTR_SVC_MEMSHARE) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE,
 +				    0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
@@ -7234,6 +7287,12 @@ new file mode 100644
 +		s5b_qmi_dump_packet("RX", src_node, src_port, QRTR_NODE_APPS, dst_port,
 +		    qtype, qtxn, qmsg, qsdu, qlen);
 +		s5b_handle_ssctl_client(src_node, src_port, qtype, qtxn, qmsg, qsdu, qlen);
++	} else if (dst_port == QRTR_LOCAL_PORT_RFSA) {
++		s5b_qmi_dump_packet("RX", src_node, src_port, QRTR_NODE_APPS, dst_port,
++		    qtype, qtxn, qmsg, qsdu, qlen);
++		if (qtype == QMI_MSG_REQUEST) {
++			s5b_handle_rfsa_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
++		}
 +	} else if (dst_port == QRTR_LOCAL_PORT_MEMSHARE) {
 +		s5b_qmi_dump_packet("RX", src_node, src_port, QRTR_NODE_APPS, dst_port,
 +		    qtype, qtxn, qmsg, qsdu, qlen);
@@ -7735,8 +7794,8 @@ new file mode 100644
 +		uint32_t rsrc[1] = { QCOM_SCM_VMID_HLOS };
 +		uint32_t rdst[2] = { QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA };
 +		uint32_t rprm[2] = { QCOM_SCM_PERM_RW,  QCOM_SCM_PERM_RW };
-+		(void)sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
-+		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u);
++		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
++		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
 +	vm_offset_t memshare_va = ml_io_map_unmappable(POPLAR_MEMSHARE_PA,
 +	    POPLAR_MEMSHARE_SIZE, SWEET_VM_WIMG_WCOMB);
@@ -7824,6 +7883,8 @@ new file mode 100644
 +		    s5b_diag_names[i], s5b.diag[i].open_sent, s5b.diag[i].open_acked,
 +		    s5b.diag[i].remote_id, s5b.diag[i].packets, s5b.diag[i].captured);
 +	}
++	printf("WIFI PROBE: [5B] RFSA summary: addr_replies_sent=%u rmtfs_alloc_zero=%u memshare_client1_queries=%u\n",
++	    s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero, s5b.memshare_client1_queries);
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);

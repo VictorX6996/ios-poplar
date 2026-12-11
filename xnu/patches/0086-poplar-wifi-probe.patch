@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,7938 @@
+@@ -0,0 +1,7969 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3422,6 +3422,8 @@ new file mode 100644
 +	}
 +}
 +
++static bool s5b_prepare_early_smp2p(void);
++
 +static void
 +probe_stage5a_mpss_boot(void)
 +{
@@ -3602,6 +3604,12 @@ new file mode 100644
 +		}
 +	}
 +
++	probe_stage5a_smem_modem_audit();
++	if (!s5b_prepare_early_smp2p()) {
++		printf("WIFI PROBE: [5A.2] ERROR: early SMP2P preparation failed; MPSS release skipped.\n");
++		ml_io_unmap(mpss_va, PIL_MPSS_SIZE);
++		return;
++	}
 +	sweet_dcache_clean_poc(mpss_va, (size_t)PIL_MPSS_SIZE);
 +	ml_io_unmap(mpss_va, PIL_MPSS_SIZE);
 +	mpss_va = 0;
@@ -7449,6 +7457,59 @@ new file mode 100644
 +}
 +
 +static bool
++s5b_init_smp2p_out(void)
++{
++	if (!s5b_smem_alloc_unc(SMEM_SMP2P_OUT_MODEM_ID, 340u, &s5b.smp2p_out_off)) return false;
++	{
++		if (s5b_part_rd32(s5b.smp2p_out_off + 0u) != 0x504d5324u) {
++			s5b_part_wr32(s5b.smp2p_out_off + 8u,  (1u << 16) | 0u);  /* local=0, rem=1 */
++			s5b_part_wr32(s5b.smp2p_out_off + 12u, (0u << 16) | 16u); /* valid=0 initially! total=16 */
++			s5b_part_wr32(s5b.smp2p_out_off + 16u, 0u);                /* flags = 0 */
++			/* Entry 0: master-kernel */
++			s5b_part_wr_ascii4(s5b.smp2p_out_off + 20u, "master-kernel", 16u);
++			s5b_part_wr32(s5b.smp2p_out_off + 36u, 0u);
++			/* Entry 1: ipa */
++			s5b_part_wr_ascii4(s5b.smp2p_out_off + 40u, "ipa", 16u);
++			s5b_part_wr32(s5b.smp2p_out_off + 56u, 0u);
++			s5b_part_wr32(s5b.smp2p_out_off + 0u,  0x504d5324u); /* "$SMP" */
++			s5b_part_wr32(s5b.smp2p_out_off + 4u,  1u | (1u << 8)); /* ver=1, feat=SSR_ACK */
++			__asm__ volatile("dsb sy" ::: "memory");
++			/* Now safely publish valid_entries = 2 */
++			s5b_part_wr32(s5b.smp2p_out_off + 12u, (2u << 16) | 16u);
++			__asm__ volatile("dsb sy" ::: "memory");
++			printf("WIFI PROBE: [5B.2] Allocated SMP2P-out(428) @ +0x%04x (published 2 entries: master-kernel=0, ipa=0)\n", s5b.smp2p_out_off);
++		} else {
++			uint32_t ve = s5b_part_rd32(s5b.smp2p_out_off + 12u) >> 16;
++			if (ve < 2u) {
++				s5b_part_wr_ascii4(s5b.smp2p_out_off + 40u, "ipa", 16u);
++				s5b_part_wr32(s5b.smp2p_out_off + 56u, 0u);
++				__asm__ volatile("dsb sy" ::: "memory");
++				s5b_part_wr32(s5b.smp2p_out_off + 12u, (2u << 16) | 16u);
++				__asm__ volatile("dsb sy" ::: "memory");
++				printf("WIFI PROBE: [5B.2] Extended SMP2P-out(428) with entry[1] 'ipa'=0\n");
++			}
++		}
++		s5b_smp2p_kick();
++	}
++	return true;
++}
++
++static bool
++s5b_prepare_early_smp2p(void)
++{
++	if (!s_smem_p07_pa || !s_smem_p07_sz) return false;
++	s5b.hwlock_va = ml_io_map(POPLAR_SMEM_HWLOCK_PA, 0x1000u);
++	s5b.ipc_va = ml_io_map(POPLAR_APCS_IPC_PAGE_PA, 0x1000u);
++	s5b.part_va = ml_io_map(s_smem_p07_pa, s_smem_p07_sz);
++	if (!s5b.hwlock_va || !s5b.ipc_va || !s5b.part_va ||
++	    s5b_part_rd32(0u) != SMEM_PART_MAGIC) return false;
++	bool ok = s5b_init_smp2p_out();
++	printf("WIFI PROBE: [5A] early SMP2P item 428 prepared=%d offset=0x%x before MPSS release\n",
++	    ok, s5b.smp2p_out_off);
++	return ok;
++}
++
++static bool
 +s5b_setup_smem_glink(void)
 +{
 +	s5b.hwlock_va = ml_io_map(POPLAR_SMEM_HWLOCK_PA, 0x1000u);
@@ -7499,37 +7560,7 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B.2] SMP2P-in(435) @ +0x%04x ver_feat=0x%08x flags=0x%08x valid_ent=%u\n",
 +		    s5b.smp2p_in_off, in_vf, in_fl, in_ve);
 +	}
-+	if (s5b_smem_alloc_unc(SMEM_SMP2P_OUT_MODEM_ID, 340u, &s5b.smp2p_out_off)) {
-+		if (s5b_part_rd32(s5b.smp2p_out_off + 0u) != 0x504d5324u) {
-+			s5b_part_wr32(s5b.smp2p_out_off + 8u,  (1u << 16) | 0u);  /* local=0, rem=1 */
-+			s5b_part_wr32(s5b.smp2p_out_off + 12u, (0u << 16) | 16u); /* valid=0 initially! total=16 */
-+			s5b_part_wr32(s5b.smp2p_out_off + 16u, 0u);                /* flags = 0 */
-+			/* Entry 0: master-kernel */
-+			s5b_part_wr_ascii4(s5b.smp2p_out_off + 20u, "master-kernel", 16u);
-+			s5b_part_wr32(s5b.smp2p_out_off + 36u, 0u);
-+			/* Entry 1: ipa */
-+			s5b_part_wr_ascii4(s5b.smp2p_out_off + 40u, "ipa", 16u);
-+			s5b_part_wr32(s5b.smp2p_out_off + 56u, 0u);
-+			s5b_part_wr32(s5b.smp2p_out_off + 0u,  0x504d5324u); /* "$SMP" */
-+			s5b_part_wr32(s5b.smp2p_out_off + 4u,  1u | (1u << 8)); /* ver=1, feat=SSR_ACK */
-+			__asm__ volatile("dsb sy" ::: "memory");
-+			/* Now safely publish valid_entries = 2 */
-+			s5b_part_wr32(s5b.smp2p_out_off + 12u, (2u << 16) | 16u);
-+			__asm__ volatile("dsb sy" ::: "memory");
-+			printf("WIFI PROBE: [5B.2] Allocated SMP2P-out(428) @ +0x%04x (published 2 entries: master-kernel=0, ipa=0)\n", s5b.smp2p_out_off);
-+		} else {
-+			uint32_t ve = s5b_part_rd32(s5b.smp2p_out_off + 12u) >> 16;
-+			if (ve < 2u) {
-+				s5b_part_wr_ascii4(s5b.smp2p_out_off + 40u, "ipa", 16u);
-+				s5b_part_wr32(s5b.smp2p_out_off + 56u, 0u);
-+				__asm__ volatile("dsb sy" ::: "memory");
-+				s5b_part_wr32(s5b.smp2p_out_off + 12u, (2u << 16) | 16u);
-+				__asm__ volatile("dsb sy" ::: "memory");
-+				printf("WIFI PROBE: [5B.2] Extended SMP2P-out(428) with entry[1] 'ipa'=0\n");
-+			}
-+		}
-+		s5b_smp2p_kick();
-+	}
++	if (!s5b_init_smp2p_out()) return false;
 +	s5b_smp2p_service();
 +
 +	/* Locate or allocate GLINK_XPRT_DESC(478) and FIFOs 479/480 */

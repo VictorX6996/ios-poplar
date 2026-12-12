@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8233 @@
+@@ -0,0 +1,8277 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3206,6 +3206,8 @@ new file mode 100644
 +	    *(volatile uint32_t *)(rmb_va + RMB_MBA_DEBUG_INFO_REG));
 +}
 +
++static void s5b_sample_early_ready(void);
++
 +static int
 +probe_rmb_wait_status(const char *phase, uint32_t want_status, uint32_t timeout_ms, uint32_t *out_status)
 +{
@@ -3215,6 +3217,11 @@ new file mode 100644
 +
 +	for (uint32_t i = 0u; i <= iters; i++) {
 +		st = *(volatile uint32_t *)(s_rmb_va + RMB_MBA_STATUS_REG);
++		if (want_status == STATUS_AUTH_COMPLETE && st == want_status) {
++			uint64_t observed = s5b_rmtfs_ticks();
++			s5b_sample_early_ready();
++			mpss_mark("MPSS-auth-observed", observed);
++		}
 +		if (st != last_st || i == 0u || i == iters || st == want_status || (int32_t)st < 0) {
 +			printf("WIFI PROBE: [5A]   t=%4u ms | %s MBA_STATUS=0x%08x\n",
 +			    i * 5u, phase, st);
@@ -3351,7 +3358,12 @@ new file mode 100644
 +		delay(5000);
 +	}
 +	if (free_uncached > 0x20u) {
-+		delay(400000); /* 400 ms settle window for initial SMP2P & GLINK channel creation */
++		/* Sample during the existing 400 ms SMP2P and GLINK settle window. */
++		uint64_t settle = s5b_rmtfs_ticks();
++		while (s5b_rmtfs_ticks() - settle < mpss_time.hz * 2u / 5u) {
++			s5b_sample_early_ready();
++			delay(1000);
++		}
 +		free_uncached = probe_rd32(part_va, 0x0cu);
 +		free_cached   = probe_rd32(part_va, 0x10u);
 +	}
@@ -5131,6 +5143,34 @@ new file mode 100644
 +}
 +
 +static void
++s5b_sample_early_ready(void)
++{
++	uint32_t off, size;
++	if (mpss_time.ready || mpss_time.fatal ||
++	    !s5b_smem_get_item(SMEM_SMP2P_IN_MODEM_ID, &off, &size) ||
++	    size < 20u || s5b_part_rd32(off) != 0x504d5324u ||
++	    s5b_part_rd32(off + 8u) != 1u) {
++		return;
++	}
++	uint32_t valid = s5b_part_rd32(off + 12u) >> 16;
++	if (valid > 16u || valid > (size - 20u) / 20u) {
++		return;
++	}
++	for (uint32_t i = 0; i < valid; i++) {
++		uint32_t entry = off + 20u + i * 20u;
++		uint32_t name[4];
++		for (uint32_t j = 0; j < 4u; j++) {
++			name[j] = s5b_part_rd32(entry + j * 4u);
++		}
++		if (memcmp(name, "slave-kernel", sizeof("slave-kernel")) == 0) {
++			uint32_t bits = s5b_part_rd32(entry + 16u);
++			mpss_observe_state(bits, s5b_rmtfs_ticks());
++			return;
++		}
++	}
++}
++
++static void
 +s5b_smp2p_service(void)
 +{
 +	if (s5b.smp2p_in_off == 0u) {
@@ -5922,7 +5962,7 @@ new file mode 100644
 +	return true;
 +}
 +
-+static void s5b_advertise_rmtfs(uint32_t node, uint32_t instance);
++static void s5b_send_pending_hello(void);
 +
 +static void
 +s5b_pump_all(void)
@@ -5940,10 +5980,7 @@ new file mode 100644
 +		s5b.rxq_tail = (idx + 1u) % IPCRTR_RXQ_SLOTS;
 +		s5b_ipcrtr_rx_packet(s5b.rxq[idx].data, plen);
 +	}
-+	if (mpss_time.due && !mpss_time.advertised && !s5b.in_intent_wait &&
-+	    s5b_rmtfs_ticks() >= mpss_time.due) {
-+		s5b_advertise_rmtfs(s5b.mpss_node_id, 1u);
-+	}
++	s5b_send_pending_hello();
 +}
 +
 +static bool
@@ -5991,10 +6028,6 @@ new file mode 100644
 +static void
 +s5b_advertise_rmtfs(uint32_t node, uint32_t instance)
 +{
-+	/* Gate both server-list announcements and lookup replies without blocking GLINK. */
-+	if (!mpss_time.due || s5b_rmtfs_ticks() < mpss_time.due) {
-+		return;
-+	}
 +	bool sent = s5b_ipcrtr_send_ctrl(node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
 +	    instance, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
 +	if (sent && !mpss_time.advertised) {
@@ -6014,16 +6047,25 @@ new file mode 100644
 +	/* Advertise pd-mapper (0x40), rmtfs (0x0e), and tqftpserv (0x1000) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, (1u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, 1u,              QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_0);
-+	if (!mpss_time.due) {
-+		mpss_time.due = s5b_rmtfs_ticks() + 2ULL * mpss_time.hz;
-+		mpss_mark("RMTFS-due", mpss_time.due);
-+	} else {
-+		s5b_advertise_rmtfs(dst_node, 1u);
-+	}
++	s5b_advertise_rmtfs(dst_node, 1u);
 +	/* Advertise TFTP across candidate instance scopes: 180 (Modem PD), 1 (subsystem), and 0 (global) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (180u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_180);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (1u << 8) | 1u,   QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        1u,               QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP);
++}
++
++static void
++s5b_send_pending_hello(void)
++{
++	if (!s5b.hello_recvd || s5b.hello_sent || s5b.in_intent_wait ||
++	    s5b_rmtfs_ticks() < mpss_time.due) {
++		return;
++	}
++	if (s5b_ipcrtr_send_ctrl(s5b.mpss_node_id, QRTR_TYPE_HELLO, 0u, 0u, 0u, 0u)) {
++		s5b.hello_sent = true;
++		mpss_mark("QRTR-HELLO-sent", s5b_rmtfs_ticks());
++		s5b_advertise_apps_servers(s5b.mpss_node_id);
++	}
 +}
 +
 +static uint32_t
@@ -7372,9 +7414,11 @@ new file mode 100644
 +			    cmd, s5b_rd_le32(body + 8u), src_node, src_port, size);
 +		}
 +		if (cmd == QRTR_TYPE_HELLO) {
-+			if (!mpss_time.hello) {
++			if (!s5b.hello_recvd) {
 +				mpss_time.hello = s5b_rmtfs_ticks();
++				mpss_time.due = mpss_time.hello + 2ULL * mpss_time.hz;
 +				mpss_mark("QRTR-HELLO", mpss_time.hello);
++				mpss_mark("QRTR-HELLO-due", mpss_time.due);
 +			}
 +			s5b.qrtr_hello_count++;
 +			if (!s5b.hello_recvd || s5b.mpss_node_id != src_node) {
@@ -7383,11 +7427,6 @@ new file mode 100644
 +			}
 +			s5b.hello_recvd = true;
 +			s5b.mpss_node_id = src_node;
-+			if (!s5b.hello_sent) {
-+				s5b.hello_sent = true;
-+				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_HELLO, 0u, 0u, 0u, 0u);
-+				s5b_advertise_apps_servers(src_node);
-+			}
 +		} else if (cmd == QRTR_TYPE_NEW_SERVER && size >= 20u) {
 +			s5b.qrtr_new_server_rx_count++;
 +			uint32_t svc  = s5b_rd_le32(body + 4);
@@ -7423,6 +7462,11 @@ new file mode 100644
 +			}
 +		} else if (cmd == QRTR_TYPE_NEW_LOOKUP && size >= 12u) {
 +			s5b.qrtr_lookup_count++;
++			if (!s5b.hello_sent) {
++				printf("WIFI PROBE: QRTR lookup before HELLO reply, service=0x%x pending server list\n",
++				    s5b_rd_le32(body + 4));
++				return;
++			}
 +			uint32_t svc  = s5b_rd_le32(body + 4);
 +			uint32_t inst = s5b_rd_le32(body + 8);
 +			printf("WIFI PROBE: [5B.3] *** RX NEW_LOOKUP: svc=0x%04x ver=%u inst=%u from node=%u port=%u ***\n",
@@ -8165,7 +8209,7 @@ new file mode 100644
 +			}
 +
 +			/* Experiment D8-C: Re-advertise TFTP & core servers during early boot (2s, 4s) */
-+			if (s5b.hello_recvd && (ms == 2000u || ms == 4000u)) {
++			if (s5b.hello_sent && (ms == 2000u || ms == 4000u)) {
 +				s5b_advertise_apps_servers(s5b.mpss_node_id);
 +			}
 +		}

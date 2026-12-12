@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8277 @@
+@@ -0,0 +1,8338 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2571,7 +2571,7 @@ new file mode 100644
 +static inline uint64_t s5b_rmtfs_ticks(void);
 +
 +static struct {
-+	uint64_t q6, release, ready, fatal, hello, due, advertised, first_request, first_read;
++	uint64_t q6, release, ready, fatal, hello, advertised, first_request, first_read;
 +	uint64_t hz;
 +} mpss_time;
 +
@@ -3745,6 +3745,7 @@ new file mode 100644
 +#define QRTR_TYPE_NEW_LOOKUP        10u
 +
 +#define QRTR_SVC_RMTFS              0x000eu
++#define QRTR_SVC_FS                 0x0015u
 +#define QRTR_SVC_RFSA               0x001cu
 +#define QRTR_SVC_SSCTL              0x002bu
 +#define QRTR_SVC_MEMSHARE           0x0034u
@@ -4603,6 +4604,8 @@ new file mode 100644
 +	uint32_t records[32][5];
 +	uint32_t first, next, next_after;
 +	bool snapshot, capture_pending, frame_pending;
++	uint64_t bulk_start, modem_rx, client_close, fs_first;
++	uint32_t bulk_node, bulk_port, bulk_txn, fs_announcements;
 +} efs_trace;
 +
 +static void
@@ -4697,11 +4700,36 @@ new file mode 100644
 +	s5b_print_smem_records(checkpoint, records, slots, first, next, next_after);
 +}
 +
++/* MPSS QMI RX and its continuation share a 32-bit system counter tick.
++ * Each header read can reuse the bulk transaction ID. */
++static void
++s5b_trace_efs_rx(uint32_t records[][5], unsigned slots, uint64_t now)
++{
++	uint64_t start = efs_trace.bulk_start;
++	if (!start || efs_trace.modem_rx || now - start > 0xffffffffu) {
++		return;
++	}
++	for (unsigned i = 1; i < slots; i++) {
++		const uint32_t *r = records[i - 1], *peer = records[i];
++		uint32_t delta = r[1] - (uint32_t)start;
++		if (r[0] == 0x000e0005u && r[2] == (0x20000u | efs_trace.bulk_txn) &&
++		    (r[3] >> 16) == 3u && r[4] == QRTR_SVC_RMTFS &&
++		    peer[0] == 0x100e0005u && peer[1] == r[1] &&
++		    peer[2] == QRTR_NODE_APPS && peer[3] == QRTR_LOCAL_PORT_RMTFS &&
++		    delta <= now - start) {
++			efs_trace.modem_rx = start + delta;
++			mpss_mark("EFS-bulk-QMI-RX-SMEM", efs_trace.modem_rx);
++			return;
++		}
++	}
++}
++
 +static void
 +s5b_print_smem_records(const char *checkpoint, uint32_t records[][5], unsigned slots,
 +    uint32_t first, uint32_t next, uint32_t next_after)
 +{
 +	enum { RECORD_COUNT = 2000 };
++	s5b_trace_efs_rx(records, slots, s5b_rmtfs_ticks());
 +	printf("WIFI PROBE: [5B] SMEM event tail %s: next=%u next_after=%u slots=%u%s\n",
 +	    checkpoint, next, next_after, slots, next == next_after ? "" : " (writer advanced)");
 +	for (unsigned i = 0; i < slots; i++) {
@@ -6057,8 +6085,7 @@ new file mode 100644
 +static void
 +s5b_send_pending_hello(void)
 +{
-+	if (!s5b.hello_recvd || s5b.hello_sent || s5b.in_intent_wait ||
-+	    s5b_rmtfs_ticks() < mpss_time.due) {
++	if (!s5b.hello_recvd || s5b.hello_sent || s5b.in_intent_wait) {
 +		return;
 +	}
 +	if (s5b_ipcrtr_send_ctrl(s5b.mpss_node_id, QRTR_TYPE_HELLO, 0u, 0u, 0u, 0u)) {
@@ -6368,6 +6395,9 @@ new file mode 100644
 +		pid = 0u;
 +	}
 +	if (msg_id == 0x24u && cid == 1u && pid == 0u) {
++		if (!s5b.memshare_client1_queries) {
++			mpss_mark("memshare-client1-query", s5b_rmtfs_ticks());
++		}
 +		s5b.memshare_client1_queries++;
 +		printf("WIFI PROBE: [5B] MEMSHARE client 1 query txn=%u rfsa_addr_replies=%u rmtfs_alloc_zero=%u\n",
 +		    txn, s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero);
@@ -6619,6 +6649,12 @@ new file mode 100644
 +	if (efs_bank) {
 +		uint64_t end = s5b_rmtfs_ticks(), hz;
 +		if (bulk && !efs_trace.reply.ticks) {
++			if (sent && !read_error) {
++				efs_trace.bulk_start = reply_start;
++				efs_trace.bulk_node = src_node;
++				efs_trace.bulk_port = src_port;
++				efs_trace.bulk_txn = txn;
++			}
 +			s5b_sample_fifo(&efs_trace.reply, end);
 +			efs_trace.frame_pending = true;
 +		}
@@ -7408,6 +7444,20 @@ new file mode 100644
 +	if (dst_port == QRTR_PORT_CTRL || type != QRTR_TYPE_DATA) {
 +		s5b.qrtr_ctrl_rx_count++;
 +		uint32_t cmd = (size >= 4u) ? s5b_rd_le32(body + 0) : type;
++		if ((cmd == QRTR_TYPE_NEW_SERVER || cmd == QRTR_TYPE_DEL_SERVER) &&
++		    size >= 20u && s5b_rd_le32(body + 4u) == QRTR_SVC_FS) {
++			uint32_t node = s5b_rd_le32(body + 12u);
++			uint64_t now = s5b_rmtfs_ticks();
++			if (cmd == QRTR_TYPE_NEW_SERVER && node == s5b.mpss_node_id) {
++				if (!efs_trace.fs_announcements++) {
++					efs_trace.fs_first = now;
++					mpss_mark("MPSS-fs_qmi_service", now);
++				}
++			}
++			printf("WIFI PROBE: FS QMI 0x15 cmd=%u instance=0x%x addr=%u:%u ticks=%llu\n",
++			    cmd, s5b_rd_le32(body + 8u), node, s5b_rd_le32(body + 16u),
++			    (unsigned long long)now);
++		}
 +		if ((cmd == QRTR_TYPE_NEW_SERVER || cmd == QRTR_TYPE_DEL_SERVER ||
 +		    cmd == QRTR_TYPE_NEW_LOOKUP) && size >= 12u && s5b_rd_le32(body + 4u) == 0x1001u) {
 +			printf("WIFI PROBE: [5B] IPC ROUTER DIAG service=0x1001 cmd=%u instance=0x%x from=%u:%u size=%u\n",
@@ -7416,9 +7466,7 @@ new file mode 100644
 +		if (cmd == QRTR_TYPE_HELLO) {
 +			if (!s5b.hello_recvd) {
 +				mpss_time.hello = s5b_rmtfs_ticks();
-+				mpss_time.due = mpss_time.hello + 2ULL * mpss_time.hz;
 +				mpss_mark("QRTR-HELLO", mpss_time.hello);
-+				mpss_mark("QRTR-HELLO-due", mpss_time.due);
 +			}
 +			s5b.qrtr_hello_count++;
 +			if (!s5b.hello_recvd || s5b.mpss_node_id != src_node) {
@@ -7427,12 +7475,16 @@ new file mode 100644
 +			}
 +			s5b.hello_recvd = true;
 +			s5b.mpss_node_id = src_node;
++			s5b_send_pending_hello();
 +		} else if (cmd == QRTR_TYPE_NEW_SERVER && size >= 20u) {
 +			s5b.qrtr_new_server_rx_count++;
 +			uint32_t svc  = s5b_rd_le32(body + 4);
 +			uint32_t inst = s5b_rd_le32(body + 8);
 +			uint32_t snode = s5b_rd_le32(body + 12);
 +			uint32_t sport = s5b_rd_le32(body + 16);
++			if (svc == QRTR_SVC_DIAG && snode == s5b.mpss_node_id && inst == 1u) {
++				mpss_mark("DIAG-MODEM-CMD", s5b_rmtfs_ticks());
++			}
 +			printf("WIFI PROBE: [5B.3]   NEW_SERVER: svc=0x%04x ver=%u inst=%u node=%u port=%u\n",
 +			    svc, inst & 0xffu, inst >> 8, snode, sport);
 +			if (svc == QRTR_SVC_SERVREG_NOTIF) {
@@ -7507,6 +7559,11 @@ new file mode 100644
 +			s5b.qrtr_del_client_count++;
 +			uint32_t cnode = s5b_rd_le32(body + 4);
 +			uint32_t cport = s5b_rd_le32(body + 8);
++			if (efs_trace.bulk_start && !efs_trace.client_close &&
++			    cnode == efs_trace.bulk_node && cport == efs_trace.bulk_port) {
++				efs_trace.client_close = s5b_rmtfs_ticks();
++				mpss_mark("EFS-bulk-DEL_CLIENT", efs_trace.client_close);
++			}
 +			if (cnode != QRTR_NODE_APPS) {
 +				printf("WIFI PROBE: [5B.3] IPCRTR DEL_CLIENT %u:%u\n", cnode, cport);
 +			}
@@ -8222,6 +8279,10 @@ new file mode 100644
 +		    s5b.diag[i].remote_id, s5b.diag[i].packets, s5b.diag[i].captured);
 +	}
 +	s5b_flush_efs_trace();
++	printf("WIFI PROBE: EFS init ticks bulk_tx=%llu modem_rx=%llu client_close=%llu fs_0x15=%llu announcements=%u\n",
++	    (unsigned long long)efs_trace.bulk_start, (unsigned long long)efs_trace.modem_rx,
++	    (unsigned long long)efs_trace.client_close, (unsigned long long)efs_trace.fs_first,
++	    efs_trace.fs_announcements);
 +	printf("WIFI PROBE: [5B] RFSA summary: addr_replies_sent=%u rmtfs_alloc_zero=%u memshare_client1_queries=%u\n",
 +	    s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero, s5b.memshare_client1_queries);
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",

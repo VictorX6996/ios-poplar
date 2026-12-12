@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8154 @@
+@@ -0,0 +1,8233 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2568,6 +2568,33 @@ new file mode 100644
 +#define STATUS_META_DATA_AUTH_SUCCESS 0x3
 +#define STATUS_AUTH_COMPLETE        0x4
 +
++static inline uint64_t s5b_rmtfs_ticks(void);
++
++static struct {
++	uint64_t q6, release, ready, fatal, hello, due, advertised, first_request, first_read;
++	uint64_t hz;
++} mpss_time;
++
++static void
++mpss_mark(const char *event, uint64_t ticks)
++{
++	printf("WIFI PROBE: MPSS time %s ticks=%llu hz=%llu\n", event,
++	    (unsigned long long)ticks, (unsigned long long)mpss_time.hz);
++}
++
++static void
++mpss_observe_state(uint32_t bits, uint64_t now)
++{
++	if ((bits & 2u) && !mpss_time.ready) {
++		mpss_time.ready = now;
++		mpss_mark("SMP2P-ready", now);
++	}
++	if ((bits & 1u) && !mpss_time.fatal) {
++		mpss_time.fatal = now;
++		mpss_mark("ERR-FATAL", now);
++	}
++}
++
 +#define CMD_META_DATA_READY         0x1
 +#define CMD_LOAD_READY              0x2
 +#define PIL_MDT_PHYS_BASE           0x94200000ULL /* Upper 1 MiB of pil_mba_region@94100000 */
@@ -2986,10 +3013,13 @@ new file mode 100644
 +	    (uint32_t)PIL_MBA_PHYS_BASE, rmb_img_rb);
 +
 +	/* 22. Bring Hexagon Core Out of Reset (clear Q6SS_CORE_ARES and Q6SS_STOP_CORE; KEEP BUS_ARES_ENA) */
++	memset(&mpss_time, 0, sizeof(mpss_time));
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(mpss_time.hz));
 +	uint32_t q6_rst = *(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG);
 +	q6_rst &= ~(Q6SS_CORE_ARES | Q6SS_STOP_CORE);
 +	*(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG) = q6_rst;
 +	__asm__ volatile("dmb sy" ::: "memory");
++	mpss_time.q6 = s5b_rmtfs_ticks();
 +
 +	/* 23. Turn on Hexagon Core Clock (ZERO Q6SS MMIO reads after GFMUX write!) */
 +	uint32_t q6_gfm = *(volatile uint32_t *)(q6_va + QDSP6SS_GFMUX_CTL_REG);
@@ -3000,6 +3030,7 @@ new file mode 100644
 +	    q6_rst, q6_gfm);
 +
 +	/* 24. Monitor PBL and MBA Handshake (bounded 1,000 ms per pil-msa.c pbl_mba_boot_timeout_ms) */
++	mpss_mark("Q6-reset-release", mpss_time.q6);
 +	printf("WIFI PROBE: [4.5] Polling RMB_MBA_STATUS_REG (0x0C) and RMB_PBL_STATUS_REG (0x04)...\n");
 +	uint32_t last_pbl = 0xFFFFFFFF;
 +	uint32_t last_mba = 0xFFFFFFFF;
@@ -3387,6 +3418,9 @@ new file mode 100644
 +					}
 +				}
 +				uint32_t bits = probe_rd32(part_va, eoff + 16u);
++				if (item_id == 435u && strcmp(ename, "slave-kernel") == 0) {
++					mpss_observe_state(bits, s5b_rmtfs_ticks());
++				}
 +				printf("WIFI PROBE: [5A.3]       entry[%u] '%s' bits=0x%08x\n", e, ename, bits);
 +			}
 +		} else if (item_id == 478u && item_sz >= 16u) {
@@ -3628,9 +3662,13 @@ new file mode 100644
 +	__asm__ volatile("dmb sy" ::: "memory");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_PMI_CODE_LENGTH_REG) = total_memsz;
 +	__asm__ volatile("dmb sy" ::: "memory");
++	mpss_time.release = s5b_rmtfs_ticks();
 +
 +	uint32_t mpss_st = 0u;
 +	int mpss_wait_rc = probe_rmb_wait_status("5A.2", STATUS_AUTH_COMPLETE, 10000u, &mpss_st);
++	uint64_t auth_return = s5b_rmtfs_ticks();
++	mpss_mark("MPSS-release-trigger", mpss_time.release);
++	mpss_mark("MPSS-auth-return", auth_return);
 +	if (mpss_wait_rc != 0) {
 +		printf("WIFI PROBE: [5A.2] ERROR: MPSS image auth failed (status=0x%08x (%d)).\n",
 +		    mpss_st, (int32_t)mpss_st);
@@ -4541,7 +4579,6 @@ new file mode 100644
 +	}
 +}
 +
-+static inline uint64_t s5b_rmtfs_ticks(void);
 +
 +struct s5b_fifo_sample {
 +	uint64_t ticks;
@@ -4550,7 +4587,7 @@ new file mode 100644
 +
 +static struct {
 +	struct s5b_fifo_sample reply, drain, frame, fatal;
-+	char timing[384];
++	char timing[2][240];
 +	uint32_t records[32][5];
 +	uint32_t first, next, next_after;
 +	bool snapshot, capture_pending, frame_pending;
@@ -4667,9 +4704,10 @@ new file mode 100644
 +static void
 +s5b_flush_efs_trace(void)
 +{
-+	if (efs_trace.timing[0]) {
-+		printf("%s", efs_trace.timing);
-+		efs_trace.timing[0] = 0;
++	if (efs_trace.timing[0][0]) {
++		printf("%s", efs_trace.timing[0]);
++		printf("%s", efs_trace.timing[1]);
++		efs_trace.timing[0][0] = 0;
 +	}
 +	s5b_print_fifo("reply", &efs_trace.reply);
 +	s5b_print_fifo("drain", &efs_trace.drain);
@@ -5132,9 +5170,11 @@ new file mode 100644
 +			if (v != s5b.smp2p_last_state) {
 +				uint32_t prev_st = s5b.smp2p_last_state;
 +				s5b.smp2p_last_state = v;
++				uint64_t observed = s5b_rmtfs_ticks();
 +				if ((v & 1u) && s5b.descs_off) {
-+					s5b_sample_fifo(&efs_trace.fatal, s5b_rmtfs_ticks());
++					s5b_sample_fifo(&efs_trace.fatal, observed);
 +				}
++				mpss_observe_state(v, observed);
 +				printf("WIFI PROBE: [5B.2] SMP2P inbound[%u] 'slave-kernel' (+0x%03x): 0x%x -> 0x%x%s%s%s%s\n",
 +				    e, eoff, prev_st, v,
 +				    (v & 1u) ? " ERR-FATAL" : "",
@@ -5882,6 +5922,8 @@ new file mode 100644
 +	return true;
 +}
 +
++static void s5b_advertise_rmtfs(uint32_t node, uint32_t instance);
++
 +static void
 +s5b_pump_all(void)
 +{
@@ -5897,6 +5939,10 @@ new file mode 100644
 +		uint32_t plen = s5b.rxq[idx].len;
 +		s5b.rxq_tail = (idx + 1u) % IPCRTR_RXQ_SLOTS;
 +		s5b_ipcrtr_rx_packet(s5b.rxq[idx].data, plen);
++	}
++	if (mpss_time.due && !mpss_time.advertised && !s5b.in_intent_wait &&
++	    s5b_rmtfs_ticks() >= mpss_time.due) {
++		s5b_advertise_rmtfs(s5b.mpss_node_id, 1u);
 +	}
 +}
 +
@@ -5923,7 +5969,7 @@ new file mode 100644
 +	return s5b_glink_tx_data(s_5b_ipcr_tx_buf, 32u + pad_sz);
 +}
 +
-+static void
++static bool
 +s5b_ipcrtr_send_ctrl(uint32_t dst_node, uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 +{
 +	uint8_t ctrl[20];
@@ -5939,7 +5985,22 @@ new file mode 100644
 +	} else if (cmd == QRTR_TYPE_HELLO) {
 +		printf("WIFI PROBE: [5B.3]   TX HELLO -> dst=%u\n", dst_node);
 +	}
-+	(void)s5b_ipcrtr_send(cmd, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
++	return s5b_ipcrtr_send(cmd, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
++}
++
++static void
++s5b_advertise_rmtfs(uint32_t node, uint32_t instance)
++{
++	/* Gate both server-list announcements and lookup replies without blocking GLINK. */
++	if (!mpss_time.due || s5b_rmtfs_ticks() < mpss_time.due) {
++		return;
++	}
++	bool sent = s5b_ipcrtr_send_ctrl(node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
++	    instance, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++	if (sent && !mpss_time.advertised) {
++		mpss_time.advertised = s5b_rmtfs_ticks();
++		mpss_mark("RMTFS-advertised", mpss_time.advertised);
++	}
 +}
 +
 +static void
@@ -5953,7 +6014,12 @@ new file mode 100644
 +	/* Advertise pd-mapper (0x40), rmtfs (0x0e), and tqftpserv (0x1000) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, (1u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, 1u,              QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_0);
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,       1u,              QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++	if (!mpss_time.due) {
++		mpss_time.due = s5b_rmtfs_ticks() + 2ULL * mpss_time.hz;
++		mpss_mark("RMTFS-due", mpss_time.due);
++	} else {
++		s5b_advertise_rmtfs(dst_node, 1u);
++	}
 +	/* Advertise TFTP across candidate instance scopes: 180 (Modem PD), 1 (subsystem), and 0 (global) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (180u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_180);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (1u << 8) | 1u,   QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_1);
@@ -6515,20 +6581,22 @@ new file mode 100644
 +			efs_trace.frame_pending = true;
 +		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-+		char timing[384] = {0};
-+		snprintf(timing, sizeof(timing), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu bulk_scan_skipped=%u bulk_source=%08x bulk_batches=%u\n",
++		char timing[2][240] = {0};
++		snprintf(timing[0], sizeof(timing[0]), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu bulk_scan_skipped=%u bulk_source=%08x bulk_batches=%u\n",
 +		    txn, efs_bank, (unsigned long long)copied, read_error, sent ? 1u : 0u,
-+		    (unsigned long long)hz, (unsigned long long)ufs, (unsigned long long)copy,
++		    (unsigned long long)hz, bulk ? 1u : 0u, bulk_hash, bulk_batches);
++		snprintf(timing[1], sizeof(timing[1]), "WIFI PROBE: RMTFS EFS ticks ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu\n",
++		    (unsigned long long)ufs, (unsigned long long)copy,
 +		    (unsigned long long)clean, (unsigned long long)readback,
 +		    (unsigned long long)(reply_start - start - ufs - copy - clean - readback),
-+		    (unsigned long long)(end - reply_start), (unsigned long long)(end - start),
-+		    bulk ? 1u : 0u, bulk_hash, bulk_batches);
++		    (unsigned long long)(end - reply_start), (unsigned long long)(end - start));
 +		if (bulk) {
-+			if (!efs_trace.timing[0]) {
++			if (!efs_trace.timing[0][0]) {
 +				memcpy(efs_trace.timing, timing, sizeof(timing));
 +			}
 +		} else {
-+			printf("%s", timing);
++			printf("%s", timing[0]);
++			printf("%s", timing[1]);
 +		}
 +	}
 +	if (dump_smem_tail) {
@@ -7304,6 +7372,10 @@ new file mode 100644
 +			    cmd, s5b_rd_le32(body + 8u), src_node, src_port, size);
 +		}
 +		if (cmd == QRTR_TYPE_HELLO) {
++			if (!mpss_time.hello) {
++				mpss_time.hello = s5b_rmtfs_ticks();
++				mpss_mark("QRTR-HELLO", mpss_time.hello);
++			}
 +			s5b.qrtr_hello_count++;
 +			if (!s5b.hello_recvd || s5b.mpss_node_id != src_node) {
 +				printf("WIFI PROBE: [5B.3] IPCRTR HELLO from node=%u port=0x%x size=%u\n",
@@ -7371,8 +7443,7 @@ new file mode 100644
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC,
 +				    1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_0);
 +			} else if (svc == QRTR_SVC_RMTFS) {
-+				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RMTFS,
-+				    resp_inst, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RMTFS);
++				s5b_advertise_rmtfs(src_node, resp_inst);
 +			} else if (svc == QRTR_SVC_RFSA && (inst == 0u || inst == 0x101u)) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA,
 +				    0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
@@ -7489,6 +7560,14 @@ new file mode 100644
 +		}
 +	} else if (dst_port == QRTR_LOCAL_PORT_RMTFS) {
 +		if (qtype == QMI_MSG_REQUEST) {
++			if (!mpss_time.first_request) {
++				mpss_time.first_request = s5b_rmtfs_ticks();
++				mpss_mark("first-EFS-request", mpss_time.first_request);
++			}
++			if (qmsg == 3u && !mpss_time.first_read) {
++				mpss_time.first_read = s5b_rmtfs_ticks();
++				mpss_mark("first-EFS-iovec", mpss_time.first_read);
++			}
 +			s5b_handle_rmtfs_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
 +		} else {
 +			printf("WIFI PROBE: [5B.3] RMTFS unhandled qtype=%u msg=0x%04x txn=%u\n",

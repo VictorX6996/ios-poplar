@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8010 @@
+@@ -0,0 +1,8033 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -6204,6 +6204,16 @@ new file mode 100644
 +	return ticks;
 +}
 +
++static uint32_t
++s5b_rmtfs_shared_hash(uint32_t offset, uint32_t bytes)
++{
++	uint32_t hash = 2166136261u;
++	for (uint32_t k = 0; k < bytes; k += 4u) {
++		hash = (hash ^ probe_rd32(s_rmtfs_va, offset + k)) * 16777619u;
++	}
++	return hash;
++}
++
 +static void
 +s5b_handle_rmtfs_qmi(uint32_t src_node, uint32_t src_port,
 +    uint16_t txn, uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
@@ -6211,6 +6221,7 @@ new file mode 100644
 +	uint8_t resp[96];
 +	uint32_t roff = 0u;
 +	bool dump_smem_tail = false;
++	uint32_t deferred_offset = 0, deferred_bytes = 0, deferred_source = 0;
 +	const char *efs_bank = NULL;
 +	uint64_t start = 0, ufs = 0, copy = 0, clean = 0, readback = 0;
 +	uint64_t copied = 0;
@@ -6339,16 +6350,21 @@ new file mode 100644
 +						sweet_dcache_clean_poc(s_rmtfs_va + phys_off, (size_t)bytes);
 +						uint64_t after_clean = efs_bank ? s5b_rmtfs_ticks() : 0;
 +						clean += after_clean - before_clean;
-+						uint32_t shared_hash = 2166136261u;
-+						for (uint32_t k = 0u; k < done; k += 4u) {
-+							shared_hash = (shared_hash ^ probe_rd32(s_rmtfs_va, phys_off + k)) * 16777619u;
++						if (efs_bank && nent == 1u && done > 512u && rw_err == 0) {
++							deferred_offset = phys_off;
++							deferred_bytes = done;
++							deferred_source = source_hash;
++						} else {
++							uint32_t shared_hash = s5b_rmtfs_shared_hash(phys_off, done);
++							if (efs_bank) {
++								readback += s5b_rmtfs_ticks() - after_clean;
++							}
++							printf("WIFI PROBE: [5B.3] RMTFS host readback cid=%u bytes=0x%x source=%08x shared=%08x match=%d\n",
++							    cid, done, source_hash, shared_hash, source_hash == shared_hash ? 1 : 0);
 +						}
 +						if (efs_bank) {
-+							readback += s5b_rmtfs_ticks() - after_clean;
 +							copied += done;
 +						}
-+						printf("WIFI PROBE: [5B.3] RMTFS host readback cid=%u bytes=0x%x source=%08x shared=%08x match=%d\n",
-+						    cid, done, source_hash, shared_hash, source_hash == shared_hash ? 1 : 0);
 +						s5b.rmtfs_read_count++;
 +						if (rw_err == 0 && s5b.rmtfs_read_count == 3u) {
 +							dump_smem_tail = true;
@@ -6384,6 +6400,13 @@ new file mode 100644
 +	    src_node, src_port, resp, (uint16_t)roff);
 +	if (efs_bank) {
 +		uint64_t end = s5b_rmtfs_ticks(), hz;
++		if (deferred_bytes) {
++			uint32_t shared = s5b_rmtfs_shared_hash(deferred_offset, deferred_bytes);
++			uint64_t scan_ticks = s5b_rmtfs_ticks() - end;
++			printf("WIFI PROBE: [5B.3] RMTFS deferred readback txn=%u bank=%s bytes=%u reply_submitted=%u ticks=%llu match=%u source=%08x shared=%08x\n",
++			    txn, efs_bank, deferred_bytes, sent ? 1u : 0u, (unsigned long long)scan_ticks,
++			    shared == deferred_source ? 1u : 0u, deferred_source, shared);
++		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
 +		printf("WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu\n",
 +		    txn, efs_bank, (unsigned long long)copied, read_error, sent ? 1u : 0u,

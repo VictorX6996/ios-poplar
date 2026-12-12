@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8033 @@
+@@ -0,0 +1,8142 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4541,8 +4541,57 @@ new file mode 100644
 +	}
 +}
 +
++static inline uint64_t s5b_rmtfs_ticks(void);
++
++struct s5b_fifo_sample {
++	uint64_t ticks;
++	uint32_t rx_head, rx_tail, tx_head, tx_tail, smem_next;
++};
++
++static struct {
++	struct s5b_fifo_sample reply, drain, frame, fatal;
++	char timing[384];
++	uint32_t records[32][5];
++	uint32_t first, next, next_after;
++	bool snapshot, capture_pending, frame_pending;
++} efs_trace;
++
 +static void
-+s5b_dump_smem_log_tail(const char *checkpoint, unsigned slots)
++s5b_sample_fifo(struct s5b_fifo_sample *sample, uint64_t ticks)
++{
++	sample->ticks = ticks;
++	sample->rx_head = s5b_part_rd32(s5b.descs_off + 4u * s5b.rx_head_idx);
++	sample->rx_tail = s5b_part_rd32(s5b.descs_off + 4u * s5b.rx_tail_idx);
++	sample->tx_head = s5b_part_rd32(s5b.descs_off + 4u * s5b.tx_head_idx);
++	sample->tx_tail = s5b_part_rd32(s5b.descs_off + 4u * s5b.tx_tail_idx);
++	sample->smem_next = 0xffffffffu;
++	vm_offset_t va = s_smem_base_va;
++	const uint32_t entry = 0xd0u + 78u * 16u;
++	if (va && probe_rd32(va, 0xc0u) == 1u && probe_rd32(va, entry) &&
++	    probe_rd32(va, entry + 8u) >= 4u && !(probe_rd32(va, entry + 12u) & ~3u)) {
++		uint32_t off = probe_rd32(va, entry + 4u);
++		if (!(off & 3u) && off <= 0xc1000u - 4u) {
++			sample->smem_next = probe_rd32(va, off);
++		}
++	}
++}
++
++static void
++s5b_print_fifo(const char *stage, struct s5b_fifo_sample *sample)
++{
++	if (!sample->ticks) return;
++	printf("WIFI PROBE: [5B] EFS FIFO %s ticks=%llu rx_head=%u rx_tail=%u tx_head=%u tx_tail=%u smem_next=%u\n",
++	    stage, (unsigned long long)sample->ticks, sample->rx_head, sample->rx_tail,
++	    sample->tx_head, sample->tx_tail, sample->smem_next);
++	sample->ticks = 0;
++}
++
++static void
++s5b_print_smem_records(const char *checkpoint, uint32_t records[][5], unsigned slots,
++    uint32_t first, uint32_t next, uint32_t next_after);
++
++static void
++s5b_dump_smem_log_tail(const char *checkpoint, unsigned slots, bool defer)
 +{
 +	const uint32_t map_size = 0xc1000u;
 +	const uint32_t index_entry = 0xd0u + 78u * 16u;
@@ -4588,6 +4637,22 @@ new file mode 100644
 +		}
 +	}
 +	uint32_t next_after = probe_rd32(va, index_off);
++	if (defer && slots == 32u) {
++		memcpy(efs_trace.records, records, sizeof(efs_trace.records));
++		efs_trace.first = first;
++		efs_trace.next = next;
++		efs_trace.next_after = next_after;
++		efs_trace.snapshot = true;
++		return;
++	}
++	s5b_print_smem_records(checkpoint, records, slots, first, next, next_after);
++}
++
++static void
++s5b_print_smem_records(const char *checkpoint, uint32_t records[][5], unsigned slots,
++    uint32_t first, uint32_t next, uint32_t next_after)
++{
++	enum { RECORD_COUNT = 2000 };
 +	printf("WIFI PROBE: [5B] SMEM event tail %s: next=%u next_after=%u slots=%u%s\n",
 +	    checkpoint, next, next_after, slots, next == next_after ? "" : " (writer advanced)");
 +	for (unsigned i = 0; i < slots; i++) {
@@ -4596,6 +4661,24 @@ new file mode 100644
 +			    checkpoint, (first + i) % RECORD_COUNT, records[i][0], records[i][1],
 +			    records[i][2], records[i][3], records[i][4]);
 +		}
++	}
++}
++
++static void
++s5b_flush_efs_trace(void)
++{
++	if (efs_trace.timing[0]) {
++		printf("%s", efs_trace.timing);
++		efs_trace.timing[0] = 0;
++	}
++	s5b_print_fifo("reply", &efs_trace.reply);
++	s5b_print_fifo("drain", &efs_trace.drain);
++	s5b_print_fifo("frame", &efs_trace.frame);
++	s5b_print_fifo("fatal", &efs_trace.fatal);
++	if (efs_trace.snapshot) {
++		s5b_print_smem_records("RMTFS-read-3", efs_trace.records, 32u,
++		    efs_trace.first, efs_trace.next, efs_trace.next_after);
++		efs_trace.snapshot = false;
 +	}
 +}
 +
@@ -4610,7 +4693,8 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
-+	s5b_dump_smem_log_tail("ERR-FATAL", 32u);
++	s5b_dump_smem_log_tail("ERR-FATAL", 32u, false);
++	s5b_flush_efs_trace();
 +	s5b_trace_smd_diag("ERR-FATAL");
 +	s5b_log_mpss_reason("ERR-FATAL");
 +
@@ -5048,6 +5132,9 @@ new file mode 100644
 +			if (v != s5b.smp2p_last_state) {
 +				uint32_t prev_st = s5b.smp2p_last_state;
 +				s5b.smp2p_last_state = v;
++				if ((v & 1u) && s5b.descs_off) {
++					s5b_sample_fifo(&efs_trace.fatal, s5b_rmtfs_ticks());
++				}
 +				printf("WIFI PROBE: [5B.2] SMP2P inbound[%u] 'slave-kernel' (+0x%03x): 0x%x -> 0x%x%s%s%s%s\n",
 +				    e, eoff, prev_st, v,
 +				    (v & 1u) ? " ERR-FATAL" : "",
@@ -5368,6 +5455,9 @@ new file mode 100644
 +static bool
 +s5b_glink_rx_step(void)
 +{
++	if (efs_trace.reply.ticks && !efs_trace.drain.ticks) {
++		s5b_sample_fifo(&efs_trace.drain, s5b_rmtfs_ticks());
++	}
 +	uint32_t avail = s5b_fifo_avail_rx();
 +	if (avail < 8u) {
 +		return false;
@@ -5691,6 +5781,10 @@ new file mode 100644
 +		}
 +		s5b_fifo_advance_rx(frame_len);
 +		if (p1 == s5b.ipcrtr_rcid && left == 0u) {
++			if (efs_trace.frame_pending) {
++				s5b_sample_fifo(&efs_trace.frame, s5b_rmtfs_ticks());
++				efs_trace.frame_pending = false;
++			}
 +			uint32_t plen = s5b.rx_pkt_active ? s5b.rx_pkt_len : 0u;
 +			uint32_t depth = (s5b.rxq_head + IPCRTR_RXQ_SLOTS - s5b.rxq_tail) % IPCRTR_RXQ_SLOTS;
 +			uint32_t next = (s5b.rxq_head + 1u) % IPCRTR_RXQ_SLOTS;
@@ -5793,6 +5887,10 @@ new file mode 100644
 +{
 +	s5b_smp2p_service();
 +	while (s5b_glink_rx_step()) {
++	}
++	if (efs_trace.capture_pending) {
++		efs_trace.capture_pending = false;
++		s5b_dump_smem_log_tail("RMTFS-read-3", 32u, true);
 +	}
 +	while (!s5b.in_intent_wait && s5b.rxq_tail != s5b.rxq_head) {
 +		uint32_t idx = s5b.rxq_tail;
@@ -6221,7 +6319,8 @@ new file mode 100644
 +	uint8_t resp[96];
 +	uint32_t roff = 0u;
 +	bool dump_smem_tail = false;
-+	uint32_t deferred_offset = 0, deferred_bytes = 0, deferred_source = 0;
++	bool bulk = false;
++	uint32_t bulk_hash = 0;
 +	const char *efs_bank = NULL;
 +	uint64_t start = 0, ufs = 0, copy = 0, clean = 0, readback = 0;
 +	uint64_t copied = 0;
@@ -6350,10 +6449,9 @@ new file mode 100644
 +						sweet_dcache_clean_poc(s_rmtfs_va + phys_off, (size_t)bytes);
 +						uint64_t after_clean = efs_bank ? s5b_rmtfs_ticks() : 0;
 +						clean += after_clean - before_clean;
-+						if (efs_bank && nent == 1u && done > 512u && rw_err == 0) {
-+							deferred_offset = phys_off;
-+							deferred_bytes = done;
-+							deferred_source = source_hash;
++						if (efs_bank && bytes > 512u) {
++							bulk = true;
++							bulk_hash = source_hash;
 +						} else {
 +							uint32_t shared_hash = s5b_rmtfs_shared_hash(phys_off, done);
 +							if (efs_bank) {
@@ -6400,23 +6498,29 @@ new file mode 100644
 +	    src_node, src_port, resp, (uint16_t)roff);
 +	if (efs_bank) {
 +		uint64_t end = s5b_rmtfs_ticks(), hz;
-+		if (deferred_bytes) {
-+			uint32_t shared = s5b_rmtfs_shared_hash(deferred_offset, deferred_bytes);
-+			uint64_t scan_ticks = s5b_rmtfs_ticks() - end;
-+			printf("WIFI PROBE: [5B.3] RMTFS deferred readback txn=%u bank=%s bytes=%u reply_submitted=%u ticks=%llu match=%u source=%08x shared=%08x\n",
-+			    txn, efs_bank, deferred_bytes, sent ? 1u : 0u, (unsigned long long)scan_ticks,
-+			    shared == deferred_source ? 1u : 0u, deferred_source, shared);
++		if (bulk && !efs_trace.reply.ticks) {
++			s5b_sample_fifo(&efs_trace.reply, end);
++			efs_trace.frame_pending = true;
 +		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-+		printf("WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu\n",
++		char timing[384] = {0};
++		snprintf(timing, sizeof(timing), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu bulk_scan_skipped=%u bulk_source=%08x\n",
 +		    txn, efs_bank, (unsigned long long)copied, read_error, sent ? 1u : 0u,
 +		    (unsigned long long)hz, (unsigned long long)ufs, (unsigned long long)copy,
 +		    (unsigned long long)clean, (unsigned long long)readback,
 +		    (unsigned long long)(reply_start - start - ufs - copy - clean - readback),
-+		    (unsigned long long)(end - reply_start), (unsigned long long)(end - start));
++		    (unsigned long long)(end - reply_start), (unsigned long long)(end - start),
++		    bulk ? 1u : 0u, bulk_hash);
++		if (bulk) {
++			if (!efs_trace.timing[0]) {
++				memcpy(efs_trace.timing, timing, sizeof(timing));
++			}
++		} else {
++			printf("%s", timing);
++		}
 +	}
 +	if (dump_smem_tail) {
-+		s5b_dump_smem_log_tail("RMTFS-read-3", 32u);
++		efs_trace.capture_pending = true;
 +	}
 +}
 +
@@ -7849,6 +7953,7 @@ new file mode 100644
 +	}
 +
 +	memset(&s5b, 0, sizeof(s5b));
++	memset(&efs_trace, 0, sizeof(efs_trace));
 +	int resume_endpoint = 1;
 +	(void)PE_parse_boot_argn("wlan_qrtr_resume_endpoint", &resume_endpoint, sizeof(resume_endpoint));
 +	s5b.qrtr_resume_endpoint = resume_endpoint != 0;
@@ -7923,6 +8028,9 @@ new file mode 100644
 +	for (unsigned ms = 0u; ms < 25000u; ms++) {
 +		s5b.current_ms = ms;
 +		s5b_pump_all();
++		if (s5b.wlfw_up || (ms > 0u && ms % 2000u == 0u)) {
++			s5b_flush_efs_trace();
++		}
 +		if (s5b.wlfw_up) {
 +			break;
 +		}
@@ -7957,7 +8065,7 @@ new file mode 100644
 +			    (ms % 2000u) == 0u) {
 +				if (!captured_pre_poll) {
 +					captured_pre_poll = true;
-+					s5b_dump_smem_log_tail("before-SERVREG-poll", 128u);
++					s5b_dump_smem_log_tail("before-SERVREG-poll", 128u, false);
 +					s5b_trace_smd_diag("before-SERVREG-poll");
 +					s5b_log_mpss_reason("before-SERVREG-poll");
 +				}
@@ -7978,6 +8086,7 @@ new file mode 100644
 +		    s5b_diag_names[i], s5b.diag[i].open_sent, s5b.diag[i].open_acked,
 +		    s5b.diag[i].remote_id, s5b.diag[i].packets, s5b.diag[i].captured);
 +	}
++	s5b_flush_efs_trace();
 +	printf("WIFI PROBE: [5B] RFSA summary: addr_replies_sent=%u rmtfs_alloc_zero=%u memshare_client1_queries=%u\n",
 +	    s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero, s5b.memshare_client1_queries);
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",

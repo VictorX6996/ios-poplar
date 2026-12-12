@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8447 @@
+@@ -0,0 +1,8626 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2236,11 +2236,15 @@ new file mode 100644
 +#define SCM_OFFSET_DEST      0x080
 +#define SCM_OFFSET_EXT_ARGS  0x0C0
 +
++static bool s_dump_recovery;
++static bool s_dump_mba_assigned;
++
 +static int
 +sweet_scm_assign_mem(uint64_t mem_addr, uint64_t mem_size, uint32_t src_vmid, uint32_t dest_vmid, uint32_t dest_perm)
 +{
 +	uint64_t buf_pa = sweet_va_to_pa((vm_offset_t)s_scm_scratch_buf);
 +	if (buf_pa == 0) {
++		if (s_dump_recovery) return -1;
 +		printf("WIFI PROBE: [4.5] sweet_va_to_pa returned fault; fallback to PA 0x942e0000\n");
 +		buf_pa = 0x942e0000ULL;
 +	}
@@ -2302,6 +2306,7 @@ new file mode 100644
 +	    (unsigned long long)mem_addr, (unsigned long long)mem_size, (unsigned long long)(mem_size >> 10),
 +	    (long long)res.status, (unsigned long long)res.val1, (unsigned long long)res.val2, retry);
 +
++	if (s_dump_recovery) return (res.status == 0 && res.val1 == 0) ? 0 : -1;
 +	/* Fallback between PERM_RW (0x6) and PERM_RWX (0x7) if TrustZone rejects initial perm */
 +	if (res.status != 0 && (dest_perm == QCOM_SCM_PERM_RW || dest_perm == QCOM_SCM_PERM_RWX)) {
 +		uint32_t alt_perm = (dest_perm == QCOM_SCM_PERM_RW) ? QCOM_SCM_PERM_RWX : QCOM_SCM_PERM_RW;
@@ -2691,7 +2696,7 @@ new file mode 100644
 +	    (unsigned long long)s_mba_part_off, s_mba_size);
 +
 +	/* 1. Map MBA physical carveout (0x94100000, 2 MiB) */
-+	vm_offset_t mba_va = ml_io_map(PIL_MBA_PHYS_BASE, PIL_MBA_SIZE);
++	vm_offset_t mba_va = s_dump_recovery ? s_mba_va : ml_io_map(PIL_MBA_PHYS_BASE, PIL_MBA_SIZE);
 +	if (!mba_va) {
 +		printf("WIFI PROBE: [4.5] ERROR: Failed to map MBA carveout @ 0x%llx\n", (unsigned long long)PIL_MBA_PHYS_BASE);
 +		return;
@@ -2709,6 +2714,7 @@ new file mode 100644
 +
 +	/* 3. Validate in-DRAM header magic (\x7fELF) */
 +	const uint8_t *p = (const uint8_t *)mba_va;
++	if (s_dump_recovery && memcmp(p, "\177ELF", 4u)) return;
 +	printf("WIFI PROBE: [4.5] mba.mbn streamed successfully (%u bytes, via %s).\n",
 +	    s_mba_size, (s_fat16_valid && s_fw_mba.found) ? "FAT16 chain" : "raw offset");
 +	printf("WIFI PROBE: [4.5] In-DRAM Header: %02x %02x %02x %02x %02x %02x %02x %02x (%s)\n",
@@ -2727,8 +2733,10 @@ new file mode 100644
 +	int assign_mba = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
 +	    QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
 +
-+	printf("WIFI PROBE: [4.5] MP_ASSIGN Result: MBA(1 MiB)=%s (%d) [0x94200000 & 0x8cc00000 kept in HLOS]\n",
++	printf("WIFI PROBE: [4.5] MP_ASSIGN Result: MBA(1 MiB)=%s (%d)\n",
 +	    assign_mba == 0 ? "SUCCESS" : "FAILED", assign_mba);
++	if (assign_mba != 0) return;
++	s_dump_mba_assigned = s_dump_recovery;
 +
 +	/* 5. Map Discrete Safe Control Register Pages (GCC MSS/BIMC/VOTE, TCSR AXI Halts, GCC Restart) */
 +	vm_offset_t gcc_va  = ml_io_map(GCC_MSS_AHB_PHYS_BASE, GCC_MSS_AHB_SIZE);
@@ -2762,11 +2770,13 @@ new file mode 100644
 +	/* 7. Safe Reset Deassertion via GCC_MSS_RESTART (pil_mss_restart_reg(drv, 0); NEVER assert 1) */
 +	uint32_t init_rst = *(volatile uint32_t *)(rst_va + 0x00);
 +	printf("WIFI PROBE: [4.5] GCC_MSS_RESTART before deassert: 0x%08x\n", init_rst);
++	if (s_dump_recovery && init_rst != 1u) return;
 +	*(volatile uint32_t *)(rst_va + 0x00) = 0x0;
 +	__asm__ volatile("dmb sy" ::: "memory");
 +	delay(10);
 +	printf("WIFI PROBE: [4.5] GCC_MSS_RESTART after deassert:  0x%08x\n",
 +	    *(volatile uint32_t *)(rst_va + 0x00));
++	if (s_dump_recovery && probe_rd32(rst_va, 0u)) return;
 +
 +	/* 8. Enable ALL 6 pil_mss_enable_clks() branches in pil-msa.c order (zero access to 0x00138004) */
 +	uint32_t init_ahb   = *(volatile uint32_t *)(gcc_va  + GCC_MSS_CFG_AHB_CBCR_OFF);
@@ -2878,6 +2888,11 @@ new file mode 100644
 +	uint32_t init_rmb_pbl = *(volatile uint32_t *)(rmb_va + RMB_PBL_STATUS_REG);
 +	uint32_t init_rmb_cmd = *(volatile uint32_t *)(rmb_va + RMB_MBA_COMMAND_REG);
 +	uint32_t init_rmb_mba = *(volatile uint32_t *)(rmb_va + RMB_MBA_STATUS_REG);
++	if (s_dump_recovery && (init_rmb_pbl || init_rmb_mba || init_rmb_cmd)) {
++		printf("WIFI PROBE: MBA recovery stale RMB pbl=%x mba=%x cmd=%x\n",
++		    init_rmb_pbl, init_rmb_mba, init_rmb_cmd);
++		return;
++	}
 +	uint32_t init_rmb_ver = *(volatile uint32_t *)(rmb_va + RMB_PROTOCOL_VERSION_REG);
 +	uint32_t init_rmb_dbg = *(volatile uint32_t *)(rmb_va + RMB_MBA_DEBUG_INFO_REG);
 +	uint32_t init_q6_rst  = *(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG);
@@ -3013,7 +3028,7 @@ new file mode 100644
 +	    (uint32_t)PIL_MBA_PHYS_BASE, rmb_img_rb);
 +
 +	/* 22. Bring Hexagon Core Out of Reset (clear Q6SS_CORE_ARES and Q6SS_STOP_CORE; KEEP BUS_ARES_ENA) */
-+	memset(&mpss_time, 0, sizeof(mpss_time));
++	if (!s_dump_recovery) memset(&mpss_time, 0, sizeof(mpss_time));
 +	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(mpss_time.hz));
 +	uint32_t q6_rst = *(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG);
 +	q6_rst &= ~(Q6SS_CORE_ARES | Q6SS_STOP_CORE);
@@ -3062,7 +3077,8 @@ new file mode 100644
 +		 * 1: STATUS_XPU_UNLOCKED (MBA ready / boot done)
 +		 * 2: STATUS_XPU_UNLOCKED_SCRIBBLED
 +		 */
-+		if (cur_mba == STATUS_XPU_UNLOCKED || cur_mba == STATUS_XPU_UNLOCKED_SCRIBBLED) {
++		if (cur_pbl == STATUS_PBL_SUCCESS &&
++		    (cur_mba == STATUS_XPU_UNLOCKED || cur_mba == STATUS_XPU_UNLOCKED_SCRIBBLED)) {
 +			printf("WIFI PROBE: [4.5] *** MBA BOOT SUCCESS! MBA Status = 0x%08x (MBA Ready / Boot Done) at t=%d ms ***\n",
 +			    cur_mba, iter * 5);
 +			success = true;
@@ -3473,6 +3489,7 @@ new file mode 100644
 +static void
 +probe_stage5a_mpss_boot(void)
 +{
++	if (s_dump_recovery) return;
 +	int wlan_stage5a_mpss = 0;
 +	(void)PE_parse_boot_argn("wlan_stage5a_mpss", &wlan_stage5a_mpss,
 +	    sizeof(wlan_stage5a_mpss));
@@ -8225,6 +8242,161 @@ new file mode 100644
 +	return true;
 +}
 +
++/* Sony pil_mss_shutdown order. Keep the existing power and clock votes. */
++static bool
++s5b_dump_stop(vm_offset_t halt, vm_offset_t rst)
++{
++	static const unsigned ports[] = { TCSR_HALT_Q6_OFFSET, TCSR_HALT_MODEM_OFFSET, TCSR_HALT_NC_OFFSET };
++	if (probe_rd32(rst, 0u) == 1u) return true;
++	for (unsigned i = 0; i < 3u; i++) {
++		vm_offset_t port = halt + ports[i];
++		if (probe_rd32(port, AXI_HALTREQ_OFF)) return false;
++		*(volatile uint32_t *)(port + AXI_HALTREQ_OFF) = 1u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		unsigned tries = 500;
++		while (!probe_rd32(port, AXI_HALTACK_OFF) && tries) {
++			delay(50);
++			tries--;
++		}
++		uint32_t ack = probe_rd32(port, AXI_HALTACK_OFF);
++		uint32_t idle = probe_rd32(port, AXI_IDLE_OFF);
++		*(volatile uint32_t *)(port + AXI_HALTREQ_OFF) = 0u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("WIFI PROBE: MBA recovery halt port=%x ack=%x idle=%x\n", ports[i], ack, idle);
++		if (!(ack & 1u) || !(idle & 1u)) return false;
++	}
++	*(volatile uint32_t *)rst = 1u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	delay(100);
++	return probe_rd32(rst, 0u) == 1u;
++}
++
++static bool
++s5b_dump_layout(void)
++{
++	const struct sweet_elf32_ehdr *eh = (const void *)s_mdt_buf;
++	if (eh->e_phnum != 30u || eh->e_phoff > sizeof(s_mdt_buf) - 30u * sizeof(struct sweet_elf32_phdr))
++		return false;
++	const struct sweet_elf32_phdr *ph = (const void *)(s_mdt_buf + eh->e_phoff);
++	static const uint32_t starts[] = { 0xc17c0000u, 0xc35e2000u, 0xc386c000u };
++	static const uint32_t sizes[] = { 0x1e21000u, 0x287000u, 0x1d47000u };
++	for (unsigned i = 0; i < 3u; i++) {
++		const struct sweet_elf32_phdr *p = &ph[17u + i];
++		if (p->p_type != 1u || p->p_vaddr != starts[i] || p->p_memsz != sizes[i] ||
++		    p->p_paddr != PIL_MPSS_PHYS_BASE + (starts[i] - 0xc0000000u)) return false;
++	}
++	return ph[19].p_filesz == 0u;
++}
++
++static void
++s5b_dump_words(vm_offset_t base, const char *name, uint32_t off)
++{
++	printf("WIFI PROBE: MBA record %s va=%08x %08x %08x %08x %08x %08x\n",
++	    name, 0xc0000000u + off, probe_rd32(base, off), probe_rd32(base, off + 4u),
++	    probe_rd32(base, off + 8u), probe_rd32(base, off + 12u), probe_rd32(base, off + 16u));
++}
++
++static bool
++s5b_dump_records(vm_offset_t base)
++{
++	/* Offsets in the checked Poplar segments only. Never follow dump pointers. */
++	static const struct {
++		const char *name;
++		uint32_t slot, desc, entry, record, state, prefix;
++	} tasks[] = {
++		{ "fs", 0x35e3204, 0x223ae54, 0xc08d6ec0, 0x35e2208, 0x386c2e0, 0x7366 },
++		{ "fs_async_put", 0x35e3244, 0x223ae94, 0xC08EBDEC, 0x35e221c, 0x386c2f0, 0x615f7366 },
++		{ "fs_qmi_service", 0x35e3248, 0x223afdc, 0xc08ebe30, 0x35e226c, 0x386c330, 0x715f7366 },
++		{ "memshare_qmiclient", 0x35e31f0, 0x223c884, 0xc165ab90, 0x35e26a4, 0x386c5b0, 0x736d656d },
++		{ "diag", 0x35e3260, 0x223a6f4, 0xc0894800, 0x35e2140, 0x386c260, 0x67616964 }
++	};
++	for (unsigned i = 0; i < 5u; i++) {
++		if (probe_rd32(base, tasks[i].slot) != 0xc0000000u + tasks[i].desc ||
++		    probe_rd32(base, tasks[i].desc + 12u) != tasks[i].entry ||
++		    probe_rd32(base, tasks[i].desc + 44u) != 0xc0000000u + tasks[i].record) {
++			printf("WIFI PROBE: MBA retention check failed at %s\n", tasks[i].name);
++			return false;
++		}
++	}
++	for (unsigned i = 0; i < 5u; i++) {
++		s5b_dump_words(base, tasks[i].name, tasks[i].record);
++		uint32_t state = tasks[i].state;
++		printf("WIFI PROBE: MBA state %s va=%08x %08x %08x %08x %08x\n",
++		    tasks[i].name, 0xc0000000u + state, probe_rd32(base, state),
++		    probe_rd32(base, state + 4u), probe_rd32(base, state + 8u), probe_rd32(base, state + 12u));
++	}
++	s5b_dump_words(base, "rcinit", 0x4cd2fe4u);
++	/* Look for the selected task names in the two candidate RCINIT arrays. */
++	unsigned hits = 0, nonzero = 0;
++	for (uint32_t off = 0x4cd1380u; off < 0x4cd4c40u; off += 4u) {
++		uint32_t w = probe_rd32(base, off);
++		if (!w) continue;
++		nonzero++;
++		if (hits >= 24u) continue;
++		for (unsigned i = 0; i < 5u; i++) {
++			if (w == 0xc0000000u + tasks[i].desc || w == probe_rd32(base, tasks[i].desc) ||
++			    w == 0xc0000000u + tasks[i].record ||
++			    w == tasks[i].prefix) {
++				s5b_dump_words(base, "rcinit-before", off - 20u);
++				s5b_dump_words(base, tasks[i].name, off);
++				s5b_dump_words(base, "rcinit-after", off + 20u);
++				hits++;
++				break;
++			}
++		}
++	}
++	printf("WIFI PROBE: MBA RCINIT candidate words_nonzero=%u matches=%u\n", nonzero, hits);
++	return true;
++}
++
++static void
++s5b_recover_mba(void)
++{
++	int proxy = 0;
++	(void)PE_parse_boot_argn("wlan_mss_proxy", &proxy, sizeof(proxy));
++	if (s_dump_recovery || !s_mpss_boot_ok || !mpss_time.fatal || !s5b.mpss_err_fatal_dumped ||
++	    proxy != 1 || !s_mba_va || !s_rmb_va || !s_fw_mba.found || s_mba_size < 4u ||
++	    s_mba_size > PIL_MBA_DP_SIZE || !s5b_dump_layout() ||
++	    probe_rd32(s_rmb_va, RMB_MBA_STATUS_REG) != STATUS_AUTH_COMPLETE) {
++		printf("WIFI PROBE: MBA recovery preflight rejected\n");
++		return;
++	}
++	vm_offset_t halt = ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE);
++	vm_offset_t rst = ml_io_map(GCC_MSS_RESTART_PHYS_BASE, GCC_MSS_RESTART_SIZE);
++	if (!halt || !rst || probe_rd32(rst, 0u) != 0u || !s5b_dump_stop(halt, rst)) {
++		printf("WIFI PROBE: MBA recovery shutdown failed\n");
++		return;
++	}
++	s_dump_recovery = true;
++	s_mpss_boot_ok = false;
++	printf("WIFI PROBE: MBA recovery reset confirmed, loading MBA only\n");
++	probe_stage4_5_active_mba_load();
++	bool captured = false;
++	if (s_mba_boot_ok && s_dump_mba_assigned &&
++	    probe_rd32(s_rmb_va, RMB_PBL_STATUS_REG) == STATUS_PBL_SUCCESS &&
++	    sweet_scm_assign_mem(PIL_MPSS_PHYS_BASE, PIL_MPSS_SIZE,
++	    QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW) == 0) {
++		printf("WIFI PROBE: MBA recovery MPASSIGN to HLOS accepted\n");
++		vm_offset_t base = ml_io_map_unmappable(PIL_MPSS_PHYS_BASE, PIL_MPSS_SIZE, SWEET_VM_WIMG_WCOMB);
++		if (base) {
++			captured = s5b_dump_records(base);
++			ml_io_unmap(base, PIL_MPSS_SIZE);
++		}
++		int rc = sweet_scm_assign_mem(PIL_MPSS_PHYS_BASE, PIL_MPSS_SIZE,
++		    QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
++		printf("WIFI PROBE: MBA recovery MPSS restore rc=%d\n", rc);
++	}
++	bool stopped = s5b_dump_stop(halt, rst);
++	int reclaim = -1;
++	if (stopped && s_dump_mba_assigned) {
++		reclaim = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
++		    QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW);
++	}
++	printf("WIFI PROBE: MBA recovery captured=%d stopped=%d mba_reclaim=%d\n",
++	    captured, stopped, reclaim);
++	s_mba_boot_ok = false;
++}
++
 +static void
 +probe_stage5b_wlfw_bringup(void)
 +{
@@ -8320,6 +8492,8 @@ new file mode 100644
 +	/* Pump IPCRTR up to 25 seconds for PD/TFTP/RMTFS traffic & WLFW (0x45) server arrival */
 +	bool captured_pre_poll = false;
 +	unsigned task_retries = 0;
++	int recover = 0;
++	(void)PE_parse_boot_argn("wlan_mba_dump", &recover, sizeof(recover));
 +	printf("WIFI PROBE: [5B.3] Pumping IPCRTR up to 25000 ms for MPSS services & wlan_pd...\n");
 +	for (unsigned ms = 0u; ms < 25000u; ms++) {
 +		s5b.current_ms = ms;
@@ -8328,6 +8502,7 @@ new file mode 100644
 +		    s5b_rmtfs_ticks() - mpss_time.fatal >= (task_retries ? mpss_time.hz * 2u : mpss_time.hz / 4u)) {
 +			s5b_capture_task_state("post-fatal retry");
 +			task_retries++;
++			if (recover == 1 && task_retries == 2u) break;
 +		}
 +		if (s5b.wlfw_up || (ms > 0u && ms % 2000u == 0u)) {
 +			s5b_flush_efs_trace();
@@ -8397,6 +8572,10 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);
++	if (recover == 1 && s5b.mpss_err_fatal_dumped) {
++		s5b_recover_mba();
++		return;
++	}
 +	if (!s5b.wlfw_up) {
 +		printf("WIFI PROBE: [5B.4] NOTICE: WLFW (0x45) did not arrive within 25000 ms (hello=%d notif=%d wlan_pd=%d st=0x%x).\n\n",
 +		    s5b.hello_recvd ? 1 : 0, s5b.servreg_notif_up ? 1 : 0, s5b.wlan_pd_started ? 1 : 0, s5b.wlan_pd_state);

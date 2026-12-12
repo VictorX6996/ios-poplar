@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8142 @@
+@@ -0,0 +1,8154 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -6321,6 +6321,7 @@ new file mode 100644
 +	bool dump_smem_tail = false;
 +	bool bulk = false;
 +	uint32_t bulk_hash = 0;
++	uint32_t bulk_batches = 0;
 +	const char *efs_bank = NULL;
 +	uint64_t start = 0, ufs = 0, copy = 0, clean = 0, readback = 0;
 +	uint64_t copied = 0;
@@ -6420,6 +6421,7 @@ new file mode 100644
 +							efs_bank = part;
 +							start = s5b_rmtfs_ticks();
 +						}
++						bool batch = efs_bank && bytes > 512u;
 +						while (done < (uint32_t)bytes) {
 +							uint32_t chunk = (uint32_t)bytes - done;
 +							if (chunk > sizeof(s_5b_rmtfs_io_buf)) {
@@ -6435,10 +6437,20 @@ new file mode 100644
 +								rw_err = urc;
 +								break;
 +							}
++							volatile uint32_t *dst = (volatile uint32_t *)(s_rmtfs_va + phys_off + done);
 +							for (uint32_t k = 0u; k < chunk; k += 4u) {
 +								uint32_t w = s5b_rd_le32(s_5b_rmtfs_io_buf + k);
 +								source_hash = (source_hash ^ w) * 16777619u;
-+								probe_wr32(s_rmtfs_va, phys_off + done + k, w);
++								if (batch) {
++									dst[k / 4u] = w;
++								} else {
++									probe_wr32(s_rmtfs_va, phys_off + done + k, w);
++								}
++							}
++							if (batch) {
++								/* Complete shared RAM stores once per UFS chunk before the final clean. */
++								__asm__ volatile("dsb sy" ::: "memory");
++								bulk_batches++;
 +							}
 +							done += chunk;
 +							if (efs_bank) {
@@ -6449,7 +6461,7 @@ new file mode 100644
 +						sweet_dcache_clean_poc(s_rmtfs_va + phys_off, (size_t)bytes);
 +						uint64_t after_clean = efs_bank ? s5b_rmtfs_ticks() : 0;
 +						clean += after_clean - before_clean;
-+						if (efs_bank && bytes > 512u) {
++						if (batch) {
 +							bulk = true;
 +							bulk_hash = source_hash;
 +						} else {
@@ -6504,13 +6516,13 @@ new file mode 100644
 +		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
 +		char timing[384] = {0};
-+		snprintf(timing, sizeof(timing), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu bulk_scan_skipped=%u bulk_source=%08x\n",
++		snprintf(timing, sizeof(timing), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu ticks: ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu bulk_scan_skipped=%u bulk_source=%08x bulk_batches=%u\n",
 +		    txn, efs_bank, (unsigned long long)copied, read_error, sent ? 1u : 0u,
 +		    (unsigned long long)hz, (unsigned long long)ufs, (unsigned long long)copy,
 +		    (unsigned long long)clean, (unsigned long long)readback,
 +		    (unsigned long long)(reply_start - start - ufs - copy - clean - readback),
 +		    (unsigned long long)(end - reply_start), (unsigned long long)(end - start),
-+		    bulk ? 1u : 0u, bulk_hash);
++		    bulk ? 1u : 0u, bulk_hash, bulk_batches);
 +		if (bulk) {
 +			if (!efs_trace.timing[0]) {
 +				memcpy(efs_trace.timing, timing, sizeof(timing));

@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8338 @@
+@@ -0,0 +1,8447 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4269,6 +4269,105 @@ new file mode 100644
 +	return false;
 +}
 +
++/* Inspect only published SMEM. Firmware addresses below are search keys,
++ * never AP pointers. A reference alone cannot establish a lock owner. */
++static bool
++s5b_task_line(const char *line)
++{
++	static const char *const keys[] = {
++		"rcinit", "handshake", "initgroups", "mutex", "lock owner", "lock_owner",
++		"d15b85e8", "d15d90d8", "c4cd2fe4", "memshare", "diag", "efs",
++		"rmts", "fs_", "fs task", "task fs", "task=fs", "thread=fs",
++		"owner", "waiter", "blocked", "pending task", "task:", "thread:", "handshak",
++		"c08d6ec0", "c08ebdec", "c08ebe30", "c165ab90", "c0894800"
++	};
++	char lower[160];
++	unsigned n = 0;
++	for (; n < sizeof(lower) - 1u && line[n]; n++) {
++		char c = line[n];
++		lower[n] = (c >= 'A' && c <= 'Z') ? (char)(c + 'a' - 'A') : c;
++	}
++	lower[n] = 0;
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		for (unsigned j = 0; j < n; j++) {
++			if (lower[j] == keys[i][0] && !strncmp(lower + j, keys[i], strlen(keys[i]))) return true;
++		}
++	}
++	return strcmp(lower, "fs") == 0;
++}
++
++static void
++s5b_task_records(const char *heap, uint16_t item, vm_offset_t va, uint32_t off, uint32_t size)
++{
++	static const struct { uint32_t word; const char *name; } refs[] = {
++		{ 0xd15b85e8u, "fs-lock-A" }, { 0xd15d90d8u, "fs-lock-B" },
++		{ 0xc4cd2fe4u, "rcinit-table" }, { 0xc08d6ec0u, "fs" },
++		{ 0xc08ebdecu, "fs_async_put" }, { 0xc08ebe30u, "fs_qmi_service" },
++		{ 0xc165ab90u, "memshare_qmiclient" }, { 0xc0894800u, "diag" },
++		{ 0xf81c0090u, "QDB-Read-done" }, { 0xf8030008u, "QDB-auth-failure" },
++		{ 0xf8032080u, "QDB-decompress-done" }, { 0xf8000348u, "QDB-fs-qmi-init" }
++	};
++	char line[160];
++	unsigned used = 0, hits = 0, seen = 0;
++	uint32_t limit = size < 65536u ? size : 65536u;
++	limit &= ~3u;
++	for (uint32_t pos = 0; pos < limit; pos += 4u) {
++		uint32_t word = probe_rd32(va, off + pos);
++		for (unsigned i = 0; i < sizeof(refs) / sizeof(refs[0]); i++) {
++			if (word == refs[i].word && !(seen & (1u << i))) {
++				seen |= 1u << i;
++				printf("WIFI PROBE: MPSS reference %s item=%u +0x%x %s\n",
++				    heap, item, pos, refs[i].name);
++			}
++		}
++		for (unsigned j = 0; j < 4u; j++) {
++			uint8_t c = (uint8_t)(word >> (8u * j));
++			bool printable = c >= 32u && c <= 126u;
++			if (printable) line[used++] = (char)c;
++			if (used && (!printable || used == sizeof(line) - 1u || pos + j + 1u == limit)) {
++				line[used] = 0;
++				if (used >= 2u && s5b_task_line(line) && hits++ < 16u) {
++					printf("WIFI PROBE: MPSS task text %s item=%u +0x%x %s\n",
++					    heap, item, pos + j + (printable ? 1u : 0u) - used, line);
++				}
++				used = 0;
++			}
++		}
++	}
++	printf("WIFI PROBE: MPSS task scan %s item=%u bytes=%u/%u text_hits=%u ref_mask=0x%x\n",
++	    heap, item, limit, size, hits, seen);
++}
++
++static void
++s5b_capture_task_state(const char *phase)
++{
++	static const uint16_t items[] = { 6u, 408u, 409u, 421u };
++	const uint32_t span = 0xc1000u;
++	if (!s_smem_base_va) s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, span);
++	vm_offset_t va = s_smem_base_va;
++	bool global = va && probe_rd32(va, 0u) != 0x54525024u && probe_rd32(va, 0xc0u) == 1u;
++	unsigned sources = 0;
++	printf("WIFI PROBE: MPSS task snapshot %s ticks=%llu fatal=%llu\n", phase,
++	    (unsigned long long)s5b_rmtfs_ticks(), (unsigned long long)mpss_time.fatal);
++	for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
++		uint16_t id = items[i];
++		uint32_t off, size, entry = 0xd0u + id * 16u;
++		if (s5b_smem_get_item(id, &off, &size) && !(off & 3u) && size >= 4u &&
++		    off >= 0x30u && off <= s_smem_p07_sz && size <= s_smem_p07_sz - off) {
++			s5b_task_records("p[07]", id, s5b.part_va, off, size);
++			sources |= 1u << i;
++		}
++		if (!global || !probe_rd32(va, entry) || (probe_rd32(va, entry + 12u) & ~3u)) continue;
++		off = probe_rd32(va, entry + 4u);
++		size = probe_rd32(va, entry + 8u);
++		if ((off & 3u) || off < 0x20d0u || off >= span || size < 4u || size > span - off) continue;
++		s5b_task_records("global", id, va, off, size);
++		sources |= 1u << (i + 4u);
++	}
++	printf("WIFI PROBE: MPSS task sources 6/408/409/421 private=0x%x global=0x%x (SMEM only)\n",
++	    sources & 15u, sources >> 4);
++}
++
 +static void
 +s5b_log_mpss_item(const char *checkpoint, const char *heap, uint16_t item,
 +    vm_offset_t va, uint32_t off, uint32_t size)
@@ -4767,6 +4866,10 @@ new file mode 100644
 +		return;
 +	}
 +	s5b.mpss_err_fatal_dumped = true;
++	s5b_capture_task_state("ERR-FATAL");
++	printf("WIFI PROBE: MPSS task evidence at fatal fs_0x15=%u memshare_queries=%u diag_ctrl=%u diag_data=%u\n",
++	    efs_trace.fs_announcements, s5b.memshare_client1_queries,
++	    s5b.diag[0].packets, s5b.diag[1].packets);
 +
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
@@ -8216,10 +8319,16 @@ new file mode 100644
 +
 +	/* Pump IPCRTR up to 25 seconds for PD/TFTP/RMTFS traffic & WLFW (0x45) server arrival */
 +	bool captured_pre_poll = false;
++	unsigned task_retries = 0;
 +	printf("WIFI PROBE: [5B.3] Pumping IPCRTR up to 25000 ms for MPSS services & wlan_pd...\n");
 +	for (unsigned ms = 0u; ms < 25000u; ms++) {
 +		s5b.current_ms = ms;
 +		s5b_pump_all();
++		if (s5b.mpss_err_fatal_dumped && task_retries < 2u &&
++		    s5b_rmtfs_ticks() - mpss_time.fatal >= (task_retries ? mpss_time.hz * 2u : mpss_time.hz / 4u)) {
++			s5b_capture_task_state("post-fatal retry");
++			task_retries++;
++		}
 +		if (s5b.wlfw_up || (ms > 0u && ms % 2000u == 0u)) {
 +			s5b_flush_efs_trace();
 +		}

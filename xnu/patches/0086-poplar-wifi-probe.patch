@@ -6214,8 +6214,8 @@ new file mode 100644
 +			memcpy(path, pv, cn);
 +		}
 +		uint32_t cid = 0u;
-+		if (s5b_str_contains(path, "fsg_oem_1"))      cid = 5u;
-+		else if (s5b_str_contains(path, "fsg_oem_2")) cid = 6u;
++		if (strcmp(path, "/boot/modem_fsg_oem_1") == 0 ||
++		    strcmp(path, "/boot/modem_fsg_oem_2") == 0) cid = 0u;
 +		else if (s5b_str_contains(path, "fsg"))       cid = 3u;
 +		else if (s5b_str_contains(path, "fsc"))       cid = 4u;
 +		else if (s5b_str_contains(path, "fs1"))       cid = 1u;

@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8683 @@
+@@ -0,0 +1,8743 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2577,6 +2577,7 @@ new file mode 100644
 +#define STATUS_AUTH_COMPLETE        0x4
 +
 +static inline uint64_t s5b_rmtfs_ticks(void);
++static void s5b_trace_axi(const char *stage);
 +
 +static struct {
 +	uint64_t q6, release, ready, fatal, hello, advertised, first_request, first_read;
@@ -2595,10 +2596,12 @@ new file mode 100644
 +{
 +	if ((bits & 2u) && !mpss_time.ready) {
 +		mpss_time.ready = now;
++		s5b_trace_axi("SMP2P-ready");
 +		mpss_mark("SMP2P-ready", now);
 +	}
 +	if ((bits & 1u) && !mpss_time.fatal) {
 +		mpss_time.fatal = now;
++		s5b_trace_axi("ERR-FATAL");
 +		mpss_mark("ERR-FATAL", now);
 +	}
 +}
@@ -2665,6 +2668,47 @@ new file mode 100644
 +static vm_offset_t s_rmb_va      = 0;
 +static vm_offset_t s_rmtfs_va    = 0;
 +static vm_offset_t s_smem_base_va = 0;
++
++static const unsigned s5b_halt_ports[] = {
++	TCSR_HALT_Q6_OFFSET, TCSR_HALT_MODEM_OFFSET, TCSR_HALT_NC_OFFSET
++};
++static vm_offset_t s_trace_halt;
++
++struct s5b_axi_sample {
++	uint64_t ticks;
++	uint32_t state[3][3];
++};
++static struct s5b_axi_sample s_efs_axi;
++
++static void
++s5b_sample_axi(vm_offset_t halt, struct s5b_axi_sample *sample)
++{
++	sample->ticks = s5b_rmtfs_ticks();
++	for (unsigned i = 0; i < 3u; i++) {
++		vm_offset_t port = halt + s5b_halt_ports[i];
++		sample->state[i][0] = probe_rd32(port, AXI_HALTREQ_OFF);
++		sample->state[i][1] = probe_rd32(port, AXI_HALTACK_OFF);
++		sample->state[i][2] = probe_rd32(port, AXI_IDLE_OFF);
++	}
++}
++
++static void
++s5b_print_axi(const char *stage, const struct s5b_axi_sample *sample)
++{
++	const uint32_t (*state)[3] = sample->state;
++	printf("WIFI PROBE: AXI %s req/ack/idle Q6=%x/%x/%x modem=%x/%x/%x NC=%x/%x/%x ticks=%llu\n",
++	    stage, state[0][0], state[0][1], state[0][2], state[1][0], state[1][1],
++	    state[1][2], state[2][0], state[2][1], state[2][2], (unsigned long long)sample->ticks);
++}
++
++static void
++s5b_trace_axi(const char *stage)
++{
++	if (!s_trace_halt) return;
++	struct s5b_axi_sample sample;
++	s5b_sample_axi(s_trace_halt, &sample);
++	s5b_print_axi(stage, &sample);
++}
 +
 +static void
 +probe_stage4_5_active_mba_load(void)
@@ -2756,6 +2800,10 @@ new file mode 100644
 +	s_dump_gcc = gcc_va;
 +	s_dump_bimc = bimc_va;
 +	s_dump_vote = vote_va;
++	int trace = 0;
++	(void)PE_parse_boot_argn("wlan_mba_dump", &trace, sizeof(trace));
++	s_trace_halt = trace == 1 && !s_dump_recovery ? halt_va : 0;
++	s5b_trace_axi("before-clocks");
 +
 +	/* 6. TCSR AXI Halt Port Status & Release (halt_q6, halt_nc, halt_modem) */
 +	uint32_t q6_req   = *(volatile uint32_t *)(halt_va + TCSR_HALT_Q6_OFFSET + AXI_HALTREQ_OFF);
@@ -3037,6 +3085,7 @@ new file mode 100644
 +	/* 22. Bring Hexagon Core Out of Reset (clear Q6SS_CORE_ARES and Q6SS_STOP_CORE; KEEP BUS_ARES_ENA) */
 +	if (!s_dump_recovery) memset(&mpss_time, 0, sizeof(mpss_time));
 +	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(mpss_time.hz));
++	s5b_trace_axi("before-MBA");
 +	uint32_t q6_rst = *(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG);
 +	q6_rst &= ~(Q6SS_CORE_ARES | Q6SS_STOP_CORE);
 +	*(volatile uint32_t *)(q6_va + QDSP6SS_RESET_REG) = q6_rst;
@@ -3110,6 +3159,7 @@ new file mode 100644
 +		    last_pbl, last_mba, last_dbg);
 +	}
 +	s_mba_boot_ok = success;
++	s5b_trace_axi(success ? "MBA-ready" : "MBA-failed");
 +
 +	/*
 +	 * 25. Post-Poll Register Audit (RMB 0x00..0x20 & GCC ONLY).
@@ -3243,6 +3293,7 @@ new file mode 100644
 +		if (want_status == STATUS_AUTH_COMPLETE && st == want_status) {
 +			uint64_t observed = s5b_rmtfs_ticks();
 +			s5b_sample_early_ready();
++			s5b_trace_axi("MPSS-auth");
 +			mpss_mark("MPSS-auth-observed", observed);
 +		}
 +		if (st != last_st || i == 0u || i == iters || st == want_status || (int32_t)st < 0) {
@@ -3692,6 +3743,7 @@ new file mode 100644
 +	}
 +
 +	/* Trigger full MPSS segment authentication & Hexagon MPSS boot (pil-msa.c:807-812) */
++	s5b_trace_axi("before-MPSS-release");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_PMI_CODE_START_REG) = min_paddr;
 +	__asm__ volatile("dmb sy" ::: "memory");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_MBA_COMMAND_REG) = CMD_LOAD_READY;
@@ -4863,6 +4915,10 @@ new file mode 100644
 +static void
 +s5b_flush_efs_trace(void)
 +{
++	if (s_efs_axi.ticks) {
++		s5b_print_axi("EFS-bulk-reply", &s_efs_axi);
++		s_efs_axi.ticks = 0;
++	}
 +	if (efs_trace.timing[0][0]) {
 +		printf("%s", efs_trace.timing[0]);
 +		printf("%s", efs_trace.timing[1]);
@@ -6781,6 +6837,7 @@ new file mode 100644
 +				efs_trace.bulk_txn = txn;
 +			}
 +			s5b_sample_fifo(&efs_trace.reply, end);
++			if (s_trace_halt && sent && !read_error) s5b_sample_axi(s_trace_halt, &s_efs_axi);
 +			efs_trace.frame_pending = true;
 +		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -7570,6 +7627,7 @@ new file mode 100644
 +		if (cmd == QRTR_TYPE_HELLO) {
 +			if (!s5b.hello_recvd) {
 +				mpss_time.hello = s5b_rmtfs_ticks();
++				s5b_trace_axi("QRTR-HELLO");
 +				mpss_mark("QRTR-HELLO", mpss_time.hello);
 +			}
 +			s5b.qrtr_hello_count++;
@@ -7666,6 +7724,7 @@ new file mode 100644
 +			if (efs_trace.bulk_start && !efs_trace.client_close &&
 +			    cnode == efs_trace.bulk_node && cport == efs_trace.bulk_port) {
 +				efs_trace.client_close = s5b_rmtfs_ticks();
++				s5b_trace_axi("EFS-bulk-close");
 +				mpss_mark("EFS-bulk-DEL_CLIENT", efs_trace.client_close);
 +			}
 +			if (cnode != QRTR_NODE_APPS) {
@@ -7767,6 +7826,7 @@ new file mode 100644
 +		if (qtype == QMI_MSG_REQUEST) {
 +			if (!mpss_time.first_request) {
 +				mpss_time.first_request = s5b_rmtfs_ticks();
++				s5b_trace_axi("first-EFS-request");
 +				mpss_mark("first-EFS-request", mpss_time.first_request);
 +			}
 +			if (qmsg == 3u && !mpss_time.first_read) {
@@ -8226,10 +8286,6 @@ new file mode 100644
 +	return true;
 +}
 +
-+static const unsigned s5b_halt_ports[] = {
-+	TCSR_HALT_Q6_OFFSET, TCSR_HALT_MODEM_OFFSET, TCSR_HALT_NC_OFFSET
-+};
-+
 +static void
 +s5b_halt_snapshot(vm_offset_t halt, const char *stage)
 +{
@@ -8242,16 +8298,9 @@ new file mode 100644
 +	uint32_t bimc = probe_rd32(s_dump_bimc, GCC_BIMC_MSS_Q6_AXI_CBCR_OFF);
 +	uint32_t vote = probe_rd32(s_dump_vote, GCC_APCS_CLK_ENA_VOTE_OFF);
 +	uint32_t vote1 = probe_rd32(s_dump_vote, GCC_APCS_CLK_ENA_VOTE_1_OFF);
-+	uint32_t state[3][3];
-+	for (unsigned i = 0; i < 3u; i++) {
-+		vm_offset_t port = halt + s5b_halt_ports[i];
-+		state[i][0] = probe_rd32(port, AXI_HALTREQ_OFF);
-+		state[i][1] = probe_rd32(port, AXI_HALTACK_OFF);
-+		state[i][2] = probe_rd32(port, AXI_IDLE_OFF);
-+	}
-+	printf("WIFI PROBE: AXI %s req/ack/idle Q6=%x/%x/%x modem=%x/%x/%x NC=%x/%x/%x\n",
-+	    stage, state[0][0], state[0][1], state[0][2], state[1][0], state[1][1],
-+	    state[1][2], state[2][0], state[2][1], state[2][2]);
++	struct s5b_axi_sample sample;
++	s5b_sample_axi(halt, &sample);
++	s5b_print_axi(stage, &sample);
 +	printf("WIFI PROBE: AXI %s AHB=%x SNOC=%x MNOC=%x Q6BIMC=%x BIMC_Q6=%x votes=%x/%x\n",
 +	    stage, ahb, snoc, mnoc, q6b, bimc, vote, vote1);
 +	printf("WIFI PROBE: AXI %s ticks=%llu FIFO head/tail RX=%u/%u TX=%u/%u smem_next=%u\n",
@@ -8318,10 +8367,20 @@ new file mode 100644
 +		if (!page || pa != TCSR_MSS_HALT_PHYS_BASE + s5b_halt_ports[i]) return false;
 +	}
 +	s5b_halt_snapshot(halt, s_dump_recovery ? "before-MBA-stop" : "before-MPSS-stop");
-+	for (unsigned i = 0; i < 3u; i++) {
++	/* Only the first MPSS stop may skip an idle Q6. MBA cleanup still requires ACK. */
++	vm_offset_t q6 = halt + TCSR_HALT_Q6_OFFSET;
++	bool skip_q6 = !s_dump_recovery && probe_rd32(q6, AXI_HALTREQ_OFF) == 0u &&
++	    (probe_rd32(q6, AXI_IDLE_OFF) & 1u);
++	if (skip_q6) printf("WIFI PROBE: AXI skip Q6 halt (already idle)\n");
++	for (unsigned i = skip_q6 ? 1u : 0u; i < 3u; i++) {
 +		bool ok = s5b_halt_port(halt + s5b_halt_ports[i], s5b_halt_ports[i]);
 +		s5b_halt_snapshot(halt, stages[i]);
 +		if (!ok) return false;
++		if (skip_q6 && (probe_rd32(q6, AXI_HALTREQ_OFF) ||
++		    !(probe_rd32(q6, AXI_IDLE_OFF) & 1u))) {
++			printf("WIFI PROBE: AXI Q6 idle recheck failed %s, aborting reset\n", stages[i]);
++			return false;
++		}
 +	}
 +	*(volatile uint32_t *)rst = 1u;
 +	__asm__ volatile("dsb sy" ::: "memory");
@@ -8569,6 +8628,7 @@ new file mode 100644
 +			break;
 +		}
 +		if ((ms % 2000u) == 0u && ms > 0u) {
++			s5b_trace_axi("heartbeat");
 +			if (s5b.mpss_err_fatal_dumped && (ms == 18000u || ms == 22000u)) {
 +				s5b_trace_smd_diag("post-fatal");
 +				s5b_log_mpss_reason("post-fatal retry");

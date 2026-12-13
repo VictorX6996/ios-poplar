@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8743 @@
+@@ -0,0 +1,8870 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2701,10 +2701,90 @@ new file mode 100644
 +	    state[1][2], state[2][0], state[2][1], state[2][2], (unsigned long long)sample->ticks);
 +}
 +
++struct s5b_axi_run {
++	const char *stage;
++	struct s5b_axi_sample first;
++	uint64_t last;
++	uint32_t detail, count;
++};
++
++/* Reserve room for the fixed checkpoints even if every poll changes. */
++static struct {
++	bool active;
++	unsigned used, polls, samples, dropped, transitions;
++	uint32_t modem_idle;
++	uint64_t first_change, last_change;
++	struct s5b_axi_run runs[192];
++} s_load_axi;
++
++static void
++s5b_load_axi(const char *stage, uint32_t detail, bool poll)
++{
++	if (!s_load_axi.active) return;
++	struct s5b_axi_sample sample;
++	s5b_sample_axi(s_trace_halt, &sample);
++	uint32_t idle = sample.state[1][2];
++	if (s_load_axi.samples && idle != s_load_axi.modem_idle) {
++		if (!s_load_axi.transitions) s_load_axi.first_change = sample.ticks;
++		s_load_axi.transitions++;
++		s_load_axi.last_change = sample.ticks;
++	}
++	s_load_axi.modem_idle = idle;
++	s_load_axi.samples++;
++
++	if (poll && s_load_axi.used && !s_load_axi.dropped) {
++		struct s5b_axi_run *prev = &s_load_axi.runs[s_load_axi.used - 1u];
++		if (prev->stage == stage && prev->detail == detail &&
++		    !memcmp(prev->first.state, sample.state, sizeof(sample.state))) {
++			prev->last = sample.ticks;
++			prev->count++;
++			return;
++		}
++	}
++	if ((poll && s_load_axi.polls >= 64u) ||
++	    s_load_axi.used >= sizeof(s_load_axi.runs) / sizeof(s_load_axi.runs[0])) {
++		s_load_axi.dropped++;
++		return;
++	}
++	if (poll) s_load_axi.polls++;
++	struct s5b_axi_run *run = &s_load_axi.runs[s_load_axi.used++];
++	run->stage = stage;
++	run->first = sample;
++	run->last = sample.ticks;
++	run->detail = detail;
++	run->count = 1u;
++}
++
++static void
++s5b_flush_load_axi(void)
++{
++	if (!s_load_axi.active) return;
++	s_load_axi.active = false;
++	uint64_t hz;
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++	printf("WIFI PROBE: AXI d9k samples=%u runs=%u dropped=%u hz=%llu req/ack/idle\n",
++	    s_load_axi.samples, s_load_axi.used, s_load_axi.dropped, (unsigned long long)hz);
++	for (unsigned i = 0; i < s_load_axi.used; i++) {
++		const struct s5b_axi_run *r = &s_load_axi.runs[i];
++		const uint32_t (*v)[3] = r->first.state;
++		printf("WIFI PROBE: AXI %s arg=%u Q6=%x/%x/%x modem=%x/%x/%x NC=%x/%x/%x ticks=%llu last=%llu n=%u\n",
++		    r->stage, r->detail, v[0][0], v[0][1], v[0][2], v[1][0], v[1][1], v[1][2],
++		    v[2][0], v[2][1], v[2][2], (unsigned long long)r->first.ticks,
++		    (unsigned long long)r->last, r->count);
++	}
++	printf("WIFI PROBE: AXI d9k modem_idle_changes=%u first=%llu last=%llu\n",
++	    s_load_axi.transitions, (unsigned long long)s_load_axi.first_change,
++	    (unsigned long long)s_load_axi.last_change);
++}
++
 +static void
 +s5b_trace_axi(const char *stage)
 +{
 +	if (!s_trace_halt) return;
++	if (s_load_axi.active) {
++		s5b_load_axi(stage, 0u, false);
++		return;
++	}
 +	struct s5b_axi_sample sample;
 +	s5b_sample_axi(s_trace_halt, &sample);
 +	s5b_print_axi(stage, &sample);
@@ -2727,6 +2807,16 @@ new file mode 100644
 +	}
 +
 +	printf("WIFI PROBE: [4.5] Gate: wlan_stage4_5_load=1 ACTIVE.\n");
++
++	int trace = 0;
++	(void)PE_parse_boot_argn("wlan_mba_dump", &trace, sizeof(trace));
++	s_trace_halt = trace == 1 && !s_dump_recovery ?
++	    ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE) : 0;
++	if (s_trace_halt) {
++		memset(&s_load_axi, 0, sizeof(s_load_axi));
++		s_load_axi.active = true;
++		s5b_trace_axi("before-proxy");
++	}
 +
 +	int mss_proxy = 0;
 +	(void)PE_parse_boot_argn("wlan_mss_proxy", &mss_proxy, sizeof(mss_proxy));
@@ -2752,9 +2842,11 @@ new file mode 100644
 +	s_mba_va = mba_va;
 +
 +	/* 2. Stream mba.mbn directly from UFS into 0x94100000 (via FAT16 chain if audited, else raw offset) */
++	s5b_trace_axi("MBA-read");
 +	int err = (s_fat16_valid && s_fw_mba.found) ?
 +	    sweet_modem_fat16_read(s_mba_start_clus, s_mba_size, (void *)mba_va) :
 +	    sweet_ufs_read_part("modem", s_mba_part_off, (void *)mba_va, s_mba_size);
++	s5b_trace_axi("MBA-read-end");
 +	if (err != 0) {
 +		printf("WIFI PROBE: [4.5] ERROR: mba.mbn UFS read failed: %d\n", err);
 +		return;
@@ -2778,8 +2870,10 @@ new file mode 100644
 +
 +	/* 4.1 Sub-Phase 4.5H: TrustZone Memory Protection Assignment (MP_ASSIGN) for MBA+DP (1 MiB) */
 +	printf("WIFI PROBE: [4.5] Sub-Phase 4.5H: Reassigning MBA+DP (0x94100000, 1 MiB) HLOS (0x3) -> MSS_MSA (0xF)...\n");
++	s5b_trace_axi("MBA-assign");
 +	int assign_mba = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
 +	    QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
++	s5b_trace_axi("MBA-assign-end");
 +
 +	printf("WIFI PROBE: [4.5] MP_ASSIGN Result: MBA(1 MiB)=%s (%d)\n",
 +	    assign_mba == 0 ? "SUCCESS" : "FAILED", assign_mba);
@@ -2790,7 +2884,7 @@ new file mode 100644
 +	vm_offset_t gcc_va  = ml_io_map(GCC_MSS_AHB_PHYS_BASE, GCC_MSS_AHB_SIZE);
 +	vm_offset_t bimc_va = ml_io_map(GCC_BIMC_MSS_PHYS_BASE, GCC_BIMC_MSS_SIZE);
 +	vm_offset_t vote_va = ml_io_map(GCC_APCS_VOTE_PHYS_BASE, GCC_APCS_VOTE_SIZE);
-+	vm_offset_t halt_va = ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE);
++	vm_offset_t halt_va = s_trace_halt ? s_trace_halt : ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE);
 +	vm_offset_t rst_va  = ml_io_map(GCC_MSS_RESTART_PHYS_BASE, GCC_MSS_RESTART_SIZE);
 +
 +	if (!gcc_va || !bimc_va || !vote_va || !halt_va || !rst_va) {
@@ -2800,9 +2894,6 @@ new file mode 100644
 +	s_dump_gcc = gcc_va;
 +	s_dump_bimc = bimc_va;
 +	s_dump_vote = vote_va;
-+	int trace = 0;
-+	(void)PE_parse_boot_argn("wlan_mba_dump", &trace, sizeof(trace));
-+	s_trace_halt = trace == 1 && !s_dump_recovery ? halt_va : 0;
 +	s5b_trace_axi("before-clocks");
 +
 +	/* 6. TCSR AXI Halt Port Status & Release (halt_q6, halt_nc, halt_modem) */
@@ -2832,6 +2923,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [4.5] GCC_MSS_RESTART after deassert:  0x%08x\n",
 +	    *(volatile uint32_t *)(rst_va + 0x00));
 +	if (s_dump_recovery && probe_rd32(rst_va, 0u)) return;
++	s5b_trace_axi("MSS-reset-deasserted");
 +
 +	/* 8. Enable ALL 6 pil_mss_enable_clks() branches in pil-msa.c order (zero access to 0x00138004) */
 +	uint32_t init_ahb   = *(volatile uint32_t *)(gcc_va  + GCC_MSS_CFG_AHB_CBCR_OFF);
@@ -2923,6 +3015,7 @@ new file mode 100644
 +	    ahb_active ? "ACTIVE" : "GATED / FAILED");
 +
 +	/* 9. CRITICAL HARD SAFETY GATE: If AHB clock failed, ABORT immediately to prevent SError */
++	s5b_trace_axi("after-clocks");
 +	if (!ahb_active) {
 +		printf("WIFI PROBE: [4.5] HARD LOCK: MSS CFG AHB clock is GATED (val=0x%08x, CLK_OFF=1).\n", ahb_after);
 +		printf("WIFI PROBE: [4.5]   Skipping QDSP6SS & RMB MMIO accesses to PREVENT SError kernel panic.\n");
@@ -3097,6 +3190,7 @@ new file mode 100644
 +	q6_gfm |= Q6SS_CLK_ENA; /* BIT 1 */
 +	*(volatile uint32_t *)(q6_va + QDSP6SS_GFMUX_CTL_REG) = q6_gfm;
 +	__asm__ volatile("dmb sy" ::: "memory");
++	s5b_trace_axi("MBA-trigger");
 +	printf("WIFI PROBE: [4.5] Hexagon Core Boot Triggered: RESET=0x%08x, GFMUX=0x%08x (Q6SS MMIO closed for MBA XPU)\n",
 +	    q6_rst, q6_gfm);
 +
@@ -3113,6 +3207,7 @@ new file mode 100644
 +		uint32_t cur_pbl = *(volatile uint32_t *)(rmb_va + RMB_PBL_STATUS_REG);
 +		uint32_t cur_mba = *(volatile uint32_t *)(rmb_va + RMB_MBA_STATUS_REG);
 +		uint32_t cur_dbg = *(volatile uint32_t *)(rmb_va + RMB_MBA_DEBUG_INFO_REG);
++		s5b_load_axi("MBA-poll", cur_mba, true);
 +
 +		if (cur_pbl != last_pbl || cur_mba != last_mba || cur_dbg != last_dbg || iter == 0 || iter == 200) {
 +			printf("WIFI PROBE: [4.5]   t=%4d ms | PBL=0x%08x MBA=0x%08x DBG=0x%08x\n",
@@ -3295,6 +3390,8 @@ new file mode 100644
 +			s5b_sample_early_ready();
 +			s5b_trace_axi("MPSS-auth");
 +			mpss_mark("MPSS-auth-observed", observed);
++		} else {
++			s5b_load_axi(want_status == STATUS_AUTH_COMPLETE ? "MPSS-poll" : "MDT-poll", st, true);
 +		}
 +		if (st != last_st || i == 0u || i == iters || st == want_status || (int32_t)st < 0) {
 +			printf("WIFI PROBE: [5A]   t=%4u ms | %s MBA_STATUS=0x%08x\n",
@@ -3426,11 +3523,13 @@ new file mode 100644
 +	for (uint32_t i = 0u; i < 400u; i++) {
 +		free_uncached = probe_rd32(part_va, 0x0cu);
 +		free_cached   = probe_rd32(part_va, 0x10u);
++		s5b_load_axi("SMEM-poll", free_uncached, true);
 +		if (free_uncached > 0x20u) {
 +			break;
 +		}
 +		delay(5000);
 +	}
++	s5b_trace_axi("SMEM-wait-end");
 +	if (free_uncached > 0x20u) {
 +		/* Sample during the existing 400 ms SMP2P and GLINK settle window. */
 +		uint64_t settle = s5b_rmtfs_ticks();
@@ -3573,8 +3672,10 @@ new file mode 100644
 +	}
 +
 +	/* Step 5A.1: Read, validate, stage (0x94200000), and authenticate modem.mdt */
++	s5b_trace_axi("MDT-read");
 +	memset(s_mdt_buf, 0, sizeof(s_mdt_buf));
 +	int err = sweet_modem_fat16_read(s_fw_mdt.start_clus, s_fw_mdt.size, s_mdt_buf);
++	s5b_trace_axi("MDT-read-end");
 +	if (err != 0) {
 +		printf("WIFI PROBE: [5A.1] ERROR: failed reading modem.mdt from FAT16 (err=%d)\n\n", err);
 +		return;
@@ -3609,25 +3710,31 @@ new file mode 100644
 +
 +	printf("WIFI PROBE: [5A.1] Staging modem.mdt (%u B -> aligned 0x%llx) @ 0x%08llx; assigning HLOS -> MSS_MSA...\n",
 +	    s_fw_mdt.size, (unsigned long long)mdt_assign_sz, (unsigned long long)PIL_MDT_PHYS_BASE);
++	s5b_trace_axi("MDT-assign");
 +	if (sweet_scm_assign_mem(PIL_MDT_PHYS_BASE, mdt_assign_sz,
 +	        QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW) != 0) {
 +		printf("WIFI PROBE: [5A.1] ERROR: MP_ASSIGN for modem.mdt failed.\n\n");
 +		return;
 +	}
 +
++	s5b_trace_axi("MDT-assign-end");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_PMI_CODE_LENGTH_REG) = 0u;
 +	__asm__ volatile("dmb sy" ::: "memory");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_PMI_META_DATA_REG) = (uint32_t)PIL_MDT_PHYS_BASE;
 +	__asm__ volatile("dmb sy" ::: "memory");
++	s5b_trace_axi("MDT-before-command");
 +	*(volatile uint32_t *)(s_rmb_va + RMB_MBA_COMMAND_REG) = CMD_META_DATA_READY;
 +	__asm__ volatile("dmb sy" ::: "memory");
++	s5b_trace_axi("MDT-command");
 +
 +	uint32_t mdt_st = 0u;
 +	int mdt_wait_rc = probe_rmb_wait_status("5A.1", STATUS_META_DATA_AUTH_SUCCESS, 10000u, &mdt_st);
 +
 +	/* Reclaim 0x94200000 back to HLOS regardless of outcome (pil-msa.c:761) */
++	s5b_trace_axi("MDT-reclaim");
 +	(void)sweet_scm_assign_mem(PIL_MDT_PHYS_BASE, mdt_assign_sz,
 +	    QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX);
++	s5b_trace_axi("MDT-reclaim-end");
 +
 +	if (mdt_wait_rc != 0) {
 +		printf("WIFI PROBE: [5A.1] ERROR: modem.mdt auth failed (status=0x%08x (%d)).\n",
@@ -3691,6 +3798,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5A.2] PT_LOAD=%u [files=%u, pure_bss=%u] span=0x%08x..0x%08x total_memsz=0x%08x (%u B) total_filesz=0x%08x\n",
 +	    load_seg_cnt, file_seg_cnt, bss_seg_cnt, min_paddr, max_paddr, total_memsz, total_memsz, total_filesz);
 +
++	s5b_trace_axi("MPSS-map");
 +	vm_offset_t mpss_va = ml_io_map_unmappable(PIL_MPSS_PHYS_BASE, PIL_MPSS_SIZE, SWEET_VM_WIMG_WCOMB);
 +	if (!mpss_va) {
 +		printf("WIFI PROBE: [5A.2] ERROR: ml_io_map_unmappable(0x%llx, 0x%llx, WCOMB) returned NULL.\n\n",
@@ -3699,7 +3807,9 @@ new file mode 100644
 +	}
 +
 +	printf("WIFI PROBE: [5A.2] Mapped 112 MiB MPSS carveout via WCOMB (zeroing without dc zva)...\n");
++	s5b_trace_axi("MPSS-zero");
 +	sweet_io_zero((void *)mpss_va, (size_t)PIL_MPSS_SIZE);
++	s5b_trace_axi("MPSS-zero-end");
 +
 +	printf("WIFI PROBE: [5A.2] Streaming %u file-backed PT_LOAD segments into 0x8cc00000..0x93c00000...\n", file_seg_cnt);
 +	bool first_logged = false;
@@ -3711,7 +3821,9 @@ new file mode 100644
 +		}
 +		uint64_t rel_off = (uint64_t)ph->p_paddr - PIL_MPSS_PHYS_BASE;
 +		void *seg_dst = (void *)(mpss_va + (vm_offset_t)rel_off);
++		s5b_load_axi("segment-read", i, false);
 +		err = sweet_modem_fat16_read(s_fw_modem_seg[i].start_clus, ph->p_filesz, seg_dst);
++		s5b_load_axi("segment-end", i, false);
 +		if (err != 0) {
 +			printf("WIFI PROBE: [5A.2] ERROR: modem.b%02u FAT16 read failed (err=%d, pa=0x%08x sz=%u)\n",
 +			    i, err, ph->p_paddr, ph->p_filesz);
@@ -3725,17 +3837,23 @@ new file mode 100644
 +		}
 +	}
 +
++	s5b_trace_axi("SMEM-pre");
 +	probe_stage5a_smem_modem_audit();
++	s5b_trace_axi("SMP2P-prepare");
 +	if (!s5b_prepare_early_smp2p()) {
 +		printf("WIFI PROBE: [5A.2] ERROR: early SMP2P preparation failed; MPSS release skipped.\n");
 +		ml_io_unmap(mpss_va, PIL_MPSS_SIZE);
 +		return;
 +	}
++	s5b_trace_axi("MPSS-clean");
 +	sweet_dcache_clean_poc(mpss_va, (size_t)PIL_MPSS_SIZE);
++	s5b_trace_axi("MPSS-unmap");
 +	ml_io_unmap(mpss_va, PIL_MPSS_SIZE);
++	s5b_trace_axi("MPSS-unmap-end");
 +	mpss_va = 0;
 +	printf("WIFI PROBE: [5A.2] D-cache cleaned to PoC and 112 MiB HLOS mapping removed; assigning HLOS -> MSS_MSA...\n");
 +
++	s5b_trace_axi("MPSS-assign");
 +	if (sweet_scm_assign_mem(PIL_MPSS_PHYS_BASE, PIL_MPSS_SIZE,
 +	        QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW) != 0) {
 +		printf("WIFI PROBE: [5A.2] ERROR: MP_ASSIGN for 112 MiB MPSS region failed.\n\n");
@@ -3751,6 +3869,7 @@ new file mode 100644
 +	*(volatile uint32_t *)(s_rmb_va + RMB_PMI_CODE_LENGTH_REG) = total_memsz;
 +	__asm__ volatile("dmb sy" ::: "memory");
 +	mpss_time.release = s5b_rmtfs_ticks();
++	s5b_trace_axi("MPSS-trigger");
 +
 +	uint32_t mpss_st = 0u;
 +	int mpss_wait_rc = probe_rmb_wait_status("5A.2", STATUS_AUTH_COMPLETE, 10000u, &mpss_st);
@@ -3770,11 +3889,14 @@ new file mode 100644
 +
 +	/* Reclaim MBA+DP 1 MiB carveout (0x94100000) back to HLOS for Stage 5B wlan_msa (pil-msa.c:848) */
 +	printf("WIFI PROBE: [5A.2] Reclaiming MBA+DP (0x94100000, 1 MiB) MSS_MSA -> HLOS...\n");
++	s5b_trace_axi("MBA-reclaim");
 +	int reclaim_rc = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
 +	    QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX);
++	s5b_trace_axi("MBA-reclaim-end");
 +	s_mpss_boot_ok = (reclaim_rc == 0);
 +
 +	/* Step 5A.3: Audit SMEM APPS:Modem (0:1) live state */
++	s5b_trace_axi("SMEM-post");
 +	probe_stage5a_smem_modem_audit();
 +	printf("WIFI PROBE: [5A] Stage 5A MPSS boot & audit complete.\n\n");
 +}
@@ -4597,8 +4719,10 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B.2] SMP2P kick: APCS IPC PA=0x%08x + 0x08, bit 14 (mask 0x%04x)\n",
 +		    POPLAR_APCS_IPC_PAGE_PA, APCS_IPC_MPSS_SMP2P_MASK);
 +	}
++	s5b_load_axi("SMP2P-before-kick", 428u, false);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	probe_wr32(s5b.ipc_va, 0x08u, APCS_IPC_MPSS_SMP2P_MASK);
++	s5b_load_axi("SMP2P-after-kick", 428u, false);
 +}
 +
 +static void s5b_audit_post_fatal_diagnostics(void);
@@ -7998,9 +8122,11 @@ new file mode 100644
 +			s5b_part_wr32(s5b.smp2p_out_off + 0u,  0x504d5324u); /* "$SMP" */
 +			s5b_part_wr32(s5b.smp2p_out_off + 4u,  1u | (1u << 8)); /* ver=1, feat=SSR_ACK */
 +			__asm__ volatile("dsb sy" ::: "memory");
++			s5b_load_axi("SMP2P-before-publish", 428u, false);
 +			/* Now safely publish valid_entries = 2 */
 +			s5b_part_wr32(s5b.smp2p_out_off + 12u, (2u << 16) | 16u);
 +			__asm__ volatile("dsb sy" ::: "memory");
++			s5b_load_axi("SMP2P-published", 428u, false);
 +			printf("WIFI PROBE: [5B.2] Allocated SMP2P-out(428) @ +0x%04x (published 2 entries: master-kernel=0, ipa=0)\n", s5b.smp2p_out_off);
 +		} else {
 +			uint32_t ve = s5b_part_rd32(s5b.smp2p_out_off + 12u) >> 16;
@@ -8877,6 +9003,7 @@ new file mode 100644
 +	probe_stage4_4_passive_audit();
 +	probe_stage4_5_active_mba_load();
 +	probe_stage5a_mpss_boot();
++	s5b_flush_load_axi();
 +	probe_stage5b_wlfw_bringup();
 +
 +	printf("=======================================================\n");

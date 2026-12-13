@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8626 @@
+@@ -0,0 +1,8683 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -167,9 +167,12 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +#include <mach/vm_types.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
 +#include <stdbool.h>
 +#include <stdint.h>
 +
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 +extern void ml_io_unmap(vm_offset_t virt_addr, vm_size_t size);
@@ -2657,6 +2660,7 @@ new file mode 100644
 +#define GCC_MSS_RESTART_SIZE            0x00001000ULL /* 4 KiB page covering GCC_MSS_RESTART */
 +
 +static bool        s_mba_boot_ok = false;
++static vm_offset_t s_dump_gcc, s_dump_bimc, s_dump_vote;
 +static vm_offset_t s_mba_va      = 0;
 +static vm_offset_t s_rmb_va      = 0;
 +static vm_offset_t s_rmtfs_va    = 0;
@@ -2749,6 +2753,9 @@ new file mode 100644
 +		printf("WIFI PROBE: [4.5] ERROR: Failed to map GCC MSS/BIMC/VOTE, TCSR Halt, or Restart pages.\n");
 +		return;
 +	}
++	s_dump_gcc = gcc_va;
++	s_dump_bimc = bimc_va;
++	s_dump_vote = vote_va;
 +
 +	/* 6. TCSR AXI Halt Port Status & Release (halt_q6, halt_nc, halt_modem) */
 +	uint32_t q6_req   = *(volatile uint32_t *)(halt_va + TCSR_HALT_Q6_OFFSET + AXI_HALTREQ_OFF);
@@ -4029,9 +4036,6 @@ new file mode 100644
 +	bool        ssctl_event_acked;
 +	bool        ssctl_wcnss_sent;
 +	bool        ssctl_wcnss_acked;
-+	uint16_t    ssctl_sfr_txn;
-+	bool        ssctl_sfr_sent;
-+	bool        ssctl_sfr_recvd;
 +} s5b;
 +
 +static uint8_t s_5b_rx_pkt_buf[8192]  __attribute__((aligned(8)));
@@ -4545,7 +4549,6 @@ new file mode 100644
 +	probe_wr32(s5b.ipc_va, 0x08u, APCS_IPC_MPSS_SMP2P_MASK);
 +}
 +
-+static void s5b_ssctl_query_failure_reason(const char *tag);
 +static void s5b_audit_post_fatal_diagnostics(void);
 +
 +/* IMEM Physical Base and Offsets (MSM8998: 0x146bf000, 4 KiB) */
@@ -5283,9 +5286,7 @@ new file mode 100644
 +			printf("WIFI PROBE: [5B.2] Global SMEM total allocated items: %u\n", alloc_count);
 +		}
 +	}
-+	if (s5b.ssctl_up) {
-+		s5b_ssctl_query_failure_reason("post-fatal");
-+	}
++	printf("WIFI PROBE: post-fatal SSCTL and SERVREG requests suppressed\n");
 +	s5b_audit_post_fatal_diagnostics();
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +}
@@ -6333,6 +6334,10 @@ new file mode 100644
 +    uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
 +    const uint8_t *sdu, uint16_t sdu_len)
 +{
++	if ((mpss_time.fatal || s5b.mpss_err_fatal_dumped) && msg_type == QMI_MSG_REQUEST &&
++	    (src_port == QRTR_LOCAL_PORT_SSCTL || src_port == QRTR_LOCAL_PORT_SERVREG_CLNT)) {
++		return false;
++	}
 +	s5b_qmi_dump_packet("TX", QRTR_NODE_APPS, src_port, dst_node, dst_port,
 +	    msg_type, txn_id, msg_id, sdu, sdu_len);
 +
@@ -7465,7 +7470,6 @@ new file mode 100644
 +			printf("WIFI PROBE: [5B.3] SSCTL SUBSYS_EVENT resp: txn=%u res=%u err=%u (%s)\n",
 +			    txn, res, err, (res == 0u && err == 0u) ? "SUCCESS" : "ERROR");
 +		} else if (msg_id == SSCTL_GET_FAILURE_REASON_REQ) {
-+			s5b.ssctl_sfr_recvd = true;
 +			printf("WIFI PROBE: [5B.3] SSCTL GET_FAILURE_REASON resp: txn=%u res=%u err=%u (%s)\n",
 +			    txn, res, err, (res == 0u && err == 0u) ? "SUCCESS" : "ERROR");
 +			uint16_t mlen = 0u;
@@ -7498,26 +7502,6 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B.3] SSCTL unhandled qtype=%u msg=0x%04x txn=%u\n",
 +		    qtype, msg_id, txn);
 +	}
-+}
-+
-+static void
-+s5b_ssctl_query_failure_reason(const char *tag)
-+{
-+	if (!s5b.ssctl_up) {
-+		return;
-+	}
-+	uint16_t txn = (uint16_t)(++s5b.next_qmi_txn);
-+	if (txn == 0u) {
-+		txn = (uint16_t)(++s5b.next_qmi_txn);
-+	}
-+	s5b.ssctl_sfr_txn = txn;
-+	s5b.ssctl_sfr_sent = true;
-+
-+	printf("WIFI PROBE: [5B.3] SSCTL query failure reason [%s] (txn=%u -> node=%u port=%u)\n",
-+	    tag ? tag : "poll", txn, s5b.ssctl_node, s5b.ssctl_port);
-+
-+	s5b_qmi_send_sdu(QMI_MSG_REQUEST, txn, SSCTL_GET_FAILURE_REASON_REQ,
-+	    QRTR_LOCAL_PORT_SSCTL, s5b.ssctl_node, s5b.ssctl_port, NULL, 0u);
 +}
 +
 +static void
@@ -8242,28 +8226,102 @@ new file mode 100644
 +	return true;
 +}
 +
++static const unsigned s5b_halt_ports[] = {
++	TCSR_HALT_Q6_OFFSET, TCSR_HALT_MODEM_OFFSET, TCSR_HALT_NC_OFFSET
++};
++
++static void
++s5b_halt_snapshot(vm_offset_t halt, const char *stage)
++{
++	struct s5b_fifo_sample fifo;
++	s5b_sample_fifo(&fifo, s5b_rmtfs_ticks());
++	uint32_t ahb = probe_rd32(s_dump_gcc, GCC_MSS_CFG_AHB_CBCR_OFF);
++	uint32_t snoc = probe_rd32(s_dump_gcc, GCC_MSS_SNOC_AXI_CBCR_OFF);
++	uint32_t mnoc = probe_rd32(s_dump_gcc, GCC_MSS_MNOC_BIMC_CBCR_OFF);
++	uint32_t q6b = probe_rd32(s_dump_gcc, GCC_MSS_Q6_BIMC_CBCR_OFF);
++	uint32_t bimc = probe_rd32(s_dump_bimc, GCC_BIMC_MSS_Q6_AXI_CBCR_OFF);
++	uint32_t vote = probe_rd32(s_dump_vote, GCC_APCS_CLK_ENA_VOTE_OFF);
++	uint32_t vote1 = probe_rd32(s_dump_vote, GCC_APCS_CLK_ENA_VOTE_1_OFF);
++	uint32_t state[3][3];
++	for (unsigned i = 0; i < 3u; i++) {
++		vm_offset_t port = halt + s5b_halt_ports[i];
++		state[i][0] = probe_rd32(port, AXI_HALTREQ_OFF);
++		state[i][1] = probe_rd32(port, AXI_HALTACK_OFF);
++		state[i][2] = probe_rd32(port, AXI_IDLE_OFF);
++	}
++	printf("WIFI PROBE: AXI %s req/ack/idle Q6=%x/%x/%x modem=%x/%x/%x NC=%x/%x/%x\n",
++	    stage, state[0][0], state[0][1], state[0][2], state[1][0], state[1][1],
++	    state[1][2], state[2][0], state[2][1], state[2][2]);
++	printf("WIFI PROBE: AXI %s AHB=%x SNOC=%x MNOC=%x Q6BIMC=%x BIMC_Q6=%x votes=%x/%x\n",
++	    stage, ahb, snoc, mnoc, q6b, bimc, vote, vote1);
++	printf("WIFI PROBE: AXI %s ticks=%llu FIFO head/tail RX=%u/%u TX=%u/%u smem_next=%u\n",
++	    stage, (unsigned long long)fifo.ticks, fifo.rx_head, fifo.rx_tail,
++	    fifo.tx_head, fifo.tx_tail, fifo.smem_next);
++}
++
++/* Record the Sony 25 ms checkpoint without printing while REQ is asserted. */
++static bool
++s5b_halt_port(vm_offset_t port, unsigned offset)
++{
++	uint32_t prior = probe_rd32(port, AXI_HALTREQ_OFF);
++	if (prior) {
++		printf("WIFI PROBE: AXI port=%x preexisting req=%x\n", offset, prior);
++		return false;
++	}
++	uint64_t start = s5b_rmtfs_ticks();
++	probe_wr32(port, AXI_HALTREQ_OFF, 1u);
++	uint32_t req = probe_rd32(port, AXI_HALTREQ_OFF);
++	uint32_t ack, idle, us, checkpoint = 0, ack25 = 0, idle25 = 0;
++	int first_ack = -1, first_idle = -1;
++	for (unsigned n = 0; ; n++) {
++		ack = probe_rd32(port, AXI_HALTACK_OFF);
++		idle = probe_rd32(port, AXI_IDLE_OFF);
++		uint64_t elapsed = s5b_rmtfs_ticks() - start;
++		us = (uint32_t)(elapsed * 1000000ull / mpss_time.hz);
++		if ((ack & 1u) && first_ack < 0) first_ack = (int)us;
++		if ((idle & 1u) && first_idle < 0) first_idle = (int)us;
++		if (!checkpoint && us >= 25000u) {
++			checkpoint = us;
++			ack25 = ack;
++			idle25 = idle;
++		}
++		if (req != 1u || (ack & idle & 1u) || us >= 100000u || n >= 2000u) break;
++		delay(50);
++	}
++	uint32_t held = probe_rd32(port, AXI_HALTREQ_OFF);
++	probe_wr32(port, AXI_HALTREQ_OFF, 0u);
++	uint32_t clear = probe_rd32(port, AXI_HALTREQ_OFF);
++	if (checkpoint) {
++		printf("WIFI PROBE: AXI port=%x checkpoint_us=%u ack=%x idle=%x\n",
++		    offset, checkpoint, ack25, idle25);
++	}
++	printf("WIFI PROBE: AXI port=%x start=%llu first_ack_us=%d first_idle_us=%d elapsed_us=%u\n",
++	    offset, (unsigned long long)start, first_ack, first_idle, us);
++	printf("WIFI PROBE: MBA recovery halt port=%x ack=%x idle=%x req=%x held=%x clear=%x\n",
++	    offset, ack, idle, req, held, clear);
++	return req == 1u && held == 1u && clear == 0u && (ack & idle & 1u);
++}
++
 +/* Sony pil_mss_shutdown order. Keep the existing power and clock votes. */
 +static bool
 +s5b_dump_stop(vm_offset_t halt, vm_offset_t rst)
 +{
-+	static const unsigned ports[] = { TCSR_HALT_Q6_OFFSET, TCSR_HALT_MODEM_OFFSET, TCSR_HALT_NC_OFFSET };
++	static const char *const stages[] = { "after-Q6", "after-modem", "after-NC" };
 +	if (probe_rd32(rst, 0u) == 1u) return true;
++	if (!mpss_time.hz || !s_dump_gcc || !s_dump_bimc || !s_dump_vote) return false;
++	/* The TCSR range straddles two XNU pages. Check all mappings before the first write. */
 +	for (unsigned i = 0; i < 3u; i++) {
-+		vm_offset_t port = halt + ports[i];
-+		if (probe_rd32(port, AXI_HALTREQ_OFF)) return false;
-+		*(volatile uint32_t *)(port + AXI_HALTREQ_OFF) = 1u;
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		unsigned tries = 500;
-+		while (!probe_rd32(port, AXI_HALTACK_OFF) && tries) {
-+			delay(50);
-+			tries--;
-+		}
-+		uint32_t ack = probe_rd32(port, AXI_HALTACK_OFF);
-+		uint32_t idle = probe_rd32(port, AXI_IDLE_OFF);
-+		*(volatile uint32_t *)(port + AXI_HALTREQ_OFF) = 0u;
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("WIFI PROBE: MBA recovery halt port=%x ack=%x idle=%x\n", ports[i], ack, idle);
-+		if (!(ack & 1u) || !(idle & 1u)) return false;
++		vm_offset_t port = halt + s5b_halt_ports[i];
++		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)port);
++		uint64_t pa = ptoa_64(page) | (port & PAGE_MASK);
++		printf("WIFI PROBE: AXI port=%x mapped_pa=%llx\n", s5b_halt_ports[i], (unsigned long long)pa);
++		if (!page || pa != TCSR_MSS_HALT_PHYS_BASE + s5b_halt_ports[i]) return false;
++	}
++	s5b_halt_snapshot(halt, s_dump_recovery ? "before-MBA-stop" : "before-MPSS-stop");
++	for (unsigned i = 0; i < 3u; i++) {
++		bool ok = s5b_halt_port(halt + s5b_halt_ports[i], s5b_halt_ports[i]);
++		s5b_halt_snapshot(halt, stages[i]);
++		if (!ok) return false;
 +	}
 +	*(volatile uint32_t *)rst = 1u;
 +	__asm__ volatile("dsb sy" ::: "memory");
@@ -8514,8 +8572,6 @@ new file mode 100644
 +			if (s5b.mpss_err_fatal_dumped && (ms == 18000u || ms == 22000u)) {
 +				s5b_trace_smd_diag("post-fatal");
 +				s5b_log_mpss_reason("post-fatal retry");
-+				printf("WIFI PROBE: [5B] SSCTL failure reason response received=%d\n",
-+				    s5b.ssctl_sfr_recvd ? 1 : 0);
 +			}
 +			uint32_t t_rel = (s5b.last_rmtfs_ms > 0u && ms >= s5b.last_rmtfs_ms) ?
 +			    (ms - s5b.last_rmtfs_ms) : 0u;
@@ -8537,7 +8593,8 @@ new file mode 100644
 +			    s5b.qrtr_lookup_count, s5b.qrtr_lookup_tftp_count, s5b.qrtr_lookup_other_count,
 +			    s5b.qrtr_new_server_rx_count, s5b.qrtr_del_client_count);
 +			/* Poll wlan_pd state via REGISTER_LISTENER if UNINIT. */
-+			if (s5b.servreg_notif_up && s5b.wlan_pd_state == 0x7fffffffu &&
++			if (!mpss_time.fatal && !s5b.mpss_err_fatal_dumped &&
++			    s5b.servreg_notif_up && s5b.wlan_pd_state == 0x7fffffffu &&
 +			    (ms % 2000u) == 0u) {
 +				if (!captured_pre_poll) {
 +					captured_pre_poll = true;

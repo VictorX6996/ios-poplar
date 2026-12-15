@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8870 @@
+@@ -0,0 +1,8890 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2790,6 +2790,8 @@ new file mode 100644
 +	s5b_print_axi(stage, &sample);
 +}
 +
++static void s5b_prepare_early_rmtfs(void);
++
 +static void
 +probe_stage4_5_active_mba_load(void)
 +{
@@ -2828,6 +2830,10 @@ new file mode 100644
 +		printf("WIFI PROBE: [D8-H] All four RPM proxy votes acknowledged before MBA boot.\n");
 +	} else {
 +		printf("WIFI PROBE: [D8-H] Proxy votes disabled (wlan_mss_proxy=0).\n");
++	}
++
++	if (!s_dump_recovery && !s_rmtfs_va) {
++		s5b_prepare_early_rmtfs();
 +	}
 +
 +	printf("WIFI PROBE: [4.5] Streaming mba.mbn from stock UFS 'modem' partition (offset 0x%llx, %u B) to pil_mba_region@94100000...\n",
@@ -8641,6 +8647,31 @@ new file mode 100644
 +}
 +
 +static void
++s5b_prepare_early_rmtfs(void)
++{
++	int mpss = 0, wlfw = 0;
++	(void)PE_parse_boot_argn("wlan_stage5a_mpss", &mpss, sizeof(mpss));
++	(void)PE_parse_boot_argn("wlan_stage5b_wlfw", &wlfw, sizeof(wlfw));
++	if (mpss <= 0 || wlfw <= 0 || !s_fat16_valid || !s_fw_mdt.found || !s_fw_wlanmdsp.found) {
++		return;
++	}
++
++	s_rmtfs_va = ml_io_map_unmappable(POPLAR_RMTFS_CARVEOUT_PA,
++	    POPLAR_RMTFS_CARVEOUT_SIZE, SWEET_VM_WIMG_WCOMB);
++	if (s_rmtfs_va) {
++		sweet_io_zero((void *)s_rmtfs_va, (size_t)POPLAR_RMTFS_CARVEOUT_SIZE);
++		sweet_dcache_clean_poc(s_rmtfs_va, (size_t)POPLAR_RMTFS_CARVEOUT_SIZE);
++		uint32_t rsrc[1] = { QCOM_SCM_VMID_HLOS };
++		uint32_t rdst[2] = { QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA };
++		uint32_t rprm[2] = { QCOM_SCM_PERM_RW,  QCOM_SCM_PERM_RW };
++		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
++		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
++	}
++	printf("WIFI PROBE: [d9l] RMTFS before MBA mapped=%d shared=%d\n",
++	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
++}
++
++static void
 +probe_stage5b_wlfw_bringup(void)
 +{
 +	int wlan_stage5b_wlfw = 0;
@@ -8662,7 +8693,9 @@ new file mode 100644
 +		return;
 +	}
 +
++	bool rmtfs_shared = s5b.rmtfs_buffer_shared;
 +	memset(&s5b, 0, sizeof(s5b));
++	s5b.rmtfs_buffer_shared = rmtfs_shared;
 +	memset(&efs_trace, 0, sizeof(efs_trace));
 +	int resume_endpoint = 1;
 +	(void)PE_parse_boot_argn("wlan_qrtr_resume_endpoint", &resume_endpoint, sizeof(resume_endpoint));
@@ -8682,7 +8715,7 @@ new file mode 100644
 +		    (unsigned long long)POPLAR_IMEM_BASE_PA, b_rst, b_dld, b_pil);
 +	}
 +
-+	/* 5B.1: ANOC2 SMMU S1-Bypass + PM8998 WLAN Rails + clk_rf_clk2_pin + RMTFS/MSA prep */
++	/* 5B.1: ANOC2 SMMU S1-Bypass + PM8998 WLAN Rails + clk_rf_clk2_pin + MEMSHARE/MSA prep */
 +	s5b_anoc2_smmu_bypass();
 +
 +	bool ok_l5  = poplar_rpm_ldoa(5, 800000u);
@@ -8694,19 +8727,6 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.1] PM8998 WLAN Rails: L5=%d L7=%d L17=%d L25=%d RF_CLK2=%d\n",
 +	    ok_l5 ? 1 : 0, ok_l7 ? 1 : 0, ok_l17 ? 1 : 0, ok_l25 ? 1 : 0, ok_clk ? 1 : 0);
 +
-+	if (!s_rmtfs_va) {
-+		s_rmtfs_va = ml_io_map_unmappable(POPLAR_RMTFS_CARVEOUT_PA,
-+		    POPLAR_RMTFS_CARVEOUT_SIZE, SWEET_VM_WIMG_WCOMB);
-+	}
-+	if (s_rmtfs_va) {
-+		sweet_io_zero((void *)s_rmtfs_va, (size_t)POPLAR_RMTFS_CARVEOUT_SIZE);
-+		sweet_dcache_clean_poc(s_rmtfs_va, (size_t)POPLAR_RMTFS_CARVEOUT_SIZE);
-+		uint32_t rsrc[1] = { QCOM_SCM_VMID_HLOS };
-+		uint32_t rdst[2] = { QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA };
-+		uint32_t rprm[2] = { QCOM_SCM_PERM_RW,  QCOM_SCM_PERM_RW };
-+		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
-+		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
-+	}
 +	vm_offset_t memshare_va = ml_io_map_unmappable(POPLAR_MEMSHARE_PA,
 +	    POPLAR_MEMSHARE_SIZE, SWEET_VM_WIMG_WCOMB);
 +	if (memshare_va) {

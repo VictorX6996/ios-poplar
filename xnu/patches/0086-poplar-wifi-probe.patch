@@ -6374,19 +6374,19 @@ new file mode 100644
 +static void
 +s5b_advertise_apps_servers(uint32_t dst_node)
 +{
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
-+	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
-+	/* Advertise pd-mapper (0x40), rmtfs (0x0e), and tqftpserv (0x1000) */
++	/* Sony IPC Router walks service & 31 buckets. Poplar lists PD mapper before TFTP in bucket 0. */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, (1u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SERVREG_LOC, 1u,              QRTR_NODE_APPS, QRTR_LOCAL_PORT_SERVREG_0);
-+	s5b_advertise_rmtfs(dst_node, 1u);
 +	/* Advertise TFTP across candidate instance scopes: 180 (Modem PD), 1 (subsystem), and 0 (global) */
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (180u << 8) | 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_180);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        (1u << 8) | 1u,   QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_1);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_TFTP,        1u,               QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 0u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_CTRL);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 2u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DATA);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
++	s5b_advertise_rmtfs(dst_node, 1u);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
 +}
 +
 +static void

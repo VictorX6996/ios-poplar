@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8890 @@
+@@ -0,0 +1,8938 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4906,6 +4906,8 @@ new file mode 100644
 +	uint32_t first, next, next_after;
 +	bool snapshot, capture_pending, frame_pending;
 +	uint64_t bulk_start, modem_rx, client_close, fs_first;
++	uint64_t replay_due, replay_tx, replay_done;
++	bool replay_sending;
 +	uint32_t bulk_node, bulk_port, bulk_txn, fs_announcements;
 +} efs_trace;
 +
@@ -5651,7 +5653,7 @@ new file mode 100644
 +		if (avail > total + 16u) {
 +			break;
 +		}
-+		if (tries == 200u) {
++		if (tries == 200u || efs_trace.replay_sending) {
 +			printf("WIFI PROBE: [5B] ERROR: GLINK TX FIFO full (head=%u tail=%u need=%u)\n",
 +			    head, tail, total);
 +			return false;
@@ -5798,6 +5800,8 @@ new file mode 100644
 +	return best;
 +}
 +
++#define S5B_TRACE_MEMSHARE_REPLAY 3u
++
 +static bool
 +s5b_glink_tx_data(const uint8_t *payload, uint32_t len)
 +{
@@ -5806,7 +5810,7 @@ new file mode 100644
 +		trace_ctrl = 1u;
 +	} else if (len >= 52u && s5b_rd_le32(payload + 4) == QRTR_TYPE_NEW_SERVER &&
 +	    s5b_rd_le32(payload + 36) == QRTR_SVC_MEMSHARE) {
-+		trace_ctrl = 2u;
++		trace_ctrl = efs_trace.replay_sending ? S5B_TRACE_MEMSHARE_REPLAY : 2u;
 +	}
 +	if (!s5b.ipcrtr_open_acked || !s5b.ipcrtr_rem_open || len > sizeof(s_5b_tx_pkt_buf) - 16u) {
 +		if (trace_ctrl) {
@@ -5817,7 +5821,7 @@ new file mode 100644
 +	}
 +
 +	int slot = s5b_glink_find_rem_intent(len);
-+	if (slot < 0) {
++	if (slot < 0 && trace_ctrl != S5B_TRACE_MEMSHARE_REPLAY) {
 +		bool prev_wait = s5b.in_intent_wait;
 +		s5b.in_intent_wait = true;
 +		for (unsigned ms = 0u; ms < 3000u && slot < 0; ms++) {
@@ -5855,6 +5859,10 @@ new file mode 100644
 +	bool sent = s5b_glink_send_raw(s_5b_tx_pkt_buf, 16u + len);
 +	if (sent) {
 +		s5b.rem_intents[slot].trace_ctrl = trace_ctrl;
++		if (trace_ctrl == S5B_TRACE_MEMSHARE_REPLAY) {
++			efs_trace.replay_tx = s5b_rmtfs_ticks();
++			mpss_mark("d9n-memshare-TX", efs_trace.replay_tx);
++		}
 +	} else {
 +		s5b.rem_intents[slot].in_use = false;
 +	}
@@ -6080,6 +6088,10 @@ new file mode 100644
 +			for (unsigned s = 0u; s < MPSS_MAX_REM_INTENTS; s++) {
 +				if (s5b.rem_intents[s].valid && s5b.rem_intents[s].iid == p2) {
 +					if (s5b.rem_intents[s].trace_ctrl) {
++						if (s5b.rem_intents[s].trace_ctrl == S5B_TRACE_MEMSHARE_REPLAY) {
++							efs_trace.replay_done = s5b_rmtfs_ticks();
++							mpss_mark("d9n-memshare-RX_DONE", efs_trace.replay_done);
++						}
 +						printf("WIFI PROBE: [5B] CTRL trace kind=%u remote-rx-done intent=%u reuse=%d\n",
 +						    s5b.rem_intents[s].trace_ctrl, p2, cmd == GLINK_CMD_RX_DONE_W_REUSE);
 +						s5b.rem_intents[s].trace_ctrl = 0u;
@@ -6298,6 +6310,7 @@ new file mode 100644
 +}
 +
 +static void s5b_send_pending_hello(void);
++static void s5b_replay_memshare(void);
 +
 +static void
 +s5b_pump_all(void)
@@ -6316,6 +6329,9 @@ new file mode 100644
 +		s5b_ipcrtr_rx_packet(s5b.rxq[idx].data, plen);
 +	}
 +	s5b_send_pending_hello();
++	if (efs_trace.replay_due) {
++		s5b_replay_memshare();
++	}
 +}
 +
 +static bool
@@ -6351,6 +6367,13 @@ new file mode 100644
 +	s5b_wr_le32(ctrl + 12, a2);
 +	s5b_wr_le32(ctrl + 16, a3);
 +	s5b.qrtr_ctrl_tx_count++;
++	if (efs_trace.replay_sending) {
++		/* Publish before console output on the timed path. */
++		bool sent = s5b_ipcrtr_send(cmd, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
++		printf("WIFI PROBE: [d9n] TX NEW_SERVER: svc=0x%04x ver=%u inst=%u node=%u port=%u -> dst=%u sent=%d\n",
++		    a0, a1 & 0xffu, a1 >> 8, a2, a3, dst_node, sent);
++		return sent;
++	}
 +	if (cmd == QRTR_TYPE_NEW_SERVER) {
 +		printf("WIFI PROBE: [5B.3]   TX NEW_SERVER: svc=0x%04x ver=%u inst=%u node=%u port=%u -> dst=%u\n",
 +		    a0, a1 & 0xffu, a1 >> 8, a2, a3, dst_node);
@@ -6358,6 +6381,25 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B.3]   TX HELLO -> dst=%u\n", dst_node);
 +	}
 +	return s5b_ipcrtr_send(cmd, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
++}
++
++static void
++s5b_replay_memshare(void)
++{
++	if (mpss_time.fatal || s5b.mpss_err_fatal_dumped || s5b.memshare_client1_queries) {
++		efs_trace.replay_due = 0;
++		printf("WIFI PROBE: [d9n] memshare replay skipped fatal=%d queries=%u\n",
++		    mpss_time.fatal != 0 || s5b.mpss_err_fatal_dumped, s5b.memshare_client1_queries);
++		return;
++	}
++	if (s5b.in_intent_wait || s5b_rmtfs_ticks() < efs_trace.replay_due) {
++		return;
++	}
++	efs_trace.replay_due = 0;
++	efs_trace.replay_sending = true;
++	(void)s5b_ipcrtr_send_ctrl(efs_trace.bulk_node, QRTR_TYPE_NEW_SERVER,
++	    QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
++	efs_trace.replay_sending = false;
 +}
 +
 +static void
@@ -7854,6 +7896,9 @@ new file mode 100644
 +			if (efs_trace.bulk_start && !efs_trace.client_close &&
 +			    cnode == efs_trace.bulk_node && cport == efs_trace.bulk_port) {
 +				efs_trace.client_close = s5b_rmtfs_ticks();
++				if (mpss_time.hz) {
++					efs_trace.replay_due = efs_trace.client_close + (mpss_time.hz + 19u) / 20u;
++				}
 +				s5b_trace_axi("EFS-bulk-close");
 +				mpss_mark("EFS-bulk-DEL_CLIENT", efs_trace.client_close);
 +			}
@@ -8832,6 +8877,9 @@ new file mode 100644
 +	    efs_trace.fs_announcements);
 +	printf("WIFI PROBE: [5B] RFSA summary: addr_replies_sent=%u rmtfs_alloc_zero=%u memshare_client1_queries=%u\n",
 +	    s5b.rfsa_addr_replies, s5b.rmtfs_alloc_zero, s5b.memshare_client1_queries);
++	printf("WIFI PROBE: [d9n] memshare replay ticks close=%llu tx=%llu rx_done=%llu hz=%llu\n",
++	    (unsigned long long)efs_trace.client_close, (unsigned long long)efs_trace.replay_tx,
++	    (unsigned long long)efs_trace.replay_done, (unsigned long long)mpss_time.hz);
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);

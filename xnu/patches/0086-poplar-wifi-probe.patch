@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,9076 @@
+@@ -0,0 +1,9112 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -8658,7 +8658,7 @@ new file mode 100644
 +
 +/* Sony pil_mss_shutdown order. Keep the existing power and clock votes. */
 +static bool
-+s5b_dump_stop(vm_offset_t halt, vm_offset_t rst, bool allow_modem_timeout)
++s5b_dump_stop(vm_offset_t halt, vm_offset_t rst, bool allow_timeout)
 +{
 +	static const char *const stages[] = { "after-Q6", "after-modem", "after-NC" };
 +	if (probe_rd32(rst, 0u) == 1u) return true;
@@ -8674,17 +8674,16 @@ new file mode 100644
 +	s5b_halt_snapshot(halt, s_dump_recovery ? "before-MBA-stop" : "before-MPSS-stop");
 +	/* Only the first MPSS stop may skip an idle Q6. MBA cleanup still requires ACK. */
 +	vm_offset_t q6 = halt + TCSR_HALT_Q6_OFFSET;
-+	bool skip_q6 = !s_dump_recovery && probe_rd32(q6, AXI_HALTREQ_OFF) == 0u &&
++	bool skip_q6 = !allow_timeout && !s_dump_recovery && probe_rd32(q6, AXI_HALTREQ_OFF) == 0u &&
 +	    (probe_rd32(q6, AXI_IDLE_OFF) & 1u);
 +	if (skip_q6) printf("WIFI PROBE: AXI skip Q6 halt (already idle)\n");
 +	for (unsigned i = skip_q6 ? 1u : 0u; i < 3u; i++) {
 +		bool ok = s5b_halt_port(halt + s5b_halt_ports[i], s5b_halt_ports[i]);
 +		s5b_halt_snapshot(halt, stages[i]);
 +		if (!ok) {
-+			if (allow_modem_timeout && !s_dump_recovery &&
-+			    s5b_halt_ports[i] == TCSR_HALT_MODEM_OFFSET &&
++			if (allow_timeout &&
 +			    probe_rd32(halt + s5b_halt_ports[i], AXI_HALTREQ_OFF) == 0u) {
-+				printf("WIFI PROBE: [d9p] AXI port=%x timeout ignored (wlan_mba_dump=2)\n",
++				printf("WIFI PROBE: [d9q] AXI port=%x timeout ignored (wlan_mba_dump=2)\n",
 +				    s5b_halt_ports[i]);
 +			} else {
 +				return false;
@@ -8742,10 +8741,15 @@ new file mode 100644
 +		{ "diag", 0x35e3260, 0x223a6f4, 0xc0894800, 0x35e2140, 0x386c260, 0x67616964 }
 +	};
 +	for (unsigned i = 0; i < 5u; i++) {
-+		if (probe_rd32(base, tasks[i].slot) != 0xc0000000u + tasks[i].desc ||
-+		    probe_rd32(base, tasks[i].desc + 12u) != tasks[i].entry ||
-+		    probe_rd32(base, tasks[i].desc + 44u) != 0xc0000000u + tasks[i].record) {
-+			printf("WIFI PROBE: MBA retention check failed at %s\n", tasks[i].name);
++		uint32_t got_slot = probe_rd32(base, tasks[i].slot);
++		uint32_t got_entry = probe_rd32(base, tasks[i].desc + 12u);
++		uint32_t got_rec = probe_rd32(base, tasks[i].desc + 44u);
++		if (got_slot != 0xc0000000u + tasks[i].desc ||
++		    got_entry != tasks[i].entry ||
++		    got_rec != 0xc0000000u + tasks[i].record) {
++			printf("WIFI PROBE: MBA retention check failed at %s slot=%08x entry=%08x rec=%08x rcinit=%08x err=%08x\n",
++			    tasks[i].name, got_slot, got_entry, got_rec,
++			    probe_rd32(base, 0x4cd2fe4u), probe_rd32(base, 0x4ccb800u));
 +			return false;
 +		}
 +	}
@@ -8757,6 +8761,12 @@ new file mode 100644
 +		    probe_rd32(base, state + 4u), probe_rd32(base, state + 8u), probe_rd32(base, state + 12u));
 +	}
 +	s5b_dump_words(base, "rcinit", 0x4cd2fe4u);
++	for (uint32_t r = 0u; r < 8u; r++) {
++		uint32_t roff = 0x4cd2fc0u + r * 16u;
++		printf("WIFI PROBE: MBA rcinit_blk va=%08x %08x %08x %08x %08x\n",
++		    0xc0000000u + roff, probe_rd32(base, roff), probe_rd32(base, roff + 4u),
++		    probe_rd32(base, roff + 8u), probe_rd32(base, roff + 12u));
++	}
 +	/* Look for the selected task names in the two candidate RCINIT arrays. */
 +	unsigned hits = 0, nonzero = 0;
 +	for (uint32_t off = 0x4cd1380u; off < 0x4cd4c40u; off += 4u) {
@@ -8777,6 +8787,32 @@ new file mode 100644
 +		}
 +	}
 +	printf("WIFI PROBE: MBA RCINIT candidate words_nonzero=%u matches=%u\n", nonzero, hits);
++	unsigned str_hits = 0u, run_len = 0u;
++	uint32_t run_start = 0u;
++	char sbuf[97];
++	for (uint32_t b = 0x4ccb780u; b < 0x4cd0000u && str_hits < 24u; b++) {
++		uint32_t w = probe_rd32(base, b & ~3u);
++		uint8_t ch = (uint8_t)((w >> ((b & 3u) * 8u)) & 0xffu);
++		if (ch >= 32u && ch <= 126u) {
++			if (run_len == 0u) {
++				run_start = b;
++			}
++			if (run_len < sizeof(sbuf) - 1u) {
++				sbuf[run_len] = (char)ch;
++			}
++			run_len++;
++		} else {
++			if (run_len >= 6u) {
++				unsigned n = run_len < sizeof(sbuf) - 1u ? run_len : (unsigned)(sizeof(sbuf) - 1u);
++				sbuf[n] = '\0';
++				printf("WIFI PROBE: MBA err_bss va=%08x len=%u '%s'\n",
++				    0xc0000000u + run_start, run_len, sbuf);
++				str_hits++;
++			}
++			run_len = 0u;
++		}
++	}
++	printf("WIFI PROBE: MBA err_bss strings=%u\n", str_hits);
 +	return true;
 +}
 +
@@ -8817,7 +8853,7 @@ new file mode 100644
 +		    QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
 +		printf("WIFI PROBE: MBA recovery MPSS restore rc=%d\n", rc);
 +	}
-+	bool stopped = s5b_dump_stop(halt, rst, false);
++	bool stopped = s5b_dump_stop(halt, rst, mode == 2);
 +	int reclaim = -1;
 +	if (stopped && s_dump_mba_assigned) {
 +		reclaim = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
@@ -8849,7 +8885,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9p] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9q] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}

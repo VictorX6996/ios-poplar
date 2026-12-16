@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,9069 @@
+@@ -0,0 +1,9076 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -2812,7 +2812,7 @@ new file mode 100644
 +
 +	int trace = 0;
 +	(void)PE_parse_boot_argn("wlan_mba_dump", &trace, sizeof(trace));
-+	s_trace_halt = trace == 1 && !s_dump_recovery ?
++	s_trace_halt = (trace == 1 || trace == 2) && !s_dump_recovery ?
 +	    ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE) : 0;
 +	if (s_trace_halt) {
 +		memset(&s_load_axi, 0, sizeof(s_load_axi));
@@ -4809,9 +4809,9 @@ new file mode 100644
 +	    tz_pa, hyp_pa, hyp_sz);
 +
 +	if (tz_pa >= 0x10000000u && tz_pa != 0xffffffffu && (tz_pa & 3u) == 0u) {
-+		uint32_t pg_off = tz_pa & 0xfffu;
-+		uint32_t map_sz = (pg_off + POPLAR_TZ_DIAG_SIZE + 0xfffu) & ~0xfffu;
-+		vm_offset_t tz_va = ml_io_map((vm_offset_t)(tz_pa & ~0xfffu), map_sz);
++		uint32_t pg_off = tz_pa & 0x3fffu;
++		uint32_t map_sz = (pg_off + POPLAR_TZ_DIAG_SIZE + 0x3fffu) & ~0x3fffu;
++		vm_offset_t tz_va = ml_io_map((vm_offset_t)(tz_pa & ~0x3fffu), map_sz);
 +		if (tz_va) {
 +			uint32_t magic = probe_rd32(tz_va, pg_off + 0x00u);
 +			uint32_t ver = probe_rd32(tz_va, pg_off + 0x04u);
@@ -4831,15 +4831,14 @@ new file mode 100644
 +				printf("WIFI PROBE: [5B.2] TZ ring wrap=%u off=%u\n", wrap, off);
 +				s5b_dump_diag_ring("TZ", tz_va, pg_off + ring_off, ring_len, wrap, off);
 +			}
-+			ml_io_unmap(tz_va, map_sz);
 +		}
 +	}
 +
 +	if (hyp_pa >= 0x10000000u && hyp_pa != 0xffffffffu && (hyp_pa & 3u) == 0u &&
 +	    hyp_sz >= 0x20u && hyp_sz <= 0x10000u) {
-+		uint32_t pg_off = hyp_pa & 0xfffu;
-+		uint32_t map_sz = (pg_off + hyp_sz + 0xfffu) & ~0xfffu;
-+		vm_offset_t hyp_va = ml_io_map((vm_offset_t)(hyp_pa & ~0xfffu), map_sz);
++		uint32_t pg_off = hyp_pa & 0x3fffu;
++		uint32_t map_sz = (pg_off + hyp_sz + 0x3fffu) & ~0x3fffu;
++		vm_offset_t hyp_va = ml_io_map((vm_offset_t)(hyp_pa & ~0x3fffu), map_sz);
 +		if (hyp_va) {
 +			uint32_t magic = probe_rd32(hyp_va, pg_off + 0x00u);
 +			uint32_t cpus = probe_rd32(hyp_va, pg_off + 0x04u);
@@ -4858,7 +4857,6 @@ new file mode 100644
 +			if (rlen > 0u) {
 +				s5b_dump_diag_ring("HYP", hyp_va, pg_off + ring_off, rlen, wrap, off);
 +			}
-+			ml_io_unmap(hyp_va, map_sz);
 +		}
 +	}
 +}
@@ -8660,7 +8658,7 @@ new file mode 100644
 +
 +/* Sony pil_mss_shutdown order. Keep the existing power and clock votes. */
 +static bool
-+s5b_dump_stop(vm_offset_t halt, vm_offset_t rst)
++s5b_dump_stop(vm_offset_t halt, vm_offset_t rst, bool allow_modem_timeout)
 +{
 +	static const char *const stages[] = { "after-Q6", "after-modem", "after-NC" };
 +	if (probe_rd32(rst, 0u) == 1u) return true;
@@ -8682,7 +8680,16 @@ new file mode 100644
 +	for (unsigned i = skip_q6 ? 1u : 0u; i < 3u; i++) {
 +		bool ok = s5b_halt_port(halt + s5b_halt_ports[i], s5b_halt_ports[i]);
 +		s5b_halt_snapshot(halt, stages[i]);
-+		if (!ok) return false;
++		if (!ok) {
++			if (allow_modem_timeout && !s_dump_recovery &&
++			    s5b_halt_ports[i] == TCSR_HALT_MODEM_OFFSET &&
++			    probe_rd32(halt + s5b_halt_ports[i], AXI_HALTREQ_OFF) == 0u) {
++				printf("WIFI PROBE: [d9p] AXI port=%x timeout ignored (wlan_mba_dump=2)\n",
++				    s5b_halt_ports[i]);
++			} else {
++				return false;
++			}
++		}
 +		if (skip_q6 && (probe_rd32(q6, AXI_HALTREQ_OFF) ||
 +		    !(probe_rd32(q6, AXI_IDLE_OFF) & 1u))) {
 +			printf("WIFI PROBE: AXI Q6 idle recheck failed %s, aborting reset\n", stages[i]);
@@ -8774,7 +8781,7 @@ new file mode 100644
 +}
 +
 +static void
-+s5b_recover_mba(void)
++s5b_recover_mba(int mode)
 +{
 +	int proxy = 0;
 +	(void)PE_parse_boot_argn("wlan_mss_proxy", &proxy, sizeof(proxy));
@@ -8787,7 +8794,7 @@ new file mode 100644
 +	}
 +	vm_offset_t halt = ml_io_map(TCSR_MSS_HALT_PHYS_BASE, TCSR_MSS_HALT_SIZE);
 +	vm_offset_t rst = ml_io_map(GCC_MSS_RESTART_PHYS_BASE, GCC_MSS_RESTART_SIZE);
-+	if (!halt || !rst || probe_rd32(rst, 0u) != 0u || !s5b_dump_stop(halt, rst)) {
++	if (!halt || !rst || probe_rd32(rst, 0u) != 0u || !s5b_dump_stop(halt, rst, mode == 2)) {
 +		printf("WIFI PROBE: MBA recovery shutdown failed\n");
 +		return;
 +	}
@@ -8810,7 +8817,7 @@ new file mode 100644
 +		    QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
 +		printf("WIFI PROBE: MBA recovery MPSS restore rc=%d\n", rc);
 +	}
-+	bool stopped = s5b_dump_stop(halt, rst);
++	bool stopped = s5b_dump_stop(halt, rst, false);
 +	int reclaim = -1;
 +	if (stopped && s_dump_mba_assigned) {
 +		reclaim = sweet_scm_assign_mem(PIL_MBA_PHYS_BASE, PIL_MBA_DP_SIZE,
@@ -8842,7 +8849,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9o] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9p] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -8941,7 +8948,7 @@ new file mode 100644
 +		    s5b_rmtfs_ticks() - mpss_time.fatal >= (task_retries ? mpss_time.hz * 2u : mpss_time.hz / 4u)) {
 +			s5b_capture_task_state("post-fatal retry");
 +			task_retries++;
-+			if (recover == 1 && task_retries == 2u) break;
++			if ((recover == 1 || recover == 2) && task_retries == 2u) break;
 +		}
 +		if (s5b.wlfw_up || (ms > 0u && ms % 2000u == 0u)) {
 +			s5b_flush_efs_trace();
@@ -9014,8 +9021,8 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);
-+	if (recover == 1 && s5b.mpss_err_fatal_dumped) {
-+		s5b_recover_mba();
++	if ((recover == 1 || recover == 2) && s5b.mpss_err_fatal_dumped) {
++		s5b_recover_mba(recover);
 +		return;
 +	}
 +	if (!s5b.wlfw_up) {

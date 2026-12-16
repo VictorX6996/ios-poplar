@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,8938 @@
+@@ -0,0 +1,9069 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -3916,7 +3916,7 @@ new file mode 100644
 + */
 +
 +#define POPLAR_SMMU_ANOC2_FULL_SIZE 0x40000u      /* Full 256 KiB ANOC2 SMMU aperture (GR0 + GR1 + CBs) */
-+#define POPLAR_RMTFS_CARVEOUT_PA    0x93c00000ULL /* pil_video_region@93c00000 (5 MiB unused) */
++#define POPLAR_RMTFS_CARVEOUT_PA    0x93d00000ULL /* pil_video_region@93c00000 + 1 MiB lower guard, 2 MiB upper guard */
 +#define POPLAR_RMTFS_CARVEOUT_SIZE  0x00200000ULL /* 2 MiB */
 +#define POPLAR_MEMSHARE_PA          0x94300000ULL /* unused SLPI carveout */
 +#define POPLAR_MEMSHARE_SIZE        0x00500000u
@@ -4741,6 +4741,11 @@ new file mode 100644
 +#define POPLAR_IMEM_RESTART_REASON  0x65cu  /* restart_reason@65c */
 +#define POPLAR_IMEM_BOOT_STATS_OFF  0x6b0u  /* boot_stats@6b0 */
 +#define POPLAR_IMEM_PIL_INFO_OFF    0x94cu  /* pil@94c */
++#define POPLAR_IMEM_TZ_DIAG_OFF     0x720u  /* /soc/tz-log@146BF720 pointer to TZ diag */
++#define POPLAR_IMEM_HYP_DIAG_PA_OFF 0xb30u  /* 0x720 + hyplog-address-offset (0x410) */
++#define POPLAR_IMEM_HYP_DIAG_SZ_OFF 0xb34u  /* 0x720 + hyplog-size-offset (0x414) */
++#define POPLAR_TZ_DIAG_SIZE         0x3000u
++#define POPLAR_TZ_DIAG_MAGIC        0x747a6461u
 +
 +static vm_offset_t s_imem_va = 0;
 +
@@ -4751,6 +4756,111 @@ new file mode 100644
 +		s_imem_va = ml_io_map(POPLAR_IMEM_BASE_PA, POPLAR_IMEM_SIZE);
 +	}
 +	return s_imem_va;
++}
++
++static uint8_t
++s5b_diag_rd8(vm_offset_t va, uint32_t off)
++{
++	uint32_t w = probe_rd32(va, off & ~3u);
++	return (uint8_t)((w >> ((off & 3u) * 8u)) & 0xffu);
++}
++
++static void
++s5b_dump_diag_ring(const char *tag, vm_offset_t va, uint32_t base_off,
++    uint32_t ring_len, uint16_t wrap, uint16_t offset)
++{
++	if (ring_len == 0u || (wrap == 0u && offset == 0u)) {
++		printf("WIFI PROBE: [5B.2]   %s ring: empty\n", tag);
++		return;
++	}
++	uint32_t end = (uint32_t)offset % ring_len;
++	uint32_t avail = wrap ? ring_len : end;
++	uint32_t take = avail > 512u ? 512u : avail;
++	uint32_t start = (end + ring_len - take) % ring_len;
++	char buf[513];
++	uint32_t printable = 0u;
++	for (uint32_t i = 0u; i < take; i++) {
++		uint8_t b = s5b_diag_rd8(va, base_off + ((start + i) % ring_len));
++		if ((b >= 32u && b <= 126u) || b == '\t') {
++			printable++;
++			buf[i] = (char)b;
++		} else if (b == '\n' || b == '\r') {
++			printable++;
++			buf[i] = '|';
++		} else {
++			buf[i] = '.';
++		}
++	}
++	buf[take] = '\0';
++	printf("WIFI PROBE: [5B.2]   %s ring: avail=%u shown=%u printable=%u\n",
++	    tag, avail, take, printable);
++	for (uint32_t c = 0u; c < 4u && c * 128u < take; c++) {
++		printf("WIFI PROBE: [5B.2]   %s[%u]: %.128s\n", tag, c, buf + c * 128u);
++	}
++}
++
++static void
++s5b_dump_tz_hyp_diag(vm_offset_t imem_va)
++{
++	uint32_t tz_pa = probe_rd32(imem_va, POPLAR_IMEM_TZ_DIAG_OFF);
++	uint32_t hyp_pa = probe_rd32(imem_va, POPLAR_IMEM_HYP_DIAG_PA_OFF);
++	uint32_t hyp_sz = probe_rd32(imem_va, POPLAR_IMEM_HYP_DIAG_SZ_OFF);
++	printf("WIFI PROBE: [5B.2] IMEM TZ/HYP ptrs: tz_pa=0x%08x hyp_pa=0x%08x hyp_sz=0x%x\n",
++	    tz_pa, hyp_pa, hyp_sz);
++
++	if (tz_pa >= 0x10000000u && tz_pa != 0xffffffffu && (tz_pa & 3u) == 0u) {
++		uint32_t pg_off = tz_pa & 0xfffu;
++		uint32_t map_sz = (pg_off + POPLAR_TZ_DIAG_SIZE + 0xfffu) & ~0xfffu;
++		vm_offset_t tz_va = ml_io_map((vm_offset_t)(tz_pa & ~0xfffu), map_sz);
++		if (tz_va) {
++			uint32_t magic = probe_rd32(tz_va, pg_off + 0x00u);
++			uint32_t ver = probe_rd32(tz_va, pg_off + 0x04u);
++			uint32_t cpus = probe_rd32(tz_va, pg_off + 0x08u);
++			uint32_t ring_off = probe_rd32(tz_va, pg_off + 0x1cu);
++			uint32_t ring_len = probe_rd32(tz_va, pg_off + 0x20u);
++			printf("WIFI PROBE: [5B.2] TZ diag @ 0x%08x: magic=0x%08x ver=0x%x cpus=%u ring_off=0x%x ring_len=0x%x\n",
++			    tz_pa, magic, ver, cpus, ring_off, ring_len);
++			if (magic == POPLAR_TZ_DIAG_MAGIC && ring_off >= 4u &&
++			    ring_off < POPLAR_TZ_DIAG_SIZE && ring_len > 0u &&
++			    ring_len <= POPLAR_TZ_DIAG_SIZE - ring_off) {
++				uint32_t pos = pg_off + ring_off - 4u;
++				uint16_t wrap = (uint16_t)(s5b_diag_rd8(tz_va, pos) |
++				    (s5b_diag_rd8(tz_va, pos + 1u) << 8));
++				uint16_t off = (uint16_t)(s5b_diag_rd8(tz_va, pos + 2u) |
++				    (s5b_diag_rd8(tz_va, pos + 3u) << 8));
++				printf("WIFI PROBE: [5B.2] TZ ring wrap=%u off=%u\n", wrap, off);
++				s5b_dump_diag_ring("TZ", tz_va, pg_off + ring_off, ring_len, wrap, off);
++			}
++			ml_io_unmap(tz_va, map_sz);
++		}
++	}
++
++	if (hyp_pa >= 0x10000000u && hyp_pa != 0xffffffffu && (hyp_pa & 3u) == 0u &&
++	    hyp_sz >= 0x20u && hyp_sz <= 0x10000u) {
++		uint32_t pg_off = hyp_pa & 0xfffu;
++		uint32_t map_sz = (pg_off + hyp_sz + 0xfffu) & ~0xfffu;
++		vm_offset_t hyp_va = ml_io_map((vm_offset_t)(hyp_pa & ~0xfffu), map_sz);
++		if (hyp_va) {
++			uint32_t magic = probe_rd32(hyp_va, pg_off + 0x00u);
++			uint32_t cpus = probe_rd32(hyp_va, pg_off + 0x04u);
++			uint32_t ring_off = probe_rd32(hyp_va, pg_off + 0x08u);
++			uint32_t pos = probe_rd32(hyp_va, pg_off + 0x0cu);
++			uint32_t log_len = probe_rd32(hyp_va, pg_off + 0x10u);
++			uint32_t s2_faults = probe_rd32(hyp_va, pg_off + 0x14u);
++			uint16_t wrap = (uint16_t)(pos & 0xffffu);
++			uint16_t off = (uint16_t)(pos >> 16);
++			printf("WIFI PROBE: [5B.2] HYP diag @ 0x%08x (sz=0x%x): magic=0x%08x cpus=%u ring_off=0x%x wrap=%u off=%u log_len=0x%x s2_faults=%u\n",
++			    hyp_pa, hyp_sz, magic, cpus, ring_off, wrap, off, log_len, s2_faults);
++			uint32_t rlen = (ring_off < hyp_sz) ? (hyp_sz - ring_off) : 0u;
++			if (log_len > 0u && log_len < rlen) {
++				rlen = log_len;
++			}
++			if (rlen > 0u) {
++				s5b_dump_diag_ring("HYP", hyp_va, pg_off + ring_off, rlen, wrap, off);
++			}
++			ml_io_unmap(hyp_va, map_sz);
++		}
++	}
 +}
 +
 +static void
@@ -4830,6 +4940,8 @@ new file mode 100644
 +			printf(" %08x", probe_rd32(imem_va, 0x940u + w * 4u));
 +		}
 +		printf("\n");
++
++		s5b_dump_tz_hyp_diag(imem_va);
 +	} else {
 +		printf("WIFI PROBE: [5B.2] ERROR: ml_io_map failed for IMEM @ 0x%08llx\n",
 +		    (unsigned long long)POPLAR_IMEM_BASE_PA);
@@ -6803,6 +6915,18 @@ new file mode 100644
 +	return hash;
 +}
 +
++static uint32_t
++s5b_rmtfs_shared_hash_fast(uint32_t offset, uint32_t bytes)
++{
++	const volatile uint32_t *src = (const volatile uint32_t *)(s_rmtfs_va + offset);
++	uint32_t hash = 2166136261u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (uint32_t k = 0; k < bytes / 4u; k++) {
++		hash = (hash ^ src[k]) * 16777619u;
++	}
++	return hash;
++}
++
 +static void
 +s5b_handle_rmtfs_qmi(uint32_t src_node, uint32_t src_port,
 +    uint16_t txn, uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
@@ -6812,6 +6936,7 @@ new file mode 100644
 +	bool dump_smem_tail = false;
 +	bool bulk = false;
 +	uint32_t bulk_hash = 0;
++	uint32_t bulk_shared = 0;
 +	uint32_t bulk_batches = 0;
 +	const char *efs_bank = NULL;
 +	uint64_t start = 0, ufs = 0, copy = 0, clean = 0, readback = 0;
@@ -6955,6 +7080,10 @@ new file mode 100644
 +						if (batch) {
 +							bulk = true;
 +							bulk_hash = source_hash;
++							bulk_shared = s5b_rmtfs_shared_hash_fast(phys_off, done);
++							if (efs_bank) {
++								readback += s5b_rmtfs_ticks() - after_clean;
++							}
 +						} else {
 +							uint32_t shared_hash = s5b_rmtfs_shared_hash(phys_off, done);
 +							if (efs_bank) {
@@ -7014,9 +7143,10 @@ new file mode 100644
 +		}
 +		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
 +		char timing[2][240] = {0};
-+		snprintf(timing[0], sizeof(timing[0]), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu bulk_scan_skipped=%u bulk_source=%08x bulk_batches=%u\n",
++		snprintf(timing[0], sizeof(timing[0]), "WIFI PROBE: [5B.3] RMTFS EFS timing txn=%u bank=%s bytes=%llu err=%d reply_submitted=%u hz=%llu bulk_scan_skipped=%u bulk_source=%08x bulk_shared=%08x bulk_match=%u bulk_batches=%u\n",
 +		    txn, efs_bank, (unsigned long long)copied, read_error, sent ? 1u : 0u,
-+		    (unsigned long long)hz, bulk ? 1u : 0u, bulk_hash, bulk_batches);
++		    (unsigned long long)hz, 0u, bulk_hash, bulk_shared,
++		    (bulk && bulk_hash == bulk_shared) ? 1u : 0u, bulk_batches);
 +		snprintf(timing[1], sizeof(timing[1]), "WIFI PROBE: RMTFS EFS ticks ufs=%llu copy_hash=%llu clean=%llu readback=%llu other=%llu reply=%llu total=%llu\n",
 +		    (unsigned long long)ufs, (unsigned long long)copy,
 +		    (unsigned long long)clean, (unsigned long long)readback,
@@ -8712,7 +8842,8 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9l] RMTFS before MBA mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9o] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
 +

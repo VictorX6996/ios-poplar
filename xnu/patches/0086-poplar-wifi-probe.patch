@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,9377 @@
+@@ -0,0 +1,9345 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -754,7 +754,40 @@ new file mode 100644
 +	out[4] = '\0';
 +}
 +
-+/* Decode one SMD-RPM payload: request (to RPM) or stacked ACK/ERR records. */
++static void
++rpm_decode_kvps(vm_offset_t ram, uint32_t fb, uint32_t fl, uint32_t kp, uint32_t dlen)
++{
++	uint32_t kend = kp + dlen;
++	char s[5];
++
++	for (unsigned k = 0; k < 16u && kp + 8u <= kend; k++) {
++		uint32_t key = rpm_fifo_rd32(ram, fb, fl, kp);
++		uint32_t n = rpm_fifo_rd32(ram, fb, fl, kp + 4u);
++		if (n > dlen || 8u + ((n + 3u) & ~3u) > kend - kp) {
++			printf("WIFI PROBE: [RPM-SMD]       kvp[%u] bad nbytes=%u\n", k, n);
++			break;
++		}
++		uint32_t v0 = (n != 0u) ? rpm_fifo_rd32(ram, fb, fl, kp + 8u) : 0u;
++		if (n > 0u && n < 4u) {
++			v0 &= (1u << (8u * n)) - 1u;
++		}
++		rpm_fourcc_str(key, s);
++		if (n == 8u) {
++			printf("WIFI PROBE: [RPM-SMD]       kvp[%u] key='%s' (0x%08x) nbytes=8 val=0x%08x%08x\n",
++			    k, s, key, rpm_fifo_rd32(ram, fb, fl, kp + 12u), v0);
++		} else {
++			printf("WIFI PROBE: [RPM-SMD]       kvp[%u] key='%s' (0x%08x) nbytes=%u val=%u (0x%x)\n",
++			    k, s, key, n, v0, v0);
++		}
++		kp += 8u + ((n + 3u) & ~3u);
++	}
++}
++
++/*
++ * Decode one SMD-RPM payload. HLOS uses an 'req' header; Hexagon MPSS uses a
++ * compact v1 frame: w0=(1<<24)|(set<<16)|len, w1=msg_id, w2=rsc, w3=(id<<16)|dlen.
++ * v1 ACK: w0=0x01030004, w1=msg_id.
++ */
 +static void
 +rpm_decode_payload(vm_offset_t ram, uint32_t fb, uint32_t fl, uint32_t pay,
 +    uint32_t body, bool is_to_rpm)
@@ -762,6 +795,35 @@ new file mode 100644
 +	uint32_t svc = rpm_fifo_rd32(ram, fb, fl, pay);
 +	uint32_t hlen = rpm_fifo_rd32(ram, fb, fl, pay + 4u);
 +	char s[5];
++
++	if (body >= 8u && (svc >> 24) == 1u) {
++		uint32_t cfield = (svc >> 16) & 0xffu;
++		uint32_t clen = svc & 0xffffu;
++		if (4u + clen <= body) {
++			if (is_to_rpm && cfield <= 2u && clen >= 12u) {
++				uint32_t v1_rt = rpm_fifo_rd32(ram, fb, fl, pay + 8u);
++				uint32_t v1_idl = rpm_fifo_rd32(ram, fb, fl, pay + 12u);
++				uint32_t v1_dlen = v1_idl & 0xffffu;
++				if (v1_dlen <= clen - 12u) {
++					rpm_fourcc_str(v1_rt, s);
++					printf("WIFI PROBE: [RPM-SMD]     REQ(v1) msg_id=%u set=%u rsc='%s' (0x%08x) id=%u dlen=%u\n",
++					    hlen, cfield, s, v1_rt, v1_idl >> 16, v1_dlen);
++					rpm_decode_kvps(ram, fb, fl, pay + 16u, v1_dlen);
++					return;
++				}
++			} else if (!is_to_rpm && clen >= 4u) {
++				if (cfield == 3u && clen == 4u) {
++					printf("WIFI PROBE: [RPM-SMD]     ACK(v1) msg_id=%u\n", hlen);
++				} else {
++					printf("WIFI PROBE: [RPM-SMD]     RESP(v1) type=%u len=%u msg_id=%u w2=0x%08x w3=0x%08x\n",
++					    cfield, clen, hlen,
++					    (body >= 12u) ? rpm_fifo_rd32(ram, fb, fl, pay + 8u) : 0u,
++					    (body >= 16u) ? rpm_fifo_rd32(ram, fb, fl, pay + 12u) : 0u);
++				}
++				return;
++			}
++		}
++	}
 +
 +	if (body < 8u || svc != 0x00716572u || hlen > body - 8u) {
 +		printf("WIFI PROBE: [RPM-SMD]     non-req payload svc=0x%08x hlen=%u body=%u\n",
@@ -777,28 +839,7 @@ new file mode 100644
 +		rpm_fourcc_str(rt, s);
 +		printf("WIFI PROBE: [RPM-SMD]     REQ msg_id=%u set=%u rsc='%s' (0x%08x) id=%u dlen=%u\n",
 +		    msg_id, set, s, rt, rid, dlen);
-+		uint32_t kp = pay + 28u, kend = pay + 28u + dlen;
-+		for (unsigned k = 0; k < 16u && kp + 8u <= kend; k++) {
-+			uint32_t key = rpm_fifo_rd32(ram, fb, fl, kp);
-+			uint32_t n = rpm_fifo_rd32(ram, fb, fl, kp + 4u);
-+			if (n > dlen || 8u + ((n + 3u) & ~3u) > kend - kp) {
-+				printf("WIFI PROBE: [RPM-SMD]       kvp[%u] bad nbytes=%u\n", k, n);
-+				break;
-+			}
-+			uint32_t v0 = (n != 0u) ? rpm_fifo_rd32(ram, fb, fl, kp + 8u) : 0u;
-+			if (n > 0u && n < 4u) {
-+				v0 &= (1u << (8u * n)) - 1u;
-+			}
-+			rpm_fourcc_str(key, s);
-+			if (n == 8u) {
-+				printf("WIFI PROBE: [RPM-SMD]       kvp[%u] key='%s' (0x%08x) nbytes=8 val=0x%08x%08x\n",
-+				    k, s, key, rpm_fifo_rd32(ram, fb, fl, kp + 12u), v0);
-+			} else {
-+				printf("WIFI PROBE: [RPM-SMD]       kvp[%u] key='%s' (0x%08x) nbytes=%u val=%u (0x%x)\n",
-+				    k, s, key, n, v0, v0);
-+			}
-+			kp += 8u + ((n + 3u) & ~3u);
-+		}
++		rpm_decode_kvps(ram, fb, fl, pay + 28u, dlen);
 +		return;
 +	}
 +	uint32_t rp = pay + 8u, rend = pay + 8u + hlen;
@@ -895,10 +936,18 @@ new file mode 100644
 +			uint32_t c = (head + step) % fl;
 +			uint32_t w0 = rpm_fifo_rd32(ram, fb, fl, c);
 +			uint32_t w2 = rpm_fifo_rd32(ram, fb, fl, c + 8u);
++			uint32_t w3 = rpm_fifo_rd32(ram, fb, fl, c + 12u);
 +			uint32_t w4 = rpm_fifo_rd32(ram, fb, fl, c + 16u);
 +			uint32_t w5 = rpm_fifo_rd32(ram, fb, fl, c + 20u);
++			uint32_t w7 = rpm_fifo_rd32(ram, fb, fl, c + 28u);
++			bool hlos_pkt = w2 >= 16u && w2 <= 256u && w4 == 0x00716572u && w5 == w2 - 8u;
++			bool v1_req = is_to_rpm && w2 >= 16u && w2 <= 256u && (w4 >> 24) == 1u &&
++			    ((w4 >> 16) & 0xffu) <= 2u && (w4 & 0xffffu) == w2 - 4u &&
++			    (w7 & 0xffffu) == (w4 & 0xffffu) - 12u;
++			bool v1_resp = !is_to_rpm && w2 >= 8u && w2 <= 256u && (w4 >> 24) == 1u &&
++			    (w4 & 0xffffu) == w2 - 4u;
 +			if ((w0 & 0xffffu) == GLINK_CMD_TX_DATA && (w0 >> 16) >= 1u && (w0 >> 16) <= 16u &&
-+			    w2 >= 16u && w2 <= 256u && w4 == 0x00716572u && w5 == w2 - 8u) {
++			    w3 == 0u && (hlos_pkt || v1_req || v1_resp)) {
 +				pos = c;
 +				rem = fl - step;
 +				break;
@@ -1091,14 +1140,17 @@ new file mode 100644
 +	printf("WIFI PROBE: [3D.4] Hardware safely returned to dormant state.\n\n");
 +}
 +
++static uint32_t s_rpm_mp2r_last_tail, s_rpm_mp2r_last_head;
++static uint32_t s_rpm_r2mp_last_tail, s_rpm_r2mp_last_head;
++
 +static void
 +s5b_dump_rpm_mpss_rings(const char *stage)
 +{
 +	vm_offset_t ram = s_rpm_msgram_va;
 +
-+	printf("WIFI PROBE: [d9r] RPM Message RAM rings checkpoint=%s\n", stage);
++	printf("WIFI PROBE: [d9s] RPM Message RAM rings checkpoint=%s\n", stage);
 +	if (!ram || probe_rd32(ram, RPM_TOC_OFFSET) != RPM_TOC_MAGIC) {
-+		printf("WIFI PROBE: [d9r] RPM Message RAM unavailable\n");
++		printf("WIFI PROBE: [d9s] RPM Message RAM unavailable\n");
 +		return;
 +	}
 +	uint32_t count = probe_rd32(ram, RPM_TOC_OFFSET + 4u);
@@ -1113,15 +1165,42 @@ new file mode 100644
 +		char id_str[5];
 +		rpm_fourcc_str(id, id_str);
 +		if (off < 0x7000u && size >= 16u && size <= 0x7000u - off - 8u) {
-+			printf("WIFI PROBE: [d9r] %s ring[%u] '%s' off=0x%04x tail=%u head=%u\n",
++			printf("WIFI PROBE: [d9s] %s ring[%u] '%s' off=0x%04x tail=%u head=%u\n",
 +			    stage, i, id_str, off, probe_rd32(ram, off), probe_rd32(ram, off + 4u));
 +		}
 +	}
 +	if (s_rpm_mp2r_sz != 0u) {
++		s_rpm_mp2r_last_tail = probe_rd32(ram, s_rpm_mp2r_off);
++		s_rpm_mp2r_last_head = probe_rd32(ram, s_rpm_mp2r_off + 4u);
 +		decode_glink_ring(ram, s_rpm_mp2r_off, s_rpm_mp2r_sz, "mp2r (MPSS->RPM)", true);
 +	}
 +	if (s_rpm_r2mp_sz != 0u) {
++		s_rpm_r2mp_last_tail = probe_rd32(ram, s_rpm_r2mp_off);
++		s_rpm_r2mp_last_head = probe_rd32(ram, s_rpm_r2mp_off + 4u);
 +		decode_glink_ring(ram, s_rpm_r2mp_off, s_rpm_r2mp_sz, "r2mp (RPM->MPSS)", false);
++	}
++}
++
++/* Cheap periodic poll: only dumps the full rings when an index moved. */
++static void
++s5b_check_rpm_mpss_rings(const char *stage)
++{
++	vm_offset_t ram = s_rpm_msgram_va;
++
++	if (!ram || s_rpm_mp2r_sz == 0u || s_rpm_r2mp_sz == 0u) {
++		return;
++	}
++	uint32_t mp_tail = probe_rd32(ram, s_rpm_mp2r_off);
++	uint32_t mp_head = probe_rd32(ram, s_rpm_mp2r_off + 4u);
++	uint32_t rm_tail = probe_rd32(ram, s_rpm_r2mp_off);
++	uint32_t rm_head = probe_rd32(ram, s_rpm_r2mp_off + 4u);
++	bool changed = mp_tail != s_rpm_mp2r_last_tail || mp_head != s_rpm_mp2r_last_head ||
++	    rm_tail != s_rpm_r2mp_last_tail || rm_head != s_rpm_r2mp_last_head;
++
++	printf("WIFI PROBE: [d9s] RPM poll (%s): mp2r=%u/%u r2mp=%u/%u changed=%d\n",
++	    stage, mp_tail, mp_head, rm_tail, rm_head, changed ? 1 : 0);
++	if (changed) {
++		s5b_dump_rpm_mpss_rings(stage);
 +	}
 +}
 +
@@ -5001,123 +5080,6 @@ new file mode 100644
 +	}
 +}
 +
-+/*
-+ * Passive audit of SMEM TOC partitions other than p[07] and the global heap.
-+ * Only partitions that list APPS (host 0), plus Modem:ADSP which is already
-+ * proven readable (probe_smem_p08_audit), are dereferenced. Other peer pairs
-+ * (1:3, 1:8, 1:9, 2:3, 7:8) and any partition with TOC exclusions are skipped
-+ * so the audit cannot hit an XPU fault. Mappings are never unmapped.
-+ */
-+static void
-+s5b_dump_smem_peer_partitions(const char *stage)
-+{
-+	printf("WIFI PROBE: [d9r] SMEM peer partition audit (%s)\n", stage);
-+	vm_offset_t toc = ml_io_map(POPLAR_SMEM_TOC_PA, 0x1000u);
-+	if (!toc || probe_rd32(toc, 0u) != 0x434f5424u) {
-+		printf("WIFI PROBE: [d9r] SMEM TOC unavailable\n");
-+		return;
-+	}
-+	uint32_t n = probe_rd32(toc, 8u);
-+	if (n > 32u) {
-+		n = 32u;
-+	}
-+	for (uint32_t i = 0; i < n; i++) {
-+		uint32_t e_off = 32u + i * 48u;
-+		uint32_t off = probe_rd32(toc, e_off);
-+		uint32_t sz = probe_rd32(toc, e_off + 4u);
-+		uint32_t hosts = probe_rd32(toc, e_off + 12u);
-+		uint32_t cl = probe_rd32(toc, e_off + 16u);
-+		uint32_t excl = probe_rd32(toc, e_off + 32u) | probe_rd32(toc, e_off + 36u) |
-+		    probe_rd32(toc, e_off + 40u) | probe_rd32(toc, e_off + 44u);
-+		uint16_t h0 = (uint16_t)hosts;
-+		uint16_t h1 = (uint16_t)(hosts >> 16);
-+
-+		if (sz == 0u || sz > 0x200000u || off > 0x200000u - sz) {
-+			continue;
-+		}
-+		if (off == 0x1ff000u || (off == 0u && h0 == 0xffffu && h1 == 0xffffu) ||
-+		    (h0 == 0u && h1 == 1u) || (h0 == 1u && h1 == 0u)) {
-+			continue; /* TOC, global heap and p[07] are dumped elsewhere */
-+		}
-+		bool apps = (h0 == 0u || h1 == 0u);
-+		bool known = (h0 == 1u && h1 == 2u);
-+		if (!apps && !known) {
-+			printf("WIFI PROBE: [d9r] p[%02u] h=%u:%u skipped (non-APPS XPU guard)\n", i, h0, h1);
-+			continue;
-+		}
-+		if (excl != 0u) {
-+			printf("WIFI PROBE: [d9r] p[%02u] h=%u:%u skipped (TOC exclusions 0x%x)\n", i, h0, h1, excl);
-+			continue;
-+		}
-+		vm_offset_t va = ml_io_map(POPLAR_SMEM_BASE_PA + off, sz);
-+		if (!va) {
-+			printf("WIFI PROBE: [d9r] p[%02u] map failed\n", i);
-+			continue;
-+		}
-+		uint32_t magic = probe_rd32(va, 0u);
-+		uint32_t free_unc = probe_rd32(va, 0x0cu);
-+		uint32_t free_cac = probe_rd32(va, 0x10u);
-+		printf("WIFI PROBE: [d9r] p[%02u] h=%u:%u off=0x%05x sz=%uKB magic=0x%08x free_unc=0x%x free_cac=0x%x\n",
-+		    i, h0, h1, off, sz / 1024u, magic, free_unc, free_cac);
-+		if (magic != SMEM_PART_MAGIC) {
-+			continue;
-+		}
-+		if (free_unc > sz) {
-+			free_unc = sz;
-+		}
-+		uint32_t o = 0x20u;
-+		for (unsigned idx = 0; idx < 32u && o + 16u <= free_unc; idx++) {
-+			uint32_t w0 = probe_rd32(va, o);
-+			if ((uint16_t)w0 != SMEM_PRIVATE_CANARY) {
-+				break;
-+			}
-+			uint32_t isz = probe_rd32(va, o + 4u);
-+			uint32_t w2 = probe_rd32(va, o + 8u);
-+			uint32_t phdr = w2 >> 16;
-+			uint32_t room = sz - o;
-+			if (16u + phdr > room || isz > room - 16u - phdr) {
-+				break;
-+			}
-+			uint32_t poff = o + 16u + phdr;
-+			char pv[33];
-+			uint32_t m = (isz < 32u) ? isz : 32u;
-+			for (uint32_t k = 0; k < m; k++) {
-+				char ch = (char)((probe_rd32(va, poff + (k & ~3u)) >> ((k & 3u) * 8u)) & 0xffu);
-+				pv[k] = (ch >= 32 && ch <= 126) ? ch : '.';
-+			}
-+			pv[m] = '\0';
-+			printf("WIFI PROBE: [d9r] p[%02u] unc item[%u] id=%u sz=%u w=%08x %08x %08x %08x '%s'\n",
-+			    i, idx, w0 >> 16, isz,
-+			    (isz >= 4u) ? probe_rd32(va, poff) : 0u, (isz >= 8u) ? probe_rd32(va, poff + 4u) : 0u,
-+			    (isz >= 12u) ? probe_rd32(va, poff + 8u) : 0u, (isz >= 16u) ? probe_rd32(va, poff + 12u) : 0u, pv);
-+			o = poff + isz;
-+		}
-+		uint32_t cline = (cl >= 16u) ? cl : 32u;
-+		uint32_t stride = (16u + cline - 1u) & ~(cline - 1u);
-+		if (sz >= stride && free_cac <= sz) {
-+			uint32_t ce = sz - stride;
-+			for (unsigned idx = 0; idx < 32u && ce > free_cac && ce + stride <= sz; idx++) {
-+				uint32_t w0 = probe_rd32(va, ce);
-+				if ((uint16_t)w0 != SMEM_PRIVATE_CANARY) {
-+					break;
-+				}
-+				uint32_t isz = probe_rd32(va, ce + 4u);
-+				if (isz == 0u || isz > ce) {
-+					break;
-+				}
-+				uint32_t doff = ce - isz;
-+				printf("WIFI PROBE: [d9r] p[%02u] cac item[%u] id=%u sz=%u w=%08x %08x\n",
-+				    i, idx, w0 >> 16, isz, probe_rd32(va, doff),
-+				    (isz >= 8u) ? probe_rd32(va, doff + 4u) : 0u);
-+				if (doff < stride) {
-+					break;
-+				}
-+				ce = doff - stride;
-+			}
-+		}
-+	}
-+}
-+
 +static void
 +s5b_audit_post_fatal_diagnostics(void)
 +{
@@ -5201,9 +5163,6 @@ new file mode 100644
 +		printf("WIFI PROBE: [5B.2] ERROR: ml_io_map failed for IMEM @ 0x%08llx\n",
 +		    (unsigned long long)POPLAR_IMEM_BASE_PA);
 +	}
-+
-+	s5b_dump_rpm_mpss_rings("ERR-FATAL");
-+	s5b_dump_smem_peer_partitions("ERR-FATAL");
 +
 +	printf("WIFI PROBE: [5B.2] --- MPSS POST-FATAL DIAGNOSTICS COMPLETE ---\n");
 +}
@@ -5452,6 +5411,7 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
++	s5b_dump_rpm_mpss_rings("ERR-FATAL");
 +	s5b_dump_smem_log_tail("ERR-FATAL", 32u, false);
 +	s5b_flush_efs_trace();
 +	s5b_trace_smd_diag("ERR-FATAL");
@@ -5578,7 +5538,11 @@ new file mode 100644
 +	/* 2.5 Check SMEM Common Partition (0xFFFE:0xFFFE) for subsystem failure reasons */
 +	if (s_smem_comm_pa != 0u && s_smem_comm_sz >= 0x40u) {
 +		uint32_t comm_map_len = (s_smem_comm_sz < 0x20000u) ? s_smem_comm_sz : 0x20000u;
-+		vm_offset_t comm_va = ml_io_map(s_smem_comm_pa, comm_map_len);
++		static vm_offset_t s_smem_comm_va;
++		if (!s_smem_comm_va) {
++			s_smem_comm_va = ml_io_map(s_smem_comm_pa, comm_map_len);
++		}
++		vm_offset_t comm_va = s_smem_comm_va;
 +		if (comm_va) {
 +			uint32_t cmagic = probe_rd32(comm_va, 0u);
 +			uint32_t c_free_unc = probe_rd32(comm_va, 0x0cu);
@@ -9145,7 +9109,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9r] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9s] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -9281,6 +9245,10 @@ new file mode 100644
 +			if (!dumped_rpm_post_efs && s5b.rmtfs_read_count >= 3u) {
 +				dumped_rpm_post_efs = true;
 +				s5b_dump_rpm_mpss_rings("post-EFS");
++			} else if (dumped_rpm_post_efs && !s5b.mpss_err_fatal_dumped) {
++				char rpm_stage[24];
++				snprintf(rpm_stage, sizeof(rpm_stage), "hb-%ums", ms);
++				s5b_check_rpm_mpss_rings(rpm_stage);
 +			}
 +			/* Poll wlan_pd state via REGISTER_LISTENER if UNINIT. */
 +			if (!mpss_time.fatal && !s5b.mpss_err_fatal_dumped &&

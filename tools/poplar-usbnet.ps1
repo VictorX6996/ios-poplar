@@ -16,9 +16,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 if ($Out) {
+    if (-not [System.IO.Path]::IsPathRooted($Out)) {
+        $Out = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $Out))
+    } else {
+        $Out = [System.IO.Path]::GetFullPath($Out)
+    }
     $dir = Split-Path -Parent $Out
-    if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    if ($dir) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }
 }
 
 Write-Host "Waiting for poplar USB CDC-NCM adapter (MAC $Mac)..."

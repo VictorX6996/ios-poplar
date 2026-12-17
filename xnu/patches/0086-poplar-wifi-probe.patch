@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,9891 @@
+@@ -0,0 +1,10223 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -4173,6 +4173,8 @@ new file mode 100644
 +#define QRTR_SVC_SSCTL              0x002bu
 +#define QRTR_SVC_SONY_TA            0x00e3u       /* Sony TA_QMI (Trim Area) */
 +#define QRTR_SVC_SONY_MISCTA        0x00e4u       /* Sony MISCTA_QMI (MiscTA units) */
++#define QRTR_SVC_SONY_SSM           0x00e5u       /* Sony SSM QMI */
++#define QRTR_SVC_SONY_MLOG          0x00e6u       /* Sony MLOG_QMI (modem log filter/sink) */
 +#define QRTR_SVC_MEMSHARE           0x0034u
 +#define QRTR_SVC_SERVREG_LOC        0x0040u
 +#define QRTR_SVC_SERVREG_NOTIF      0x0042u
@@ -4191,6 +4193,8 @@ new file mode 100644
 +#define QRTR_LOCAL_PORT_RFSA        10u
 +#define QRTR_LOCAL_PORT_SONY_TA     11u
 +#define QRTR_LOCAL_PORT_SONY_MISCTA 12u
++#define QRTR_LOCAL_PORT_SONY_MLOG   13u
++#define QRTR_LOCAL_PORT_SONY_SSM    14u
 +#define QRTR_LOCAL_PORT_TFTP_SESS0  16u
 +#define QRTR_LOCAL_PORT_WLFW_CLNT   32u
 +#define QRTR_LOCAL_PORT_DIAG_CTRL   40u
@@ -4268,7 +4272,20 @@ new file mode 100644
 +#define TFTP_MAX_SESS        8u
 +#define IPCRTR_RXQ_SLOTS     16u
 +
++#define TFTP_RAM_MAX_FILES   8u
++#define TFTP_RAM_MAX_DATA    512u
++
++struct tftp_ram_file {
++	bool     used;
++	uint32_t size;
++	char     path[96];
++	uint8_t  data[TFTP_RAM_MAX_DATA];
++};
++
 +struct tftp_session {
++	bool     is_ram;
++	uint8_t  ram_slot;
++	uint32_t wrq_off;
 +	bool     active;
 +	bool     is_wrq;
 +	bool     has_rsize;
@@ -4436,6 +4453,13 @@ new file mode 100644
 +	uint32_t    ta_read_ok;
 +	uint32_t    ta_not_found;
 +	uint32_t    ta_write_ram;
++	uint32_t    mlog_req_count;
++	uint32_t    mlog_filter_count;
++	uint32_t    mlog_send_count;
++	uint32_t    ssm_qmi_req_count;
++	uint32_t    tftp_ram_wrq_count;
++	uint32_t    tftp_ram_rrq_count;
++	uint32_t    tftp_ram_unlink_count;
 +	struct tftp_session tftp[TFTP_MAX_SESS];
 +
 +	/* SSCTL client state */
@@ -4450,6 +4474,7 @@ new file mode 100644
 +	bool        ssctl_wcnss_acked;
 +} s5b;
 +
++static struct tftp_ram_file s_tftp_ram[TFTP_RAM_MAX_FILES];
 +static uint8_t s_5b_rx_pkt_buf[8448]  __attribute__((aligned(8)));
 +static uint8_t s_5b_ssm_rx_pkt_buf[4096] __attribute__((aligned(8)));
 +static uint8_t s_5b_ssr_rx_pkt_buf[4096] __attribute__((aligned(8)));
@@ -5100,6 +5125,9 @@ new file mode 100644
 +	printf("WIFI PROBE: [d9t] Sony MISCTA/TA at fatal: miscta_req=%u read_ok=%u nf=%u write_ram=%u flush=%u ta_req=%u ta_read_ok=%u ta_nf=%u ta_write_ram=%u\n",
 +	    s5b.miscta_req_count, s5b.miscta_read_ok, s5b.miscta_not_found, s5b.miscta_write_ram,
 +	    s5b.miscta_flush_count, s5b.ta_req_count, s5b.ta_read_ok, s5b.ta_not_found, s5b.ta_write_ram);
++	printf("WIFI PROBE: [d9u] Sony MLOG/SSM & TFTP RAM at fatal: mlog_req=%u filter=%u send=%u ssm_qmi_req=%u tftp_ram_wrq=%u rrq=%u unlink=%u\n",
++	    s5b.mlog_req_count, s5b.mlog_filter_count, s5b.mlog_send_count, s5b.ssm_qmi_req_count,
++	    s5b.tftp_ram_wrq_count, s5b.tftp_ram_rrq_count, s5b.tftp_ram_unlink_count);
 +
 +	/* 1. QDSP6SS Hardware Registers:
 +	 * SKIPPED: Once Hexagon core boots, 0x04080000 is XPU-locked to MSS_MSA (0xF).
@@ -6778,6 +6806,8 @@ new file mode 100644
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_DIAG, 4u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DIAG_DCI);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_TA,     1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_TA);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_MISCTA, 1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_MISCTA);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_SSM,    1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_SSM);
++	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_MLOG,   1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_MLOG);
 +	s5b_advertise_rmtfs(dst_node, 1u);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_MEMSHARE, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_MEMSHARE);
 +	s5b_ipcrtr_send_ctrl(dst_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_RFSA, 0x101u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_RFSA);
@@ -6919,7 +6949,8 @@ new file mode 100644
 +		return false;
 +	}
 +	/* Never hex-dump Sony TA/MiscTA payloads (IMEI, serials, DRM keys). */
-+	if (src_port != QRTR_LOCAL_PORT_SONY_TA && src_port != QRTR_LOCAL_PORT_SONY_MISCTA) {
++	if (src_port != QRTR_LOCAL_PORT_SONY_TA && src_port != QRTR_LOCAL_PORT_SONY_MISCTA &&
++	    src_port != QRTR_LOCAL_PORT_SONY_MLOG && src_port != QRTR_LOCAL_PORT_SONY_SSM) {
 +		s5b_qmi_dump_packet("TX", QRTR_NODE_APPS, src_port, dst_node, dst_port,
 +		    msg_type, txn_id, msg_id, sdu, sdu_len);
 +	}
@@ -7539,6 +7570,109 @@ new file mode 100644
 +	    sent ? 1 : 0);
 +}
 +
++/*
++ * Sony MLOG_QMI (0x00e6, mlog_qmi_client.c). Wire schema decoded from the IDL
++ * descriptor (guess until captured on hardware):
++ *   0x0002 GET_LOG_FILTER: empty REQ, RESP TLV 0x01 u32 result + TLV 0x02 u32 log_filter.
++ *   0x0001 SEND_LOG: RESP TLV 0x01 u32 result. REQ TLV 0x04/0x05 carry log text, never printed.
++ * log_filter = 0 makes mlog_qmi_send return early.
++ */
++static void
++s5b_handle_sony_mlog_qmi(uint32_t src_node, uint32_t src_port, uint16_t txn,
++    uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
++{
++	uint8_t resp[32];
++	uint32_t roff = 0u;
++	bool sent;
++
++	s5b.mlog_req_count++;
++	if (s5b.mlog_req_count == 1u) {
++		mpss_mark("first-MLOG-req", s5b_rmtfs_ticks());
++	}
++
++	if (msg_id == 0x0002u) { /* GET_LOG_FILTER */
++		s5b.mlog_filter_count++;
++		roff = s5b_qmi_put_u32_tlv(resp, 0u, 0x01u, 0u);
++		roff = s5b_qmi_put_u32_tlv(resp, roff, 0x02u, 0u);
++		sent = s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_SONY_MLOG,
++		    src_node, src_port, resp, (uint16_t)roff);
++		printf("WIFI PROBE: [d9u] MLOG_QMI GET_LOG_FILTER msg=0x%04x txn=%u peer=%u:%u filter=0x0 sent=%d\n",
++		    msg_id, txn, src_node, src_port, sent ? 1 : 0);
++	} else if (msg_id == 0x0001u) { /* SEND_LOG */
++		uint16_t l0 = 0u, l1 = 0u, l3 = 0u;
++		const uint8_t *v0 = s5b_qmi_find_tlv(sdu, sdu_len, 0x01u, &l0);
++		const uint8_t *v1 = s5b_qmi_find_tlv(sdu, sdu_len, 0x02u, &l1);
++		const uint8_t *v3 = s5b_qmi_find_tlv(sdu, sdu_len, 0x03u, &l3);
++		uint32_t cat0 = (v0 != NULL && l0 == 4u) ? s5b_rd_le32(v0) : 0xffffffffu;
++		uint32_t cat1 = (v1 != NULL && l1 == 4u) ? s5b_rd_le32(v1) : 0xffffffffu;
++		char task[25];
++		task[0] = '-';
++		task[1] = '\0';
++		if (v3 != NULL && l3 > 0u && l3 <= 24u) {
++			bool printable = true, has_alpha = false;
++			unsigned run = 0u;
++			for (unsigned i = 0u; i < l3; i++) {
++				uint8_t c = v3[i];
++				if (c < 0x20u || c > 0x7eu) {
++					printable = false;
++					break;
++				}
++				if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
++					has_alpha = true;
++				}
++				if (c >= '0' && c <= '9') {
++					if (++run > 4u) {
++						printable = false;
++						break;
++					}
++				} else {
++					run = 0u;
++				}
++			}
++			if (printable && has_alpha) {
++				memcpy(task, v3, l3);
++				task[l3] = '\0';
++			}
++		}
++		s5b.mlog_send_count++;
++		roff = s5b_qmi_put_u32_tlv(resp, 0u, 0x01u, 0u);
++		sent = s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_SONY_MLOG,
++		    src_node, src_port, resp, (uint16_t)roff);
++		if (s5b.mlog_send_count <= 32u) {
++			printf("WIFI PROBE: [d9u] MLOG_QMI SEND_LOG msg=0x%04x txn=%u peer=%u:%u len=%u c0=%u c1=%u task='%s' sent=%d\n",
++			    msg_id, txn, src_node, src_port, sdu_len, cat0, cat1, task, sent ? 1 : 0);
++		}
++	} else {
++		roff = s5b_qmi_put_u32_tlv(resp, 0u, 0x01u, 1u);
++		sent = s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_SONY_MLOG,
++		    src_node, src_port, resp, (uint16_t)roff);
++		printf("WIFI PROBE: [d9u] MLOG_QMI unknown msg=0x%04x txn=%u peer=%u:%u len=%u sent=%d\n",
++		    msg_id, txn, src_node, src_port, sdu_len, sent ? 1 : 0);
++	}
++}
++
++/* Sony SSM (0x00e5): msg 0x0001 REQ TLV 0x01 u32 cmd; RESP TLV 0x01 u32 status = 1 (client returns error 2 without TLV 0x10). */
++static void
++s5b_handle_sony_ssm_qmi(uint32_t src_node, uint32_t src_port, uint16_t txn,
++    uint16_t msg_id, const uint8_t *sdu, uint32_t sdu_len)
++{
++	uint8_t resp[16];
++	uint16_t clen = 0u;
++	const uint8_t *cv = s5b_qmi_find_tlv(sdu, sdu_len, 0x01u, &clen);
++	uint32_t cmd = (cv != NULL && clen == 4u) ? s5b_rd_le32(cv) : 0xffffffffu;
++	uint32_t roff;
++
++	s5b.ssm_qmi_req_count++;
++	if (s5b.ssm_qmi_req_count == 1u) {
++		mpss_mark("first-SSM-QMI-req", s5b_rmtfs_ticks());
++	}
++	roff = s5b_qmi_put_u32_tlv(resp, 0u, 0x01u, 1u);
++	bool sent = s5b_qmi_send_sdu(QMI_MSG_RESPONSE, txn, msg_id, QRTR_LOCAL_PORT_SONY_SSM,
++	    src_node, src_port, resp, (uint16_t)roff);
++	printf("WIFI PROBE: [d9u] SSM_QMI msg=0x%04x txn=%u peer=%u:%u cmd=%u status=1 sent=%d\n",
++	    msg_id, txn, src_node, src_port, cmd, sent ? 1 : 0);
++}
++
 +static const char *
 +s5b_rmtfs_part_from_caller(uint32_t cid)
 +{
@@ -7936,6 +8070,71 @@ new file mode 100644
 +	(void)s5b_ipcrtr_send(QRTR_TYPE_DATA, src_port, dst_node, dst_port, buf, 4u);
 +}
 +
++/* Ephemeral RAM-only /readwrite/ store: never touches UFS. */
++static bool
++s5b_tftp_is_rw_path(const char *p)
++{
++	static const char pre[] = "/readwrite/";
++	unsigned skip = 0u;
++	if (s5b_str_contains(p, "..")) {
++		return false;
++	}
++	if (p[0] != '/') {
++		skip = 1u; /* tolerate a missing leading slash: compare from pre[1] */
++	}
++	for (unsigned i = skip; pre[i] != '\0'; i++) {
++		char c = p[i - skip];
++		if (sweet_ascii_toupper(c) != sweet_ascii_toupper(pre[i])) {
++			return false;
++		}
++	}
++	return p[sizeof(pre) - 1u - skip] != '\0';
++}
++
++static int
++s5b_tftp_ram_find(const char *path)
++{
++	for (unsigned i = 0u; i < TFTP_RAM_MAX_FILES; i++) {
++		if (s_tftp_ram[i].used && s5b_str_eq_ci(s_tftp_ram[i].path, path)) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static int
++s5b_tftp_ram_alloc(const char *path)
++{
++	int slot = s5b_tftp_ram_find(path);
++	if (slot < 0) {
++		for (unsigned i = 0u; i < TFTP_RAM_MAX_FILES; i++) {
++			if (!s_tftp_ram[i].used) {
++				slot = (int)i;
++				break;
++			}
++		}
++		if (slot < 0) {
++			slot = 0;
++		}
++		struct tftp_ram_file *rf = &s_tftp_ram[slot];
++		memset(rf, 0, sizeof(*rf));
++		unsigned n = sweet_str_len(path);
++		if (n > sizeof(rf->path) - 1u) {
++			n = sizeof(rf->path) - 1u;
++		}
++		memcpy(rf->path, path, n);
++		rf->path[n] = '\0';
++		rf->used = true;
++	}
++	return slot;
++}
++
++static void
++s5b_tftp_ram_reset(void)
++{
++	memset(s_tftp_ram, 0, sizeof(s_tftp_ram));
++}
++
 +static void
 +s5b_tftp_send_window(struct tftp_session *sess)
 +{
@@ -7976,8 +8175,21 @@ new file mode 100644
 +		}
 +		s5b_wr_be16(s_5b_tftp_tx_buf + 0, TFTP_OP_DATA);
 +		s5b_wr_be16(s_5b_tftp_tx_buf + 2, (uint16_t)(sess->last_sent_block + 1u));
-+		int err = sweet_modem_fat16_read_slice(sess->clus, sess->fsize,
-+		    sess->seek + off, chunk, s_5b_tftp_tx_buf + 4);
++		int err;
++		if (sess->is_ram) {
++			const struct tftp_ram_file *rf = &s_tftp_ram[sess->ram_slot];
++			if (sess->ram_slot < TFTP_RAM_MAX_FILES && rf->used &&
++			    sess->seek + off + chunk <= rf->size &&
++			    sess->seek + off + chunk <= TFTP_RAM_MAX_DATA) {
++				memcpy(s_5b_tftp_tx_buf + 4, rf->data + sess->seek + off, chunk);
++				err = 0;
++			} else {
++				err = EIO;
++			}
++		} else {
++			err = sweet_modem_fat16_read_slice(sess->clus, sess->fsize,
++			    sess->seek + off, chunk, s_5b_tftp_tx_buf + 4);
++		}
 +		if (err != 0) {
 +			printf("WIFI PROBE: [5B.3] TFTP read err=%d off=%u len=%u\n", err, sess->seek + off, chunk);
 +			s5b_tftp_send_error(sess->local_port, sess->peer_node, sess->peer_port, 2u, "Read error");
@@ -8073,30 +8285,107 @@ new file mode 100644
 +		}
 +
 +		if (op == TFTP_OP_WRQ) {
-+			printf("WIFI PROBE: [5B.3] TFTP WRQ '%s' (%u opts) from [%u:%u] -> stub OACK\n",
-+			    fname, n_opts, src_node, src_port);
++			bool is_append = false, is_unlink = false, has_seek = false;
++			for (unsigned k = 0u; k < n_opts; k++) {
++				bool ok = false;
++				uint32_t v = s5b_parse_dec(opts[k].val, &ok);
++				if (s5b_str_eq_ci(opts[k].key, "append")) {
++					is_append = true; /* rfs_tftp sends append=0 when active: key presence */
++				} else if (s5b_str_eq_ci(opts[k].key, "unlink")) {
++					is_unlink = true;
++				} else if (!ok) {
++					continue;
++				} else if (s5b_str_eq_ci(opts[k].key, "blksize")) {
++					if (v < 1u) v = 1u;
++					if (v > TFTP_MAX_BLKSIZE_CAP) v = TFTP_MAX_BLKSIZE_CAP;
++					sess->blksize = v;
++					(void)s5b_fmt_u32_dec(v, opts[k].val, sizeof(opts[k].val));
++				} else if (s5b_str_eq_ci(opts[k].key, "wsize")) {
++					sess->wsize = 1u; /* WRQ runs DATA/ACK in lockstep */
++					(void)s5b_fmt_u32_dec(1u, opts[k].val, sizeof(opts[k].val));
++				} else if (s5b_str_eq_ci(opts[k].key, "seek")) {
++					has_seek = true;
++					sess->seek = v;
++				}
++			}
++
++			uint8_t oack[256];
++			uint32_t oo = 2u;
++			s5b_wr_be16(oack, TFTP_OP_OACK);
++			for (unsigned k = 0u; k < n_opts; k++) {
++				unsigned kl = sweet_str_len(opts[k].key) + 1u;
++				unsigned vl = sweet_str_len(opts[k].val) + 1u;
++				if (oo + kl + vl <= sizeof(oack)) {
++					memcpy(oack + oo, opts[k].key, kl); oo += kl;
++					memcpy(oack + oo, opts[k].val, vl); oo += vl;
++				}
++			}
++
++			if (is_unlink) {
++				if (!s5b_tftp_is_rw_path(fname)) {
++					printf("WIFI PROBE: [d9u] TFTP UNLINK '%s' denied (not /readwrite/)\n", fname);
++					s5b_tftp_send_error(sess->local_port, src_node, src_port, 2u, "Access violation");
++					return;
++				}
++				int uslot = s5b_tftp_ram_find(fname);
++				if (uslot < 0) {
++					printf("WIFI PROBE: [d9u] TFTP UNLINK '%s' -> not found\n", fname);
++					s5b_tftp_send_error(sess->local_port, src_node, src_port, 1u, "File not found");
++					return;
++				}
++				s_tftp_ram[uslot].used = false;
++				s_tftp_ram[uslot].size = 0u;
++				s5b.tftp_ram_unlink_count++;
++				printf("WIFI PROBE: [d9u] TFTP RAM UNLINK '%s' slot=%d\n", fname, uslot);
++				if (n_opts == 0u) {
++					s5b_tftp_send_ack(sess->local_port, src_node, src_port, 0u);
++				} else {
++					(void)s5b_ipcrtr_send(QRTR_TYPE_DATA, sess->local_port, src_node, src_port, oack, oo);
++				}
++				return;
++			}
++
++			if (s5b_tftp_is_rw_path(fname)) {
++				int rslot = s5b_tftp_ram_alloc(fname);
++				struct tftp_ram_file *rf = &s_tftp_ram[rslot];
++				if (is_append) {
++					sess->wrq_off = rf->size;
++				} else if (has_seek) {
++					uint32_t sk = (sess->seek < TFTP_RAM_MAX_DATA) ? sess->seek : TFTP_RAM_MAX_DATA;
++					if (sk > rf->size) {
++						memset(rf->data + rf->size, 0, sk - rf->size);
++						rf->size = sk;
++					}
++					sess->wrq_off = sess->seek;
++				} else {
++					rf->size = 0u;
++					sess->wrq_off = 0u;
++				}
++				sess->is_ram = true;
++				sess->ram_slot = (uint8_t)rslot;
++				s5b.tftp_ram_wrq_count++;
++			}
++			printf("WIFI PROBE: [d9u] TFTP WRQ '%s' (%u opts, ram=%d slot=%u off=%u blk=%u) from [%u:%u]\n",
++			    fname, n_opts, sess->is_ram ? 1 : 0, (unsigned)sess->ram_slot, sess->wrq_off,
++			    sess->blksize, src_node, src_port);
 +			sess->active = true;
 +			if (n_opts == 0u) {
 +				s5b_tftp_send_ack(sess->local_port, src_node, src_port, 0u);
 +			} else {
-+				uint8_t oack[256];
-+				s5b_wr_be16(oack, TFTP_OP_OACK);
-+				uint32_t oo = 2u;
-+				for (unsigned k = 0u; k < n_opts; k++) {
-+					unsigned kl = sweet_str_len(opts[k].key) + 1u;
-+					unsigned vl = sweet_str_len(opts[k].val) + 1u;
-+					if (oo + kl + vl <= sizeof(oack)) {
-+						memcpy(oack + oo, opts[k].key, kl); oo += kl;
-+						memcpy(oack + oo, opts[k].val, vl); oo += vl;
-+					}
-+				}
 +				(void)s5b_ipcrtr_send(QRTR_TYPE_DATA, sess->local_port, src_node, src_port, oack, oo);
 +			}
 +			return;
 +		}
 +
 +		uint32_t fclus = 0u, fsize = 0u;
-+		if (!sweet_modem_fat16_lookup_filename(fname, &fclus, &fsize)) {
++		int rrslot = s5b_tftp_is_rw_path(fname) ? s5b_tftp_ram_find(fname) : -1;
++		if (rrslot >= 0) {
++			sess->is_ram = true;
++			sess->ram_slot = (uint8_t)rrslot;
++			fsize = s_tftp_ram[rrslot].size;
++			s5b.tftp_ram_rrq_count++;
++			printf("WIFI PROBE: [d9u] TFTP RRQ '%s' served from RAM slot=%d size=%u\n", fname, rrslot, fsize);
++		} else if (!sweet_modem_fat16_lookup_filename(fname, &fclus, &fsize)) {
 +			printf("WIFI PROBE: [5B.3] TFTP RRQ '%s' -> NOT FOUND in /IMAGE/\n", fname);
 +			s5b_tftp_send_error(sess->local_port, src_node, src_port, 1u, "File not found");
 +			return;
@@ -8197,8 +8486,25 @@ new file mode 100644
 +		}
 +	} else if (op == TFTP_OP_DATA && len >= 4u && sess->is_wrq) {
 +		uint16_t blk = s5b_rd_be16(pkt + 2);
++		uint32_t dlen = len - 4u;
++		if (sess->is_ram && sess->ram_slot < TFTP_RAM_MAX_FILES) {
++			struct tftp_ram_file *rf = &s_tftp_ram[sess->ram_slot];
++			if (rf->used && sess->wrq_off < TFTP_RAM_MAX_DATA) {
++				uint32_t room = TFTP_RAM_MAX_DATA - sess->wrq_off;
++				uint32_t n = (dlen < room) ? dlen : room;
++				memcpy(rf->data + sess->wrq_off, pkt + 4, n);
++				if (sess->wrq_off + n > rf->size) {
++					rf->size = sess->wrq_off + n;
++				}
++			}
++			sess->wrq_off += dlen;
++		}
 +		s5b_tftp_send_ack(sess->local_port, src_node, src_port, blk);
-+		if (len - 4u < sess->blksize) {
++		if (dlen < sess->blksize) {
++			if (sess->is_ram && sess->ram_slot < TFTP_RAM_MAX_FILES) {
++				printf("WIFI PROBE: [d9u] TFTP RAM WRQ saved '%s' size=%u\n",
++				    s_tftp_ram[sess->ram_slot].path, s_tftp_ram[sess->ram_slot].size);
++			}
 +			sess->active = false;
 +		}
 +	} else if (op == TFTP_OP_ERROR) {
@@ -8765,6 +9071,12 @@ new file mode 100644
 +			} else if (svc == QRTR_SVC_SONY_MISCTA) {
 +				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_MISCTA,
 +				    1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_MISCTA);
++			} else if (svc == QRTR_SVC_SONY_SSM) {
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_SSM,
++				    1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_SSM);
++			} else if (svc == QRTR_SVC_SONY_MLOG) {
++				s5b_ipcrtr_send_ctrl(src_node, QRTR_TYPE_NEW_SERVER, QRTR_SVC_SONY_MLOG,
++				    1u, QRTR_NODE_APPS, QRTR_LOCAL_PORT_SONY_MLOG);
 +			} else {
 +				s5b.qrtr_lookup_other_count++;
 +				printf("WIFI PROBE: [5B.3]   -> Unhandled LOOKUP: svc=0x%04x inst=%u from %u:%u\n",
@@ -8785,6 +9097,12 @@ new file mode 100644
 +			}
 +			if (cnode != QRTR_NODE_APPS) {
 +				printf("WIFI PROBE: [5B.3] IPCRTR DEL_CLIENT %u:%u\n", cnode, cport);
++			}
++			for (unsigned ti = 0u; ti < TFTP_MAX_SESS; ti++) {
++				if (s5b.tftp[ti].active && s5b.tftp[ti].peer_node == cnode &&
++				    s5b.tftp[ti].peer_port == cport) {
++					s5b.tftp[ti].active = false;
++				}
 +			}
 +		} else {
 +			printf("WIFI PROBE: [5B.3] IPCRTR CTRL cmd=%u type=%u src=%u:%u dst=%u:%u sz=%u\n",
@@ -8902,6 +9220,15 @@ new file mode 100644
 +	} else if (dst_port == QRTR_LOCAL_PORT_SONY_TA) {
 +		if (qtype == QMI_MSG_REQUEST) {
 +			s5b_handle_sony_ta_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
++		}
++	} else if (dst_port == QRTR_LOCAL_PORT_SONY_MLOG) {
++		/* No dump: SEND_LOG requests carry modem log text. */
++		if (qtype == QMI_MSG_REQUEST) {
++			s5b_handle_sony_mlog_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
++		}
++	} else if (dst_port == QRTR_LOCAL_PORT_SONY_SSM) {
++		if (qtype == QMI_MSG_REQUEST) {
++			s5b_handle_sony_ssm_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
 +		}
 +	} else if (dst_port == QRTR_LOCAL_PORT_WLFW_CLNT) {
 +		s5b_handle_wlfw_qmi(qtype, qtxn, qmsg, qsdu, qlen);
@@ -9649,7 +9976,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9t] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9u] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -9730,6 +10057,7 @@ new file mode 100644
 +
 +	/* 5B.2 & 5B.3: SMEM GLINK 'mpss' + IPCRTR + PD-Mapper/RMTFS/TFTP servers */
 +	s5b_ta_reset_overlay();
++	s5b_tftp_ram_reset();
 +	s5b_ta_init_readonly();
 +	if (!s5b_setup_smem_glink()) {
 +		printf("WIFI PROBE: [5B] ABORT: SMEM GLINK setup failed.\n\n");
@@ -9767,10 +10095,11 @@ new file mode 100644
 +			}
 +			uint32_t t_rel = (s5b.last_rmtfs_ms > 0u && ms >= s5b.last_rmtfs_ms) ?
 +			    (ms - s5b.last_rmtfs_ms) : 0u;
-+			printf("WIFI PROBE: [5B.3] Heartbeat (%u ms, t_rel_efs=+%u ms): hello=%d notif=%d wlan_pd=%d (st=0x%x) wlfw=%d rmtfs_reads=%u tftp_reqs=%u miscta=%u ta=%u\n",
++			printf("WIFI PROBE: [5B.3] Heartbeat (%u ms, t_rel_efs=+%u ms): hello=%d notif=%d wlan_pd=%d (st=0x%x) wlfw=%d rmtfs_reads=%u tftp_reqs=%u miscta=%u ta=%u mlog=%u ssm_qmi=%u\n",
 +			    ms, t_rel, s5b.hello_recvd ? 1 : 0, s5b.servreg_notif_up ? 1 : 0,
 +			    s5b.wlan_pd_started ? 1 : 0, s5b.wlan_pd_state, s5b.wlfw_up ? 1 : 0,
-+			    s5b.rmtfs_read_count, s5b.tftp_req_count, s5b.miscta_req_count, s5b.ta_req_count);
++			    s5b.rmtfs_read_count, s5b.tftp_req_count, s5b.miscta_req_count, s5b.ta_req_count,
++			    s5b.mlog_req_count, s5b.ssm_qmi_req_count);
 +			printf("WIFI PROBE: [5B.3]   SSM(open=%d adv_int=%u rx_int=%u pkts=%u bytes=%u) SSR(open=%d adv_int=%u rx_int=%u pkts=%u bytes=%u) SSCTL(up=%d sent=%d ack=%d wcnss=%d/%d)\n",
 +			    (s5b.ssm_open_acked && s5b.ssm_rem_open) ? 1 : 0,
 +			    s5b.ssm_rx_intents_advertised, s5b.ssm_tx_intents_received,
@@ -9836,6 +10165,9 @@ new file mode 100644
 +	printf("WIFI PROBE: [5B.3] QRTR RESUME_TX summary: confirm_rx=%u sent=%u failed=%u\n",
 +	    s5b.qrtr_resume_attempts, s5b.qrtr_resume_attempts - s5b.qrtr_resume_failures,
 +	    s5b.qrtr_resume_failures);
++	printf("WIFI PROBE: [d9u] Sony MLOG/SSM & TFTP RAM summary: mlog_req=%u filter=%u send=%u ssm_qmi_req=%u tftp_ram_wrq=%u rrq=%u unlink=%u\n",
++	    s5b.mlog_req_count, s5b.mlog_filter_count, s5b.mlog_send_count, s5b.ssm_qmi_req_count,
++	    s5b.tftp_ram_wrq_count, s5b.tftp_ram_rrq_count, s5b.tftp_ram_unlink_count);
 +	if ((recover == 1 || recover == 2) && s5b.mpss_err_fatal_dumped) {
 +		s5b_recover_mba(recover);
 +		return;

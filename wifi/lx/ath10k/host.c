@@ -59,9 +59,16 @@ void platform_driver_unregister(struct platform_driver *d)
 
 const struct property *of_find_property(const struct device_node *np, const char *name, int *length)
 {
-	static const struct property tz = { .name = "qcom,msa-fixed-perm", .length = 0 };
+	static const struct property props[] = {
+		{ .name = "qcom,msa-fixed-perm", .length = 0 },
+		{ .name = "qcom,snoc-host-cap-8bit-quirk", .length = 0 },
+		{ .name = "qcom,no-msa-ready-indicator", .length = 0 },
+	};
 	if (length) *length = 0;
-	return np == &node && !strcmp(name, tz.name) ? &tz : NULL;
+	if (np != &node || !name) return NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(props); i++)
+		if (!strcmp(name, props[i].name)) return &props[i];
+	return NULL;
 }
 const void *of_get_property(const struct device_node *np, const char *name, int *length)
 { const struct property *p = of_find_property(np, name, length); return p ? p->value : NULL; }

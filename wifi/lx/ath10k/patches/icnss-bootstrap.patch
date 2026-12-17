@@ -1,6 +1,49 @@
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -9869,6 +9869,7 @@
+@@ -6442,8 +6442,16 @@
+ 	arg->scan_id = ATH10K_SCAN_ID;
+ 
+ 	if (req->ie_len) {
+-		arg->ie_len = req->ie_len;
+-		memcpy(arg->ie, req->ie, arg->ie_len);
++		size_t ie_skip = 0;
++
++		if (ar->hw_rev == ATH10K_HW_WCN3990) {
++			while (ie_skip + 2 <= req->ie_len &&
++			       (req->ie[ie_skip] == 1 || req->ie[ie_skip] == 50) &&
++			       ie_skip + 2 + req->ie[ie_skip + 1] <= req->ie_len)
++				ie_skip += 2 + req->ie[ie_skip + 1];
++		}
++		arg->ie_len = req->ie_len - ie_skip;
++		memcpy(arg->ie, req->ie + ie_skip, arg->ie_len);
+ 	}
+ 
+ 	if (req->n_ssids) {
+@@ -6452,6 +6460,9 @@
+ 			arg->ssids[i].len  = req->ssids[i].ssid_len;
+ 			arg->ssids[i].ssid = req->ssids[i].ssid;
+ 		}
++		if (ar->hw_rev == ATH10K_HW_WCN3990)
++			arg->scan_ctrl_flags &= ~(WMI_SCAN_ADD_BCAST_PROBE_REQ |
++						  WMI_SCAN_CHAN_STAT_EVENT);
+ 	} else {
+ 		arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
+ 	}
+@@ -7986,7 +7997,12 @@
+ 	arg->dwell_time_passive = scan_time_msec;
+ 	arg->max_scan_time = scan_time_msec;
+ 	arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
+-	arg->scan_ctrl_flags |= WMI_SCAN_FILTER_PROBE_REQ;
++	if (ar->hw_rev == ATH10K_HW_WCN3990)
++		arg->scan_ctrl_flags &= ~(WMI_SCAN_FILTER_PROBE_REQ |
++					  WMI_SCAN_CHAN_STAT_EVENT |
++					  WMI_SCAN_ADD_BCAST_PROBE_REQ);
++	else
++		arg->scan_ctrl_flags |= WMI_SCAN_FILTER_PROBE_REQ;
+ 	arg->burst_duration_ms = duration;
+ 
+ 	ret = ath10k_start_scan(ar, arg);
+@@ -9869,6 +9885,7 @@
  #define WRD_METHOD "WRDD"
  #define WRDD_WIFI  (0x07)
  
@@ -8,7 +51,7 @@
  static u32 ath10k_mac_wrdd_get_mcc(struct ath10k *ar, union acpi_object *wrdd)
  {
  	union acpi_object *mcc_pkg;
-@@ -9951,6 +9952,13 @@
+@@ -9951,6 +9968,13 @@
  	*rd |= COUNTRY_ERD_FLAG;
  	return 0;
  }
@@ -24,7 +67,26 @@
  {
 --- a/ath10k/qmi.c
 +++ b/ath10k/qmi.c
-@@ -815,6 +815,7 @@
+@@ -689,7 +689,8 @@
+ 
+ 	/* older FW didn't support this request, which is not fatal */
+ 	if (resp.resp.result != QMI_RESULT_SUCCESS_V01 &&
+-	    resp.resp.error != QMI_ERR_NOT_SUPPORTED_V01) {
++	    resp.resp.error != QMI_ERR_NOT_SUPPORTED_V01 &&
++	    resp.resp.error != QMI_ERR_MALFORMED_MSG_V01) {
+ 		ath10k_err(ar, "host capability request rejected: %d\n", resp.resp.error);
+ 		ret = -EINVAL;
+ 		goto out;
+@@ -805,6 +806,8 @@
+ 	return ret;
+ }
+ 
++static void ath10k_qmi_event_msa_ready(struct ath10k_qmi *qmi);
++
+ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
+ {
+ 	struct ath10k *ar = qmi->ar;
+@@ -815,6 +818,7 @@
  		return;
  
  	if (qmi->fw_ready) {
@@ -32,6 +94,29 @@
  		ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_READY_IND);
  		return;
  	}
+@@ -845,6 +849,11 @@
+ 	ret = ath10k_qmi_cap_send_sync_msg(qmi);
+ 	if (ret)
+ 		goto err_setup_msa;
++
++	if (qmi->no_msa_ready_indicator) {
++		ath10k_info(ar, "qmi not waiting for msa_ready indicator");
++		ath10k_qmi_event_msa_ready(qmi);
++	}
+ 
+ 	return;
+ 
+@@ -1040,10 +1049,6 @@
+ 		switch (event->type) {
+ 		case ATH10K_QMI_EVENT_SERVER_ARRIVE:
+ 			ath10k_qmi_event_server_arrive(qmi);
+-			if (qmi->no_msa_ready_indicator) {
+-				ath10k_info(ar, "qmi not waiting for msa_ready indicator");
+-				ath10k_qmi_event_msa_ready(qmi);
+-			}
+ 			break;
+ 		case ATH10K_QMI_EVENT_SERVER_EXIT:
+ 			ath10k_qmi_event_server_exit(qmi);
 --- a/ath10k/snoc.c
 +++ b/ath10k/snoc.c
 @@ -1608,6 +1608,21 @@
@@ -65,3 +150,44 @@
  
  static const struct of_device_id ath10k_snoc_dt_match[] = {
  	{ .compatible = "qcom,wcn3990-wifi",
+--- a/ath10k/wmi-tlv.c
++++ b/ath10k/wmi-tlv.c
+@@ -2024,7 +2024,9 @@
+ 	/* FIXME: There are some scan flag inconsistencies across firmwares,
+ 	 * e.g. WMI-TLV inverts the logic behind the following flag.
+ 	 */
+-	cmd->common.scan_ctrl_flags ^= __cpu_to_le32(WMI_SCAN_FILTER_PROBE_REQ);
++	if (ar->hw_rev != ATH10K_HW_WCN3990)
++		cmd->common.scan_ctrl_flags ^=
++			__cpu_to_le32(WMI_SCAN_FILTER_PROBE_REQ);
+ 
+ 	ptr += sizeof(*tlv);
+ 	ptr += sizeof(*cmd);
+--- a/ath10k/wmi.c
++++ b/ath10k/wmi.c
+@@ -7095,7 +7095,14 @@
+ 		| WMI_SCAN_EVENT_FOREIGN_CHANNEL
+ 		| WMI_SCAN_EVENT_FOREIGN_CHANNEL_EXIT
+ 		| WMI_SCAN_EVENT_DEQUEUED;
+-	arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
++	if (ar->hw_rev == ATH10K_HW_WCN3990)
++		arg->scan_ctrl_flags = WMI_SCAN_ADD_BCAST_PROBE_REQ |
++				       WMI_SCAN_ADD_CCK_RATES |
++				       WMI_SCAN_ADD_OFDM_RATES |
++				       WMI_SCAN_FILTER_PROBE_REQ |
++				       WMI_SCAN_ADD_DS_IE_IN_PROBE_REQ;
++	else
++		arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
+ 	arg->n_bssids = 1;
+ 	arg->bssids[0].bssid = "\xFF\xFF\xFF\xFF\xFF\xFF";
+ }
+--- a/ath10k/wmi.h
++++ b/ath10k/wmi.h
+@@ -3328,6 +3328,7 @@
+  * Allow the driver to have influence over that.
+  */
+ #define WMI_SCAN_CONTINUE_ON_ERROR 0x80
++#define WMI_SCAN_ADD_DS_IE_IN_PROBE_REQ 0x800
+ 
+ /* Use random MAC address for TA for Probe Request frame and add
+  * OUI specified by WMI_SCAN_PROB_REQ_OUI_CMDID to the Probe Request frame.

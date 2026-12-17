@@ -176,6 +176,12 @@ def driver_build():
     patch_files = sorted((W / 'patches').glob('*.patch'))
     f = extract('freebsd', 2, ['usr/src/COPYRIGHT', *[f'usr/src/sys/{p}' for p in parts]], patch_files)
     s, gen = f / 'sys', B / 'gen'
+    # FreeBSD picks LSE or load/store-exclusive atomics at run time (lse_supported); both are compiled in.
+    # This phone has no LSE: make the choice constant so the LSE variants are never emitted.
+    atomic_h = s / 'arm64/include/atomic.h'
+    text = atomic_h.read_text()
+    if '#define\t_ATOMIC_LSE_SUPPORTED\tlse_supported' in text:
+        atomic_h.write_text(text.replace('#define\t_ATOMIC_LSE_SUPPORTED\tlse_supported', '#define\t_ATOMIC_LSE_SUPPORTED\t0'))
     gen.mkdir(parents=True, exist_ok=True)
     if not (gen / 'machine').exists():
         (gen / 'machine').symlink_to(s / 'arm64/include')

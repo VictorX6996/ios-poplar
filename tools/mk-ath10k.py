@@ -38,7 +38,9 @@ SOURCES = {
 }
 
 # strict ARMv8.0: Cortex-A53/A73 class, no LSE atomics, no LDAPR, no PAN
-CPU = ['-target', 'arm64-apple-macos13.0', '-mcpu=cortex-a53', '-mkernel', '-mgeneral-regs-only']
+CPU = ['-target', 'arm64-apple-macos13.0', '-mcpu=cortex-a53', '-mkernel', '-mgeneral-regs-only', '-mno-outline-atomics',
+       '-Xclang', '-target-feature', '-Xclang', '-lse', '-Xclang', '-target-feature', '-Xclang', '-lse2',
+       '-Xclang', '-target-feature', '-Xclang', '-rcpc']
 
 
 def run(args, **kw):
@@ -247,8 +249,8 @@ def check_armv80(obj):
                 bad.append(line.strip())
                 break
     if bad:
-        raise RuntimeError('ARMv8.1+ instructions in ath10k.o (first 20):\n' + '\n'.join(bad[:20]))
-    print('ath10k.o: no LSE/LDAPR instructions (%s)' % Path(cmd[0]).name)
+        raise RuntimeError('ARMv8.1+ instructions in %s (first 20):\n' % Path(obj).name + '\n'.join(bad[:20]))
+    print('%s: no LSE/LDAPR instructions (%s)' % (Path(obj).name, Path(cmd[0]).name))
 
 
 def main():
@@ -258,6 +260,14 @@ def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     objects = driver_build()
     crypto = sae_build()
+    bad_objects = []
+    for o in [*objects, *crypto]:
+        try:
+            check_armv80(o)
+        except RuntimeError as e:
+            bad_objects.append(str(e))
+    if bad_objects:
+        raise RuntimeError('\n'.join(bad_objects))
     out_o = Path(args.out).resolve()
     out_o.parent.mkdir(parents=True, exist_ok=True)
     tmp = B / 'out'

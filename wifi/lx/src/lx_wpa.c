@@ -530,8 +530,7 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		return (LX_WPA_BAD);
 	}
 	if (wpa->replay_known && memcmp(message + AT_REPLAY, wpa->replay, 8) <= 0) {
-		*why = "its counter is not beyond the last one's (a message played again)";
-		return (LX_WPA_BAD);
+		return (LX_WPA_NOTHING);
 	}
 	if ((info & INFO_PAIRWISE) && memcmp(message + AT_NONCE, wpa->peer_nonce, 32) != 0) {
 		*why = "its nonce is not message 1's";

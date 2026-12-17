@@ -339,6 +339,25 @@ linux_cancel_delayed_work(struct delayed_work *dwork)
 	return (waited);
 }
 
+void
+lx_work_purge_range(const void *begin, unsigned long size)
+{
+	const uint8_t *lo = begin, *hi = lo + size;
+
+	if (begin == NULL || size == 0) {
+		return;
+	}
+	lx_os_lock();
+	for (unsigned i = 0; i < nitems(later); i++) {
+		const uint8_t *p = (const uint8_t *)later[i].work;
+
+		if (p >= lo && p < hi) {
+			later[i].work = NULL;
+		}
+	}
+	lx_os_unlock();
+}
+
 /* (A timer's function that is running on the ticker's thread at this moment is not waited for.) */
 int
 timer_delete_sync(struct timer_list *timer)

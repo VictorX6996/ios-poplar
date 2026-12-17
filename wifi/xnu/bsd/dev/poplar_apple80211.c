@@ -202,6 +202,12 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static struct {
+	uint8_t ssid_len;
+	bool has_bssid;
+	uint16_t auth_lower, auth_upper;
+	uint32_t key_len, key_cipher;
+} last_join_meta;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -559,6 +565,13 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;
+	last_join_meta.ssid_len = (uint8_t)asked->ssid_length;
+	last_join_meta.has_bssid = (asked->bssid[0] | asked->bssid[1] | asked->bssid[2] |
+	    asked->bssid[3] | asked->bssid[4] | asked->bssid[5]) != 0;
+	last_join_meta.auth_lower = asked->auth_lower;
+	last_join_meta.auth_upper = asked->auth_upper;
+	last_join_meta.key_len = asked->key_length;
+	last_join_meta.key_cipher = asked->key_cipher;
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
 out:
@@ -626,7 +639,13 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	static unsigned said;
 	bool failed = (event == HAKIOS_STA_SCAN_DONE || event == HAKIOS_STA_JOIN_DONE) && status != 0;
 
-	if ((hakios_wifi_verbose() || failed) && said < 200) {
+	if (event == HAKIOS_STA_JOIN_DONE && status != 0 && said < 200) {
+		said++;
+		printf("apple80211: join failed: status=%d ssid_len=%u bssid=%s auth=%#x/%#x key_len=%u cipher=%u\n",
+		    status, last_join_meta.ssid_len, last_join_meta.has_bssid ? "given" : "any",
+		    last_join_meta.auth_lower, last_join_meta.auth_upper, last_join_meta.key_len,
+		    last_join_meta.key_cipher);
+	} else if ((hakios_wifi_verbose() || failed) && said < 200) {
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
 		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);

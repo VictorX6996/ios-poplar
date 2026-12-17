@@ -4166,7 +4166,7 @@ new file mode 100644
 +	/* Step 5A.3: Audit SMEM APPS:Modem (0:1) live state */
 +	s5b_trace_axi("SMEM-post");
 +	probe_stage5a_smem_modem_audit();
-+	wp_info("WIFI PROBE: [5A] [d9z] MPSS booted (ok=%d)\n", s_mpss_boot_ok ? 1 : 0);
++	wp_info("WIFI PROBE: [5A] [d10a] MPSS booted (ok=%d)\n", s_mpss_boot_ok ? 1 : 0);
 +}
 +
 +/*
@@ -9445,11 +9445,11 @@ new file mode 100644
 +	if (kernel_thread_start(s5b_qrtr_thread, NULL, &s5b_qrtr_th) != KERN_SUCCESS) {
 +		s5b_qrtr_th = THREAD_NULL;
 +		s5b_qrtr_threaded = false;
-+		wp_info("WIFI PROBE: [d9z] ERROR: could not start poplar-mpss-qrtr thread\n");
++		wp_info("WIFI PROBE: [d10a] ERROR: could not start poplar-mpss-qrtr thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(s5b_qrtr_th, "poplar-mpss-qrtr");
-+	printf("WIFI PROBE: [d9z] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
++	printf("WIFI PROBE: [d10a] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
 +}
 +
 +/* ---- d9w: the radio's own MAC address. Never printed: only where it came from. ---------------------- */
@@ -10801,7 +10801,7 @@ new file mode 100644
 +	unsigned fem_iso  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0831u] : 0u;
 +	unsigned fem_xpa  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0832u] : 0u;
 +	unsigned fem_xlna = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0833u] : 0u;
-+	wp_info("WIFI PROBE: [5B.4] [d9z] BDF source=%s name='%s' size=%u chk=0x%04x fem5g=%u/%u/%u\n",
++	wp_info("WIFI PROBE: [5B.4] [d10a] BDF source=%s name='%s' size=%u chk=0x%04x fem5g=%u/%u/%u\n",
 +	    bdf_source, bdf_name, bsize, bdf_chk, fem_iso, fem_xpa, fem_xlna);
 +
 +	printf("WIFI PROBE: [5B.4] Streaming BDF '%s' (%u B) via QMI_WLFW_BDF_DOWNLOAD_REQ...\n",
@@ -11144,7 +11144,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9z] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d10a] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -11278,7 +11278,7 @@ new file mode 100644
 +{
 +	int err = hakios_lx_start();
 +
-+	wp_info("WIFI PROBE: [5B.5] [d9z] ath10k lx_start() -> %d\n", err);
++	wp_info("WIFI PROBE: [5B.5] [d10a] ath10k lx_start() -> %d\n", err);
 +	thread_terminate(current_thread());
 +}
 +
@@ -11290,7 +11290,7 @@ new file mode 100644
 +
 +	(void)PE_parse_boot_argn("wlan_ath10k", &wlan_ath10k, sizeof(wlan_ath10k));
 +	if (wlan_ath10k <= 0) {
-+		wp_info("WIFI PROBE: [5B.5] [d9z] wlan_ath10k=%d: ath10k and en0 disabled\n", wlan_ath10k);
++		wp_info("WIFI PROBE: [5B.5] [d10a] wlan_ath10k=%d: ath10k and en0 disabled\n", wlan_ath10k);
 +		return;
 +	}
 +	hakios_qmi_set_transport(&poplar_qrtr_ops);
@@ -11298,12 +11298,12 @@ new file mode 100644
 +	hakios_net_init();
 +	hakios_lx_net_early();          /* en0 and the registry entries exist before launchd asks for them */
 +	if (kernel_thread_start(s5b_ath10k_thread, NULL, &th) != KERN_SUCCESS) {
-+		wp_info("WIFI PROBE: [5B.5] [d9z] ERROR: could not start poplar-ath10k-init thread\n");
++		wp_info("WIFI PROBE: [5B.5] [d10a] ERROR: could not start poplar-ath10k-init thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(th, "poplar-ath10k-init");
 +	thread_deallocate(th);
-+	printf("WIFI PROBE: [d9z] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
++	printf("WIFI PROBE: [d10a] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
 +}
 +
 +static void

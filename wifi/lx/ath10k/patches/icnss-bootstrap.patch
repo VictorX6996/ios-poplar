@@ -1,6 +1,55 @@
+--- a/ath10k/core.c
++++ b/ath10k/core.c
+@@ -2586,6 +2586,7 @@
+ 	complete(&ar->install_key_done);
+ 	complete(&ar->vdev_setup_done);
+ 	complete(&ar->vdev_delete_done);
++	complete(&ar->peer_delete_done);
+ 	complete(&ar->thermal.wmi_sync);
+ 	complete(&ar->bss_survey_done);
+ 	wake_up(&ar->htt.empty_tx_wq);
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -3459,7 +3459,9 @@
+@@ -843,6 +843,8 @@
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
++	reinit_completion(&ar->peer_delete_done);
++
+ 	ret = ath10k_wmi_peer_delete(ar, vdev_id, addr);
+ 	if (ret)
+ 		return ret;
+@@ -851,7 +853,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (test_bit(WMI_SERVICE_SYNC_DELETE_CMDS, ar->wmi.svc_map)) {
++	if ((test_bit(WMI_SERVICE_SYNC_DELETE_CMDS, ar->wmi.svc_map) ||
++	     ar->hw_rev == ATH10K_HW_WCN3990) &&
++	    !test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
+ 		unsigned long time_left;
+ 
+ 		time_left = wait_for_completion_timeout
+@@ -3205,11 +3209,13 @@
+ 
+ 	arvif->def_wep_key_idx = -1;
+ 
+-	ret = ath10k_mac_vif_recalc_txbf(ar, vif, vht_cap);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to recalc txbf for vdev %i: %d\n",
+-			    arvif->vdev_id, ret);
+-		return;
++	if (ar->hw_rev != ATH10K_HW_WCN3990) {
++		ret = ath10k_mac_vif_recalc_txbf(ar, vif, vht_cap);
++		if (ret) {
++			ath10k_warn(ar, "failed to recalc txbf for vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++			return;
++		}
+ 	}
+ 
+ 	arvif->is_up = false;
+@@ -3459,7 +3465,9 @@
  			ch->band_center_freq1 = channel->center_freq;
  			ch->min_power = 0;
  			ch->max_power = channel->max_power * 2;
@@ -11,7 +60,7 @@
  			ch->max_antenna_gain = channel->max_antenna_gain;
  			ch->reg_class_id = 0; /* FIXME */
  
-@@ -6442,8 +6444,16 @@
+@@ -6442,8 +6450,16 @@
  	arg->scan_id = ATH10K_SCAN_ID;
  
  	if (req->ie_len) {
@@ -30,7 +79,7 @@
  	}
  
  	if (req->n_ssids) {
-@@ -6452,6 +6462,9 @@
+@@ -6452,6 +6468,9 @@
  			arg->ssids[i].len  = req->ssids[i].ssid_len;
  			arg->ssids[i].ssid = req->ssids[i].ssid;
  		}
@@ -40,7 +89,7 @@
  	} else {
  		arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
  	}
-@@ -7986,7 +7999,12 @@
+@@ -7986,7 +8005,12 @@
  	arg->dwell_time_passive = scan_time_msec;
  	arg->max_scan_time = scan_time_msec;
  	arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
@@ -54,7 +103,7 @@
  	arg->burst_duration_ms = duration;
  
  	ret = ath10k_start_scan(ar, arg);
-@@ -9536,6 +9554,7 @@
+@@ -9536,6 +9560,7 @@
  	.flags			= (_flags), \
  	.max_antenna_gain	= 0, \
  	.max_power		= 30, \
@@ -62,7 +111,7 @@
  }
  
  #define CHAN5G(_channel, _freq, _flags) { \
-@@ -9545,6 +9564,7 @@
+@@ -9545,6 +9570,7 @@
  	.flags			= (_flags), \
  	.max_antenna_gain	= 0, \
  	.max_power		= 30, \
@@ -70,7 +119,7 @@
  }
  
  static const struct ieee80211_channel ath10k_2ghz_channels[] = {
-@@ -9869,6 +9889,7 @@
+@@ -9869,6 +9895,7 @@
  #define WRD_METHOD "WRDD"
  #define WRDD_WIFI  (0x07)
  
@@ -78,7 +127,7 @@
  static u32 ath10k_mac_wrdd_get_mcc(struct ath10k *ar, union acpi_object *wrdd)
  {
  	union acpi_object *mcc_pkg;
-@@ -9951,6 +9972,13 @@
+@@ -9951,6 +9978,13 @@
  	*rd |= COUNTRY_ERD_FLAG;
  	return 0;
  }
@@ -146,15 +195,25 @@
  			ath10k_qmi_event_server_exit(qmi);
 --- a/ath10k/snoc.c
 +++ b/ath10k/snoc.c
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include <linux/remoteproc/qcom_rproc.h>
  #include <linux/of_reserved_mem.h>
  #include <linux/iommu.h>
 +#include <net/mac80211.h>
++extern void lx_80211_fw_down(struct ieee80211_hw *hw);
  
  #include "ce.h"
  #include "coredump.h"
-@@ -1376,7 +1377,10 @@
+@@ -1075,7 +1077,7 @@
+ 	 * needs to restart the firmware and hence send qmi wlan disable,
+ 	 * during the driver restart sequence.
+ 	 */
+-	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags) ||
++	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags) &&
+ 	    !test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+ 		ath10k_qmi_wlan_disable(ar);
+ }
+@@ -1376,7 +1378,14 @@
  	switch (type) {
  	case ATH10K_QMI_EVENT_FW_READY_IND:
  		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
@@ -163,10 +222,23 @@
 +				ieee80211_restart_hw(ar->hw);
 +			else if (ar->state != ATH10K_STATE_OFF)
 +				ath10k_core_start_recovery(ar);
++			else {
++				clear_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
++				clear_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
++			}
  			break;
  		}
  
-@@ -1608,6 +1612,21 @@
+@@ -1393,6 +1402,8 @@
+ 	case ATH10K_QMI_EVENT_FW_DOWN_IND:
+ 		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
+ 		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
++		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags))
++			lx_80211_fw_down(ar->hw);
+ 		break;
+ 	default:
+ 		ath10k_err(ar, "invalid fw indication: %llx\n", type);
+@@ -1608,6 +1619,21 @@
  	return 0;
  }
  
@@ -188,7 +260,7 @@
  static int ath10k_fw_init(struct ath10k *ar)
  {
  	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
-@@ -1712,6 +1731,8 @@
+@@ -1712,6 +1738,8 @@
  
  	return 0;
  }

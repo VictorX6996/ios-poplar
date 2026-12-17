@@ -118,15 +118,19 @@ def compile_all(jobs):
         if obj.exists() and record.exists() and record.read_text() == shlex.join(map(str, command)):
             deps = Path(str(obj) + '.d').read_text().replace('\\\n', ' ').split(':', 1)[1].split()
             if all(Path(p).exists() and Path(p).stat().st_mtime <= obj.stat().st_mtime for p in deps):
-                return
+                return None
         result = subprocess.run(list(map(str, command)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         obj.with_suffix('.err').write_bytes(result.stdout)
         if result.returncode:
             obj.unlink(missing_ok=True)
-            raise RuntimeError(f'{source}:\n{result.stdout.decode(errors="replace")}')
+            return f'{source}:\n{result.stdout.decode(errors="replace")}'
         record.write_text(shlex.join(map(str, command)))
+        return None
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, os.cpu_count() or 2)) as pool:
-        list(pool.map(compile_one, jobs))
+        errors = [e for e in pool.map(compile_one, jobs) if e]
+    if errors:
+        # like make -k: every failing file is reported in one run
+        raise RuntimeError('\n'.join(errors))
 
 
 def sae_build():

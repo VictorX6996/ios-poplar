@@ -219,7 +219,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	user_addr_t list;
 	errno_t error = 0;
 
-	if (n->link->wireless && net_ioctls_said < 80) {
+	if (net_trace && n->link->wireless && net_ioctls_said < 80) {
 		char who[32] = "?";
 
 		/* (while iOS's Wi-Fi side is being got to talk to this: who asks the interface what) */

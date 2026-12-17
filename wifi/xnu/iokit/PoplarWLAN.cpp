@@ -64,11 +64,6 @@ OSDefineMetaClassAndStructors(HakiosWLAN, IONetworkInterface);
 IOReturn
 HakiosWLAN::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties, IOUserClient ** handler)
 {
-	static unsigned said;
-
-	if (said++ < 8) {
-		IOLog("HakiosWLAN: a user client of type %u is asked for: there is none\n", (unsigned) type);
-	}
 	return kIOReturnUnsupported;
 }
 

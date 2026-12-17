@@ -242,7 +242,11 @@ int device_printf(device_t dev, const char *fmt, ...)
 	int n;
 	if (!strcmp(fmt, "%pV")) { struct va_format *v = va_arg(ap, struct va_format *); n = vsnprintf(line, sizeof(line), v->fmt, *v->va); }
 	else n = vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap); lx_os_print(line); lx_os_print("\n"); return n;
+	va_end(ap);
+	lx_os_tell(line);
+	size_t len = strlen(line);
+	if (!len || line[len - 1] != '\n') lx_os_tell("\n");
+	return n;
 }
 int lkpi_hex_dump_to_buffer(const void *buf, size_t len, int rows, int group, char *line, size_t size, bool ascii)
 { size_t at = 0; const u8 *p = buf; for (size_t i = 0; i < len && i < 32 && at + 4 < size; i++) at += snprintf(line + at, size - at, "%02x ", p[i]); if (size) line[at] = 0; return at; }

@@ -79,7 +79,7 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	size = round_page(size);
 	if (kmem_alloc_contig(kernel_map, &cached, size, 0, (ppnum_t)(0xfffff000ULL >> PAGE_SHIFT), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
-		say("lx: no %lu bytes of memory in one piece\n", size);
+		hakios_wifi_tell("lx: no %lu bytes of memory in one piece\n", size);
 		return NULL;
 	}
 	physical = kvtophys(cached);
@@ -333,15 +333,18 @@ lx_os_net_attach(const unsigned char *address)
 	}
 	lx_queue = kalloc_data(LX_QUEUE * sizeof(*lx_queue), Z_WAITOK | Z_ZERO);
 	if (lx_queue == NULL || kernel_thread_start(lx_queue_runs, NULL, &thread) != KERN_SUCCESS) {
-		say("lx: no memory or no thread for the frames to send: the radio's frames go nowhere\n");
+		hakios_wifi_tell("lx: no memory or no thread for the frames to send: the radio's frames go nowhere\n");
 		return;
 	}
 	thread_set_thread_name(thread, "wifi-send");
 	thread_deallocate(thread);
 	memcpy(lx_link.address, address, sizeof(lx_link.address));
 	lx_link_attached = hakios_net_attach(&lx_link);
-	say("lx: %s\n", lx_link_attached ? "the radio is the link behind en0" : "EN0 HAS A LINK ALREADY: the radio's frames go "
-	    "nowhere");
+	if (!lx_link_attached) {
+		hakios_wifi_tell("lx: EN0 HAS A LINK ALREADY: the radio's frames go nowhere\n");
+	} else {
+		say("lx: the radio is the link behind en0\n");
+	}
 }
 
 /*
@@ -469,7 +472,7 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 		return EINVAL;
 	}
 	if (lx_irq_thread == THREAD_NULL) {
-		hakios_wifi_tell("lx: the radio's SPIs 445..450 and 452..457, level-triggered, group 1\n");
+		say("lx: the radio's SPIs 445..450 and 452..457, level-triggered, group 1\n");
 		if (kernel_thread_start(lx_irq_runs, NULL, &lx_irq_thread) != KERN_SUCCESS) {
 			lx_irq_thread = THREAD_NULL;
 			return ENOMEM;
@@ -561,7 +564,7 @@ lx_os_station_lost(int error)
 __attribute__((weak)) int
 lx_start(void)
 {
-	say("lx: THE DRIVER IS NOT BUILT IN: its object was not there when this kernel was built (tools/mk-ath11k.sh, then "
+	hakios_wifi_tell("lx: THE DRIVER IS NOT BUILT IN: its object was not there when this kernel was built (tools/mk-ath11k.sh, then "
 	    "build the kernel again)\n");
 	return ENXIO;
 }

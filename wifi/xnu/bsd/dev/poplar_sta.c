@@ -142,10 +142,12 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
 			error = ops->scan(&scan);
-			lck_mtx_lock(&sta_lock);
-			heard_count = 0;
-			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
+			if (error == 0) {
+				lck_mtx_lock(&sta_lock);
+				heard_count = 0;
+				lck_mtx_unlock(&sta_lock);
+				ops->heard(heard_one, NULL);
+			}
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		}
 

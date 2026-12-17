@@ -146,7 +146,27 @@
  			ath10k_qmi_event_server_exit(qmi);
 --- a/ath10k/snoc.c
 +++ b/ath10k/snoc.c
-@@ -1608,6 +1608,21 @@
+@@ -17,6 +17,7 @@
+ #include <linux/remoteproc/qcom_rproc.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/iommu.h>
++#include <net/mac80211.h>
+ 
+ #include "ce.h"
+ #include "coredump.h"
+@@ -1376,7 +1377,10 @@
+ 	switch (type) {
+ 	case ATH10K_QMI_EVENT_FW_READY_IND:
+ 		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
+-			ath10k_core_start_recovery(ar);
++			if (ar->state == ATH10K_STATE_RESTARTING)
++				ieee80211_restart_hw(ar->hw);
++			else if (ar->state != ATH10K_STATE_OFF)
++				ath10k_core_start_recovery(ar);
+ 			break;
+ 		}
+ 
+@@ -1608,6 +1612,21 @@
  	return 0;
  }
  
@@ -168,7 +188,7 @@
  static int ath10k_fw_init(struct ath10k *ar)
  {
  	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
-@@ -1712,6 +1727,8 @@
+@@ -1712,6 +1731,8 @@
  
  	return 0;
  }

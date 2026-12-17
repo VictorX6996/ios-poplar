@@ -85,6 +85,7 @@ struct lx_radio {
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
 	bool started;
+	volatile bool restart_needed;
 
 	/* a scan */
 	volatile int scan;			/* 0: none, 1: running, 2: over, 3: given up by the driver */
@@ -519,10 +520,24 @@ linuxkpi_ieee80211_connection_loss(struct ieee80211_vif *vif)
 	printf("lx: the driver reports the connection lost\n");
 }
 
-/* (the driver's recovery after its firmware has died, which nothing here goes through) */
+/* Triggered by the driver after firmware crash / PDR; handled on the station thread in station_up(). */
 void
 linuxkpi_ieee80211_restart_hw(struct ieee80211_hw *hw)
 {
+	struct lx_radio *radio = radio_of(hw);
+
+	lx_os_lock();
+	radio->restart_needed = true;
+	if (radio->scan == 1) {
+		radio->scan = 3;
+		lx_os_wakeup(&radio->scan);
+	}
+	if (radio->answer == ANSWER_NONE) {
+		radio->answer = ANSWER_GONE;
+		lx_os_wakeup(&radio->answer);
+	}
+	lx_os_wakeup(&radio->handshake);
+	lx_os_unlock();
 }
 
 /* ---- elements --------------------------------------------------------------------------------------- */
@@ -946,6 +961,9 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 
 /* ---- the station: an interface, a scan ---------------------------------------------------------------- */
 
+static void station_down(struct lx_radio *radio);
+static void station_leave(struct lx_radio *radio);
+
 /* The radio started and an interface in station mode on it, as mac80211 brings one up. 0, or an errno. */
 static int
 station_up(struct lx_radio *radio)
@@ -954,6 +972,20 @@ station_up(struct lx_radio *radio)
 	struct ieee80211_vif *vif;
 	int ret;
 
+	if (radio->restart_needed) {
+		bool was_joined = radio->joined;
+
+		lx_tell("lx: recovering radio after firmware restart\n");
+		radio->answer = ANSWER_GONE;
+		if (radio->sta != NULL) {
+			station_leave(radio);
+		}
+		station_down(radio);
+		radio->restart_needed = false;
+		if (was_joined) {
+			lx_os_station_lost(ECONNRESET);
+		}
+	}
 	if (radio->vif != NULL) {
 		return (0);
 	}
@@ -991,9 +1023,17 @@ station_up(struct lx_radio *radio)
 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
 		if (ret == 0) {
 			radio->vif = vif;
+		} else {
+			radio->ops->stop(hw, false);
+			radio->started = false;
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
+	if (ret != 0) {
+		lx_tell("lx: radio start failed: %d\n", ret);
+		kfree(radio->vif_memory);
+		radio->vif_memory = NULL;
+	}
 	return (-ret);
 }
 
@@ -1165,7 +1205,7 @@ ba_handle(struct work_struct *work)
 		}
 		radio->ba_sessions += ret == 0;
 		radio->ba_refused += ret != 0;
-		lx_tell("lx: BLOCK ACK for traffic class %u: the access point asks to send aggregates of up to %u frames; the driver "
+		printf("lx: BLOCK ACK for traffic class %u: the access point asks to send aggregates of up to %u frames; the driver "
 		    "takes %u: %d\n", tid, radio->ba[tid].size, params.buf_size, ret);
 		if ((skb = frame_new(radio, 24 + 9, &frame)) == NULL) {
 			continue;
@@ -1267,7 +1307,11 @@ sae_authenticate(struct lx_radio *radio, const struct hakios_sta_join *what)
 		break;
 	}
 	lx_sae_delete(s); explicit_bzero(bytes, sizeof(bytes)); explicit_bzero(token, sizeof(token));
-	lx_tell("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
+	if (error) {
+		lx_tell("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
+	} else {
+		printf("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
+	}
 	return error;
 }
 #endif
@@ -1549,11 +1593,13 @@ group_rekey(struct work_struct *work)
 	radio->rekeys++;
 	key_drop(radio, &radio->group_key, false);
 	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
-	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 	if (error) {
+		lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 		radio->joined = false;
 		lx_os_net_link(0);
 		lx_os_station_lost(EIO);
+	} else {
+		printf("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 	}
 }
 
@@ -1605,17 +1651,20 @@ station_leave(struct lx_radio *radio)
 	cancel_work_sync(&radio->ba_work);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));		/* (the driver forgets the classes' queues with the station) */
+	for (; radio->sta != NULL && state > IEEE80211_STA_ASSOC; state--) {
+		station_state(radio, state, state - 1);
+	}
 	key_drop(radio, &radio->group_key, false);
 	key_drop(radio, &radio->pairwise_key, true);
 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
 	explicit_bzero(radio->pmkid, sizeof(radio->pmkid));
-	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
-		station_state(radio, state, state - 1);
-	}
 	if (vif != NULL && vif->cfg.assoc) {
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
 		bss_changed(radio, BSS_CHANGED_ASSOC);
+	}
+	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
+		station_state(radio, state, state - 1);
 	}
 	if (radio->channel != NULL) {
 		mutex_lock(&hw->wiphy->mtx);
@@ -1724,7 +1773,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	}
 	if (radio->sta != NULL) {
 		station_leave(radio);
-		lx_tell("lx: the network joined before is left\n");
+		printf("lx: the network joined before is left\n");
 	}
 	INIT_WORK(&radio->group_work, group_rekey);
 	INIT_WORK(&radio->ba_work, ba_handle);
@@ -1827,11 +1876,12 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		ret = radio->ops->assign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
 	}
 	mutex_unlock(&hw->wiphy->mtx);
-	lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 	if (ret != 0) {
+		lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 		error = -ret;
 		goto out;
 	}
+	printf("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 
 	/* the access point as a station of the driver's: the firmware learns of it, and the radio goes to its channel */
 	radio->sta = (struct ieee80211_sta *)roundup2((uintptr_t)radio->sta_memory, 64);
@@ -1869,8 +1919,12 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		frame_send(radio, skb);
 		answer = answer_wait(radio, 500);
 	}
-	lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? "the access point accepts" : answer ==
-	    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);
+	if (answer != ANSWER_AUTHENTICATED) {
+		lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_NONE ?
+		    "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);
+	} else {
+		printf("lx: AUTHENTICATION: the access point accepts (status %u)\n", radio->answer_status);
+	}
 	if (answer != ANSWER_AUTHENTICATED || (ret = station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_AUTH)) != 0) {
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
@@ -1895,9 +1949,14 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		frame_send(radio, skb);
 		answer = answer_wait(radio, 500);
 	}
-	lx_tell("lx: ASSOCIATION: %s (status %u); we are its station number %u; its answer has %u bytes of elements\n", answer ==
-	    ANSWER_ASSOCIATED ? "THE ACCESS POINT ACCEPTS" : answer == ANSWER_NONE ? "NO ANSWER from the access point to three "
-	    "requests" : "THE ACCESS POINT REFUSES", radio->answer_status, radio->aid, radio->answer_length);
+	if (answer != ANSWER_ASSOCIATED) {
+		lx_tell("lx: ASSOCIATION: %s (status %u); we are its station number %u; its answer has %u bytes of elements\n", answer ==
+		    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status,
+		    radio->aid, radio->answer_length);
+	} else {
+		printf("lx: ASSOCIATION: THE ACCESS POINT ACCEPTS (status %u); we are its station number %u; its answer has %u bytes of "
+		    "elements\n", radio->answer_status, radio->aid, radio->answer_length);
+	}
 	if (answer != ANSWER_ASSOCIATED) {
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
@@ -1954,9 +2013,15 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (ret == 0) {
 		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
 	}
-	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
-	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
-	    radio->wpa.group_length, ret);
+	if (ret != 0) {
+		lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
+		    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
+		    radio->wpa.group_length, ret);
+	} else {
+		printf("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
+		    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
+		    radio->wpa.group_length, ret);
+	}
 	if (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {
 		error = -ret;
 		goto out;
@@ -2009,7 +2074,7 @@ lx_station_say(void)
 	struct lx_radio *radio = the_radio;
 
 	if (radio != NULL) {
-		lx_tell("lx: the network is %s, %llu s after it was joined: %u frames sent (%u could not be), %u received for us and "
+		printf("lx: the network is %s, %llu s after it was joined: %u frames sent (%u could not be), %u received for us and "
 		    "%u sent to everybody; %u messages of the handshake, the group's key changed %u times; block ack: %u classes "
 		    "taken, %u refused\n", radio->joined ? "joined" : "NOT joined", radio->joined_at != 0 ? (lx_os_nanoseconds() -
 		    radio->joined_at) / 1000000000ull : 0, radio->sent, radio->sent_lost, radio->received, radio->received_group,
@@ -2029,7 +2094,7 @@ lx_station_leave(void)
 	lx_station_say();
 	if (radio->sta != NULL) {
 		station_leave(radio);
-		lx_tell("lx: the network is left\n");
+		printf("lx: the network is left\n");
 	}
 	station_down(radio);
 }
@@ -2061,7 +2126,7 @@ boundary_power(bool on)
 	}
 	if (radio->sta != NULL) {
 		station_leave(radio);
-		lx_tell("lx: the network is left\n");
+		printf("lx: the network is left\n");
 	}
 	station_down(radio);
 	return (0);
@@ -2070,7 +2135,6 @@ boundary_power(bool on)
 static int
 boundary_scan(const struct hakios_sta_scan *what)
 {
-	static unsigned said;
 	struct lx_radio *radio = the_radio;
 	unsigned long long began;
 	int error;
@@ -2083,9 +2147,12 @@ boundary_scan(const struct hakios_sta_scan *what)
 	}
 	began = lx_os_nanoseconds();
 	error = station_scan(radio, what->ssid, what->ssid_length <= sizeof(what->ssid) ? what->ssid_length : 0, what->passive, what);
-	if (said < 24) {			/* (the first few are told: whoever asks goes on asking as long as the system runs) */
-		said++;
+	if (error != 0) {
 		lx_tell("lx: a scan for the kernel: %u channels named (0: all), %s, %u ms on each (0: the radio's own): %d; %u access "
+		    "points heard, %u frames, in %llu ms\n", what->frequency_count, what->passive ? "listening" : "asking",
+		    what->dwell_ms, error, radio->heard_count, radio->frames, (lx_os_nanoseconds() - began) / 1000000ull);
+	} else {
+		printf("lx: a scan for the kernel: %u channels named (0: all), %s, %u ms on each (0: the radio's own): %d; %u access "
 		    "points heard, %u frames, in %llu ms\n", what->frequency_count, what->passive ? "listening" : "asking",
 		    what->dwell_ms, error, radio->heard_count, radio->frames, (lx_os_nanoseconds() - began) / 1000000ull);
 	}
@@ -2145,7 +2212,7 @@ boundary_leave(void)
 		lx_station_say();
 		station_leave(radio);
 		radio->last_error = 0;
-		lx_tell("lx: the network is left\n");
+		printf("lx: the network is left\n");
 	}
 	return (0);
 }

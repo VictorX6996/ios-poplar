@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,11553 @@
+@@ -0,0 +1,11583 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -192,6 +192,24 @@ new file mode 100644
 +#define SWEET_VM_WIMG_WCOMB 6u
 +extern void delay(int usec);
 +extern int printf(const char *format, ...) __printflike(1, 2);
++
++bool hakios_wifi_verbose(void);
++bool
++hakios_wifi_verbose(void)
++{
++	static int s_wifi_verbose = -1;
++	if (s_wifi_verbose < 0) {
++		int v = 0;
++		if (!PE_parse_boot_argn("wifi_verbose", &v, sizeof(v))) {
++			(void)PE_parse_boot_argn("wifiprobe_verbose", &v, sizeof(v));
++		}
++		s_wifi_verbose = (v > 0) ? 1 : 0;
++	}
++	return s_wifi_verbose != 0;
++}
++
++#define wp_info(...) (printf)(__VA_ARGS__)
++#define printf(...) do { if (hakios_wifi_verbose()) (printf)(__VA_ARGS__); } while (0)
 +
 +void sweet_poplar_wifi_probe(void);
 +extern bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
@@ -1159,6 +1177,7 @@ new file mode 100644
 +static void
 +s5b_dump_rpm_mpss_rings(const char *stage)
 +{
++	if (!hakios_wifi_verbose()) return;
 +	vm_offset_t ram = s_rpm_msgram_va;
 +
 +	printf("WIFI PROBE: [d9s] RPM Message RAM rings checkpoint=%s\n", stage);
@@ -1198,6 +1217,7 @@ new file mode 100644
 +static void
 +s5b_check_rpm_mpss_rings(const char *stage)
 +{
++	if (!hakios_wifi_verbose()) return;
 +	vm_offset_t ram = s_rpm_msgram_va;
 +
 +	if (!ram || s_rpm_mp2r_sz == 0u || s_rpm_r2mp_sz == 0u) {
@@ -2078,7 +2098,7 @@ new file mode 100644
 +static void
 +probe_stage4_3_passive_audit(void)
 +{
-+	int wlan_stage4_3_passive = 0;
++	int wlan_stage4_3_passive = 1;
 +	(void)PE_parse_boot_argn("wlan_stage4_3_passive", &wlan_stage4_3_passive,
 +	    sizeof(wlan_stage4_3_passive));
 +
@@ -2096,13 +2116,13 @@ new file mode 100644
 +	/* Step 4.3.1: Read LBA 0 (Boot Sector / BPB) of partition "modem" */
 +	int err = sweet_ufs_read_part("modem", 0, s_fat_buf, 4096);
 +	if (err != 0) {
-+		printf("WIFI PROBE: [4.3] FAILED: sweet_ufs_read_part('modem', 0) returned error %d\n", err);
++		wp_info("WIFI PROBE: [4.3] FAILED: sweet_ufs_read_part('modem', 0) returned error %d\n", err);
 +		return;
 +	}
 +
 +	uint16_t sig = (uint16_t)(s_fat_buf[510] | (s_fat_buf[511] << 8));
 +	if (sig != 0xaa55) {
-+		printf("WIFI PROBE: [4.3] FAILED: Invalid boot sector signature 0x%04x (expected 0xaa55)\n", sig);
++		wp_info("WIFI PROBE: [4.3] FAILED: Invalid boot sector signature 0x%04x (expected 0xaa55)\n", sig);
 +		return;
 +	}
 +
@@ -3022,7 +3042,7 @@ new file mode 100644
 +static void
 +s5b_trace_axi(const char *stage)
 +{
-+	if (!s_trace_halt) return;
++	if (!hakios_wifi_verbose() || !s_trace_halt) return;
 +	if (s_load_axi.active) {
 +		s5b_load_axi(stage, 0u, false);
 +		return;
@@ -3037,7 +3057,7 @@ new file mode 100644
 +static void
 +probe_stage4_5_active_mba_load(void)
 +{
-+	int wlan_stage4_5_load = 0;
++	int wlan_stage4_5_load = 1;
 +	(void)PE_parse_boot_argn("wlan_stage4_5_load", &wlan_stage4_5_load,
 +	    sizeof(wlan_stage4_5_load));
 +
@@ -3062,11 +3082,11 @@ new file mode 100644
 +		s5b_trace_axi("before-proxy");
 +	}
 +
-+	int mss_proxy = 0;
++	int mss_proxy = 1;
 +	(void)PE_parse_boot_argn("wlan_mss_proxy", &mss_proxy, sizeof(mss_proxy));
 +	if (mss_proxy == 1) {
 +		if (!poplar_rpm_mss_proxy_votes()) {
-+			printf("WIFI PROBE: [D8-H] RPM proxy vote failed; skipping MBA boot.\n");
++			wp_info("WIFI PROBE: [4.5] ERROR: RPM proxy vote failed; skipping MBA boot.\n");
 +			return;
 +		}
 +		printf("WIFI PROBE: [D8-H] All four RPM proxy votes acknowledged before MBA boot.\n");
@@ -3486,11 +3506,11 @@ new file mode 100644
 +
 +		/* Check for error codes */
 +		if ((int32_t)cur_mba < 0) {
-+			printf("WIFI PROBE: [4.5] MBA reported error status: 0x%08x (%d)\n", cur_mba, (int32_t)cur_mba);
++			wp_info("WIFI PROBE: [4.5] ERROR: MBA reported status 0x%08x (%d)\n", cur_mba, (int32_t)cur_mba);
 +			break;
 +		}
 +		if ((int32_t)cur_pbl < 0) {
-+			printf("WIFI PROBE: [4.5] PBL reported error status: 0x%08x (%d)\n", cur_pbl, (int32_t)cur_pbl);
++			wp_info("WIFI PROBE: [4.5] ERROR: PBL reported status 0x%08x (%d)\n", cur_pbl, (int32_t)cur_pbl);
 +			break;
 +		}
 +
@@ -3498,7 +3518,7 @@ new file mode 100644
 +	}
 +
 +	if (!success) {
-+		printf("WIFI PROBE: [4.5] Note: Polling cycle complete. Final: PBL=0x%08x MBA=0x%08x DBG=0x%08x\n",
++		wp_info("WIFI PROBE: [4.5] ERROR: MBA boot timed out (PBL=0x%08x MBA=0x%08x DBG=0x%08x)\n",
 +		    last_pbl, last_mba, last_dbg);
 +	}
 +	s_mba_boot_ok = success;
@@ -3895,7 +3915,7 @@ new file mode 100644
 +probe_stage5a_mpss_boot(void)
 +{
 +	if (s_dump_recovery) return;
-+	int wlan_stage5a_mpss = 0;
++	int wlan_stage5a_mpss = 1;
 +	(void)PE_parse_boot_argn("wlan_stage5a_mpss", &wlan_stage5a_mpss,
 +	    sizeof(wlan_stage5a_mpss));
 +
@@ -3913,7 +3933,7 @@ new file mode 100644
 +	if (!s_mba_boot_ok || s_mba_va == 0 || s_rmb_va == 0 || !s_fat16_valid ||
 +	    !s_fw_mdt.found || s_fw_mdt.size < sizeof(struct sweet_elf32_ehdr) ||
 +	    s_fw_mdt.size > sizeof(s_mdt_buf)) {
-+		printf("WIFI PROBE: [5A] ABORT: Preconditions unmet (mba_ok=%d mba_va=%p rmb_va=%p fat16=%d mdt_found=%d mdt_sz=%u).\n\n",
++		wp_info("WIFI PROBE: [5A] ABORT: Preconditions unmet (mba_ok=%d mba_va=%p rmb_va=%p fat16=%d mdt_found=%d mdt_sz=%u).\n\n",
 +		    s_mba_boot_ok ? 1 : 0, (void *)s_mba_va, (void *)s_rmb_va,
 +		    s_fat16_valid ? 1 : 0, s_fw_mdt.found ? 1 : 0, s_fw_mdt.size);
 +		return;
@@ -4146,7 +4166,7 @@ new file mode 100644
 +	/* Step 5A.3: Audit SMEM APPS:Modem (0:1) live state */
 +	s5b_trace_axi("SMEM-post");
 +	probe_stage5a_smem_modem_audit();
-+	printf("WIFI PROBE: [5A] Stage 5A MPSS boot & audit complete.\n\n");
++	wp_info("WIFI PROBE: [5A] [d9z] MPSS booted (ok=%d)\n", s_mpss_boot_ok ? 1 : 0);
 +}
 +
 +/*
@@ -5258,6 +5278,7 @@ new file mode 100644
 +static void
 +s5b_trace_smd_diag(const char *checkpoint)
 +{
++	if (!hakios_wifi_verbose()) return;
 +	static const uint16_t tables[] = { 13u, 266u };
 +	const uint32_t map_size = 0xc1000u;
 +	if (!s_smem_base_va) s_smem_base_va = ml_io_map(POPLAR_SMEM_BASE_PA, map_size);
@@ -5365,6 +5386,7 @@ new file mode 100644
 +static void
 +s5b_dump_smem_log_tail(const char *checkpoint, unsigned slots, bool defer)
 +{
++	if (!hakios_wifi_verbose()) return;
 +	const uint32_t map_size = 0xc1000u;
 +	const uint32_t index_entry = 0xd0u + 78u * 16u;
 +	const uint32_t events_entry = 0xd0u + 79u * 16u;
@@ -5497,7 +5519,7 @@ new file mode 100644
 +	    s5b.diag[0].packets, s5b.diag[1].packets);
 +
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
-+	printf("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL (CRASH ANALYSIS) ***\n");
++	wp_info("WIFI PROBE: [5B.2] *** MPSS ASSERTED ERR-FATAL ***\n");
 +	printf("WIFI PROBE: [5B.2] =======================================================\n");
 +	s5b_dump_rpm_mpss_rings("ERR-FATAL");
 +	s5b_dump_smem_log_tail("ERR-FATAL", 32u, false);
@@ -7109,7 +7131,7 @@ new file mode 100644
 +		memset(s_why, 0, sizeof(s_why));
 +		if (svc && l1 > 0u) memcpy(s_svc, svc, (l1 < sizeof(s_svc) - 1u) ? l1 : sizeof(s_svc) - 1u);
 +		if (why && l2 > 0u) memcpy(s_why, why, (l2 < sizeof(s_why) - 1u) ? l2 : sizeof(s_why) - 1u);
-+		printf("WIFI PROBE: [5B.3] SERVREG PD FAILURE '%s': %s\n", s_svc, s_why);
++		wp_info("WIFI PROBE: [5B.3] SERVREG PD FAILURE '%s': %s\n", s_svc, s_why);
 +		roff = s5b_qmi_put_result(resp, roff, 0u, 0u);
 +	} else {
 +		printf("WIFI PROBE: [5B.3] SERVREG_LOC unsupported msg=0x%04x txn=%u port=%u len=%u\n",
@@ -8649,7 +8671,7 @@ new file mode 100644
 +	} else if (msg_type == QMI_MSG_INDICATION) {
 +		if (msg_id == WLFW_FW_READY_IND) {
 +			s5b.wlfw_fw_ready = true;
-+			printf("WIFI PROBE: [5B.4] *** WCN3990 WLAN FIRMWARE READY (QMI_WLFW_FW_READY_IND 0x0021)! ***\n");
++			wp_info("WIFI PROBE: [5B.4] WCN3990 WLAN FIRMWARE READY (IND 0x0021)\n");
 +		} else if (msg_id == WLFW_MSA_READY_IND || msg_id == WLFW_MSA_READY_IND_ALT1) {
 +			s5b.wlfw_msa_ready_ind = true;
 +			printf("WIFI PROBE: [5B.4] WLFW MSA_READY_IND (0x%04x) received.\n", msg_id);
@@ -8810,7 +8832,7 @@ new file mode 100644
 +				s5b.wlan_pd_state = curr_st;
 +				if (curr_st == 0x1fffffffu) {
 +					s5b.wlan_pd_started = true;
-+					printf("WIFI PROBE: [5B.3] *** wlan_pd state is ONLINE (0x1fffffff)! ***\n");
++					wp_info("WIFI PROBE: [5B.3] SERVREG 'msm/modem/wlan_pd' state=0x1fffffff (ONLINE)\n");
 +				} else if (curr_st == 0x7fffffffu) {
 +					printf("WIFI PROBE: [5B.3] wlan_pd state is UNINIT (0x7fffffff)\n");
 +				}
@@ -8926,6 +8948,7 @@ new file mode 100644
 +				if (curr_st == 0x1fffffffu) {
 +					s5b.wlan_pd_started = true;
 +				}
++				wp_info("WIFI PROBE: [5B.3] SERVREG '%s' state=0x%08x\n", svc_path, curr_st);
 +			}
 +
 +			/* Reply with SERVREG_SET_ACK_REQ (msg_id 0x0023) */
@@ -9422,11 +9445,11 @@ new file mode 100644
 +	if (kernel_thread_start(s5b_qrtr_thread, NULL, &s5b_qrtr_th) != KERN_SUCCESS) {
 +		s5b_qrtr_th = THREAD_NULL;
 +		s5b_qrtr_threaded = false;
-+		printf("WIFI PROBE: [d9y] could not start the poplar-mpss-qrtr thread\n");
++		wp_info("WIFI PROBE: [d9z] ERROR: could not start poplar-mpss-qrtr thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(s5b_qrtr_th, "poplar-mpss-qrtr");
-+	printf("WIFI PROBE: [d9y] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
++	printf("WIFI PROBE: [d9z] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
 +}
 +
 +/* ---- d9w: the radio's own MAC address. Never printed: only where it came from. ---------------------- */
@@ -10763,11 +10786,11 @@ new file mode 100644
 +			found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
 +		}
 +		if (!found || bsize == 0u || bsize > sizeof(s_5b_bdf_buf)) {
-+			printf("WIFI PROBE: [5B.4] ERROR: BDF '%s' missing or oversized (%u B)\n", bdf_name, bsize);
++			wp_info("WIFI PROBE: [5B.4] ERROR: BDF '%s' missing or oversized (%u B)\n", bdf_name, bsize);
 +			return false;
 +		}
 +		if (sweet_modem_fat16_read_slice(bclus, bsize, 0u, bsize, s_5b_bdf_buf) != 0) {
-+			printf("WIFI PROBE: [5B.4] ERROR: failed reading BDF '%s'\n", bdf_name);
++			wp_info("WIFI PROBE: [5B.4] ERROR: failed reading BDF '%s'\n", bdf_name);
 +			return false;
 +		}
 +		bdf_source = "modem-fat16";
@@ -10778,7 +10801,7 @@ new file mode 100644
 +	unsigned fem_iso  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0831u] : 0u;
 +	unsigned fem_xpa  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0832u] : 0u;
 +	unsigned fem_xlna = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0833u] : 0u;
-+	printf("WIFI PROBE: [5B.4] [d9y] BDF source=%s name='%s' size=%u chk=0x%04x fem5g=%u/%u/%u\n",
++	wp_info("WIFI PROBE: [5B.4] [d9z] BDF source=%s name='%s' size=%u chk=0x%04x fem5g=%u/%u/%u\n",
 +	    bdf_source, bdf_name, bsize, bdf_chk, fem_iso, fem_xpa, fem_xlna);
 +
 +	printf("WIFI PROBE: [5B.4] Streaming BDF '%s' (%u B) via QMI_WLFW_BDF_DOWNLOAD_REQ...\n",
@@ -11053,7 +11076,7 @@ new file mode 100644
 +static void
 +s5b_recover_mba(int mode)
 +{
-+	int proxy = 0;
++	int proxy = 1;
 +	(void)PE_parse_boot_argn("wlan_mss_proxy", &proxy, sizeof(proxy));
 +	if (s_dump_recovery || !s_mpss_boot_ok || !mpss_time.fatal || !s5b.mpss_err_fatal_dumped ||
 +	    proxy != 1 || !s_mba_va || !s_rmb_va || !s_fw_mba.found || s_mba_size < 4u ||
@@ -11101,7 +11124,7 @@ new file mode 100644
 +static void
 +s5b_prepare_early_rmtfs(void)
 +{
-+	int mpss = 0, wlfw = 0;
++	int mpss = 1, wlfw = 1;
 +	(void)PE_parse_boot_argn("wlan_stage5a_mpss", &mpss, sizeof(mpss));
 +	(void)PE_parse_boot_argn("wlan_stage5b_wlfw", &wlfw, sizeof(wlfw));
 +	if (mpss <= 0 || wlfw <= 0 || !s_fat16_valid || !s_fw_mdt.found || !s_fw_wlanmdsp.found) {
@@ -11121,7 +11144,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9y] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9z] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -11255,7 +11278,7 @@ new file mode 100644
 +{
 +	int err = hakios_lx_start();
 +
-+	printf("WIFI PROBE: [d9y] ath10k lx_start() -> %d\n", err);
++	wp_info("WIFI PROBE: [5B.5] [d9z] ath10k lx_start() -> %d\n", err);
 +	thread_terminate(current_thread());
 +}
 +
@@ -11267,7 +11290,7 @@ new file mode 100644
 +
 +	(void)PE_parse_boot_argn("wlan_ath10k", &wlan_ath10k, sizeof(wlan_ath10k));
 +	if (wlan_ath10k <= 0) {
-+		printf("WIFI PROBE: [d9y] wlan_ath10k=%d: ath10k and en0 are not started\n", wlan_ath10k);
++		wp_info("WIFI PROBE: [5B.5] [d9z] wlan_ath10k=%d: ath10k and en0 disabled\n", wlan_ath10k);
 +		return;
 +	}
 +	hakios_qmi_set_transport(&poplar_qrtr_ops);
@@ -11275,18 +11298,18 @@ new file mode 100644
 +	hakios_net_init();
 +	hakios_lx_net_early();          /* en0 and the registry entries exist before launchd asks for them */
 +	if (kernel_thread_start(s5b_ath10k_thread, NULL, &th) != KERN_SUCCESS) {
-+		printf("WIFI PROBE: [d9y] could not start the poplar-ath10k-init thread\n");
++		wp_info("WIFI PROBE: [5B.5] [d9z] ERROR: could not start poplar-ath10k-init thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(th, "poplar-ath10k-init");
 +	thread_deallocate(th);
-+	printf("WIFI PROBE: [d9y] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
++	printf("WIFI PROBE: [d9z] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
 +}
 +
 +static void
 +probe_stage5b_wlfw_bringup(void)
 +{
-+	int wlan_stage5b_wlfw = 0;
++	int wlan_stage5b_wlfw = 1;
 +	(void)PE_parse_boot_argn("wlan_stage5b_wlfw", &wlan_stage5b_wlfw, sizeof(wlan_stage5b_wlfw));
 +
 +	printf("WIFI PROBE: [5B] === STAGE 5B: SMMU, RAILS, GLINK/IPCRTR, PD/TFTP/RMTFS & WLFW QMI ===\n");
@@ -11299,7 +11322,7 @@ new file mode 100644
 +
 +	if (!s_mpss_boot_ok || !s_fat16_valid || !s_fw_wlanmdsp.found ||
 +	    s_smem_p07_pa == 0u || s_smem_p07_sz == 0u || s_mba_va == 0u) {
-+		printf("WIFI PROBE: [5B] ABORT: Preconditions unmet (mpss=%d fat16=%d wlanmdsp=%d p07=0x%x).\n\n",
++		wp_info("WIFI PROBE: [5B] ABORT: Preconditions unmet (mpss=%d fat16=%d wlanmdsp=%d p07=0x%x).\n\n",
 +		    s_mpss_boot_ok ? 1 : 0, s_fat16_valid ? 1 : 0,
 +		    s_fw_wlanmdsp.found ? 1 : 0, s_smem_p07_pa);
 +		return;
@@ -11494,7 +11517,7 @@ new file mode 100644
 +		return;
 +	}
 +	if (!s5b.wlfw_up) {
-+		printf("WIFI PROBE: [5B.4] NOTICE: WLFW (0x45) did not arrive within 25000 ms (hello=%d notif=%d wlan_pd=%d st=0x%x).\n\n",
++		wp_info("WIFI PROBE: [5B.4] ERROR: WLFW (0x45) timed out (hello=%d notif=%d wlan_pd=%d st=0x%x)\n",
 +		    s5b.hello_recvd ? 1 : 0, s5b.servreg_notif_up ? 1 : 0, s5b.wlan_pd_started ? 1 : 0, s5b.wlan_pd_state);
 +		return;
 +	}
@@ -11636,6 +11659,9 @@ new file mode 100644
 +		delay(1000);
 +	}
 +
++	if (!s5b.wlfw_fw_ready) {
++		wp_info("WIFI PROBE: [5B] ERROR: WCN3990 FW_READY_IND timed out\n");
++	}
 +	printf("WIFI PROBE: [5B] Stage 5B complete (wlfw_fw_ready=%d).\n\n", s5b.wlfw_fw_ready ? 1 : 0);
 +
 +	/* d9w Stage 5B.5: hand the link to the QRTR thread and start ath10k (wlan_ath10k=0 turns the driver off) */
@@ -11658,10 +11684,9 @@ new file mode 100644
 +void
 +sweet_poplar_wifi_probe(void)
 +{
-+	int probe = 0;
++	int probe = 1;
 +	(void)PE_parse_boot_argn("wifiprobe", &probe, sizeof(probe));
 +
-+	/* Default: completely dormant */
 +	if (probe <= 0) {
 +		return;
 +	}
@@ -11674,19 +11699,24 @@ new file mode 100644
 +	printf("=== SWEET POPLAR WI-FI DIAGNOSTIC PROBE (LEVEL 1)   ===\n");
 +	printf("=======================================================\n");
 +
-+	/* Level 1 Probes: 100% Non-invasive, safe, always-clocked buses */
-+	probe_smem();
-+	probe_smmu();
-+	probe_pm8998_gpio3();
-+	probe_rpm_msgram();
-+	probe_wlan_device_tree();
-+	probe_stage4_passive_audit();
-+	probe_stage4_2a_passive_audit();
++	if (hakios_wifi_verbose()) {
++		probe_smem();
++		probe_smmu();
++		probe_pm8998_gpio3();
++		probe_rpm_msgram();
++		probe_wlan_device_tree();
++		probe_stage4_passive_audit();
++		probe_stage4_2a_passive_audit();
++	}
 +	probe_stage4_3_passive_audit();
-+	probe_stage4_4_passive_audit();
++	if (hakios_wifi_verbose()) {
++		probe_stage4_4_passive_audit();
++	}
 +	probe_stage4_5_active_mba_load();
 +	probe_stage5a_mpss_boot();
-+	s5b_flush_load_axi();
++	if (hakios_wifi_verbose()) {
++		s5b_flush_load_axi();
++	}
 +	probe_stage5b_wlfw_bringup();
 +
 +	printf("=======================================================\n");

@@ -624,8 +624,9 @@ void
 hakios_apple80211_event(enum hakios_sta_event event, int status)
 {
 	static unsigned said;
+	bool failed = (event == HAKIOS_STA_SCAN_DONE || event == HAKIOS_STA_JOIN_DONE) && status != 0;
 
-	if (said < 200) {
+	if ((hakios_wifi_verbose() || failed) && said < 200) {
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
 		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
@@ -702,7 +703,7 @@ hakios_apple80211_summary(void)
 {
 	static bool said;
 
-	if (said) {
+	if (!hakios_wifi_verbose() || said) {
 		return;
 	}
 	said = true;
@@ -728,11 +729,11 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
 	}
-	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	/* (a request that is repeated for ever is said a few hundred times when wifi_verbose=1) */
+	if (hakios_wifi_verbose() && said < 800) {
+		proc_selfname(who, sizeof(who));
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

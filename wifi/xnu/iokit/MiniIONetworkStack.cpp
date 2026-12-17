@@ -23,7 +23,6 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <sys/systm.h>
-#include <sys/proc.h>
 
 extern "C" void MiniIONetworkStackStart(void);
 
@@ -64,16 +63,7 @@ OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
 bool
 IONetworkStackUserClient::start(IOService * provider)
 {
-	char who[32] = "?";
-
-	if (!IOUserClient::start(provider)) {
-		return false;
-	}
-	/* whether the registry is quiet at this moment is what the namer goes on to ask */
-	proc_selfname(who, sizeof(who));
-	IOLog("MiniIONetworkStack: opened by %s; the registry's busy state is %u\n", who,
-	    (unsigned) IOService::getServiceRoot()->getBusyState());
-	return true;
+	return IOUserClient::start(provider);
 }
 
 IOReturn
@@ -89,11 +79,6 @@ IONetworkStackUserClient::clientClose(void)
 IOReturn
 IONetworkStackUserClient::setProperties(OSObject * properties)
 {
-	static unsigned said;
-
-	if (said++ < 4) {
-		IOLog("MiniIONetworkStack: asked to name an interface: there are none of that kind\n");
-	}
 	return kIOReturnUnsupported;
 }
 

@@ -15,10 +15,15 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      wifi_ath10k:
+        description: "1 = build the ath10k Wi-Fi driver object (wifi/lx, tools/mk-ath10k.py), 0 = bridge only"
+        default: "1"
   push:
     branches: [main]
     paths:
       - "xnu/patches/**"
+      - "wifi/**"
+      - "tools/mk-ath10k.py"
       - ".github/workflows/xnu.yml"
 
 
@@ -32,6 +37,10 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
+  # poplar Wi-Fi: xnu/patches/0087-stage-ath10k.sh stages wifi/xnu and builds ath10k.o from wifi/lx
+  WIFI_ATH10K: ${{ inputs.wifi_ath10k || '1' }}
+  POPLAR_REPO_ROOT: ${{ github.workspace }}
+  ATH10K_CACHE_DIR: ${{ github.workspace }}/.ath10k-cache
   # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -89,9 +98,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', 'wifi/**', 'tools/mk-ath10k.py', '.github/workflows/xnu.yml') }}
           restore-keys: |
             ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+
+      - name: Restore ath10k source tarballs
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ath10k-cache
+          key: ath10k-tarballs-v1-${{ hashFiles('tools/mk-ath10k.py') }}
 
       - name: Install KDK 13.5
         run: |
@@ -114,6 +129,19 @@ jobs:
           ccache -z
           bash build.sh
           ccache -s
+          # dxb build.sh only warns when a patch does not apply (git apply --check fails) and goes on;
+          # for the poplar Wi-Fi patches that would silently drop the driver, so check what they leave.
+          test -f xnu/bsd/dev/poplar_lx.c
+          test -f xnu/bsd/dev/poplar_gic.c
+          grep -q 'sweet_gic_spi_dispatch' xnu/osfmk/arm64/sleh.c
+          grep -q 'kAKSWrapKey' xnu/iokit/Kernel/arm/SweetKeyStore.cpp
+          grep -q 'ARM64_BOARD_CONFIG_SWEET' xnu/iokit/Kernel/IOStartIOKit.cpp
+          grep -q 'poplar_apple80211.c' xnu/bsd/conf/files
+          grep -q 'poplar_ath10k' xnu/makedefs/MakeInc.def
+          if [ "${WIFI_ATH10K:-1}" != "0" ]; then
+            test -f xnu/bsd/poplar_ath10k/ath10k.o
+          fi
+          test -f fakeroot/System/Library/Kernels/kernel.development.sweet
 
       - name: Package build tree for local compiles
         if: always()

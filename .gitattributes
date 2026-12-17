@@ -1,0 +1,5 @@
+# Patches, staged scripts and the Wi-Fi sources are applied/compiled on macOS runners: always LF.
+xnu/patches/*.sh text eol=lf
+xnu/patches/*.patch text eol=lf
+wifi/** text eol=lf
+tools/*.py text eol=lf

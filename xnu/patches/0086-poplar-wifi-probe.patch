@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,10333 @@
+@@ -0,0 +1,11065 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -171,7 +171,20 @@ new file mode 100644
 +#include <vm/vm_kern.h>
 +#include <stdbool.h>
 +#include <stdint.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <sys/errno.h>
++#include <sys/poplar_qrtr.h>
++#include <sys/poplar_net.h>
 +
++extern void MiniIONetworkStackStart(void);
++extern void hakios_lx_net_early(void);
++extern int hakios_lx_start(void);
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -4177,6 +4190,7 @@ new file mode 100644
 +#define QRTR_TYPE_PING              9u
 +#define QRTR_TYPE_NEW_LOOKUP        10u
 +
++#define QRTR_SVC_DMS                0x0002u       /* QMI Device Management Service */
 +#define QRTR_SVC_RMTFS              0x000eu
 +#define QRTR_SVC_FS                 0x0015u
 +#define QRTR_SVC_RFSA               0x001cu
@@ -4207,6 +4221,8 @@ new file mode 100644
 +#define QRTR_LOCAL_PORT_SONY_SSM    14u
 +#define QRTR_LOCAL_PORT_TFTP_SESS0  16u
 +#define QRTR_LOCAL_PORT_WLFW_CLNT   32u
++#define QRTR_LOCAL_PORT_DMS_CLNT    33u
++#define QMI_DMS_GET_MAC_ADDRESS_REQ 0x005cu
 +#define QRTR_LOCAL_PORT_DIAG_CTRL   40u
 +#define QRTR_LOCAL_PORT_DIAG_DATA   41u
 +#define QRTR_LOCAL_PORT_DIAG_DCI    42u
@@ -4322,7 +4338,7 @@ new file mode 100644
 +
 +struct ipcrtr_rxq_slot {
 +	uint32_t len;
-+	uint8_t  data[1024];
++	uint8_t  data[2048];
 +};
 +
 +static struct {
@@ -4399,6 +4415,9 @@ new file mode 100644
 +	bool        wlfw_up;
 +	uint32_t    wlfw_node;
 +	uint32_t    wlfw_port;
++	bool        dms_up;
++	uint32_t    dms_node;
++	uint32_t    dms_port;
 +	uint32_t    next_qmi_txn;
 +
 +	/* WLFW handshake state */
@@ -4490,6 +4509,10 @@ new file mode 100644
 +	bool        ssctl_wcnss_sent;
 +	bool        ssctl_wcnss_acked;
 +} s5b;
++
++/* d9w: once the external QRTR thread owns the link, routine traffic is not printed (115200 baud UART). */
++static volatile bool s5b_qrtr_threaded;
++static volatile uint32_t s5b_qrtr_rx_seen;
 +
 +static struct tftp_ram_file s_tftp_ram[TFTP_RAM_MAX_FILES];
 +static uint8_t s_5b_rx_pkt_buf[8448]  __attribute__((aligned(8)));
@@ -6622,7 +6645,7 @@ new file mode 100644
 +			    port >= QRTR_LOCAL_PORT_TFTP_SESS0 &&
 +			    port < QRTR_LOCAL_PORT_TFTP_SESS0 + TFTP_MAX_SESS &&
 +			    ((outcome[0] == 'd' && outcome[1] == 'i') || outcome[0] == 'q'));
-+			if (!quiet_tftp_sess) {
++			if (!quiet_tftp_sess && !s5b_qrtr_threaded) {
 +				printf("WIFI PROBE: [5B] IPCRTR frame len=%u type=%u service=0x%x dst_port=%u depth=%u wait=%u outcome=%s\n",
 +				    plen, type, service, port, depth, s5b.in_intent_wait ? 1u : 0u, outcome);
 +			}
@@ -6976,7 +6999,9 @@ new file mode 100644
 +	}
 +	/* Never hex-dump Sony TA/MiscTA payloads (IMEI, serials, DRM keys). */
 +	if (src_port != QRTR_LOCAL_PORT_SONY_TA && src_port != QRTR_LOCAL_PORT_SONY_MISCTA &&
-+	    src_port != QRTR_LOCAL_PORT_SONY_MLOG && src_port != QRTR_LOCAL_PORT_SONY_SSM) {
++	    src_port != QRTR_LOCAL_PORT_SONY_MLOG && src_port != QRTR_LOCAL_PORT_SONY_SSM &&
++	    src_port != QRTR_LOCAL_PORT_DMS_CLNT &&
++	    !(src_port == QRTR_LOCAL_PORT_WLFW_CLNT && msg_id == WLFW_MAC_ADDR_REQ)) {
 +		s5b_qmi_dump_packet("TX", QRTR_NODE_APPS, src_port, dst_node, dst_port,
 +		    msg_type, txn_id, msg_id, sdu, sdu_len);
 +	}
@@ -9005,9 +9030,526 @@ new file mode 100644
 +	}
 +}
 +
++/*
++ * ===========================================================================================
++ * d9w Stage 5B.5: this link to MPSS as the QRTR transport of ath10k's QMI helpers (poplar_qmi.c).
++ *
++ * After Stage 5B the probe does not return and stop any more: a kernel thread ("poplar-mpss-qrtr")
++ * keeps pumping GLINK/IPCRTR (so RMTFS, TFTP, MISCTA and the rest of MPSS's services stay served)
++ * and a table of MPSS's QRTR servers is kept. ath10k opens ports (local port >= 64), asks for the
++ * WLFW server and talks to it through struct hakios_qrtr_ops. Everything that touches the GLINK
++ * state after the thread starts holds s5b_qrtr_mtx; the callbacks of the QMI helpers (they may
++ * sleep and call send()) are only ever made from the thread with the mutex NOT held.
++ * ===========================================================================================
++ */
++#define S5B_QPORTS      16u
++#define S5B_QEVENTS     64u
++#define S5B_QFILTERS    4u
++#define S5B_RSERVERS    64u
++#define S5B_QPORT_BASE  64u
++
++struct s5b_rem_server {
++	bool     valid;
++	uint32_t service, version, instance, node, port;
++};
++
++struct hakios_qrtr_port {
++	bool     active;
++	bool     closing;
++	uint8_t  slot;
++	uint32_t local_port;
++	hakios_qrtr_receive_t receive;
++	hakios_qrtr_server_t  server;
++	void    *context;
++	struct {
++		bool     valid;
++		uint32_t service, version, instance;
++	} filter[S5B_QFILTERS];
++};
++
++struct s5b_qevent {
++	bool     is_rx;
++	bool     arrived;
++	uint8_t  slot;
++	uint32_t local_port;
++	uint32_t service, version, instance, node, port;
++	uint8_t *data;
++	uint32_t len;
++};
++
++static LCK_GRP_DECLARE(s5b_qrtr_lck_grp, "poplar-qrtr");
++static LCK_MTX_DECLARE(s5b_qrtr_mtx, &s5b_qrtr_lck_grp);
++static struct s5b_rem_server s5b_rem_servers[S5B_RSERVERS];
++static struct hakios_qrtr_port s5b_qports[S5B_QPORTS];
++static struct s5b_qevent s5b_qev[S5B_QEVENTS];
++static uint32_t s5b_qev_head, s5b_qev_tail, s5b_qev_dropped;
++static uint32_t s5b_qgen;
++static int s5b_qcb_slot = -1;
++static int s5b_qrtr_wakeup;
++static thread_t s5b_qrtr_th;
++
++static void
++s5b_qrtr_poke(void)
++{
++	if (s5b_qrtr_threaded) {
++		thread_wakeup((event_t)&s5b_qrtr_wakeup);
++	}
++}
++
++static bool
++s5b_qev_push(const struct s5b_qevent *ev)
++{
++	uint32_t next = (s5b_qev_head + 1u) % S5B_QEVENTS;
++
++	if (next == s5b_qev_tail) {
++		s5b_qev_dropped++;
++		return false;
++	}
++	s5b_qev[s5b_qev_head] = *ev;
++	s5b_qev_head = next;
++	return true;
++}
++
++static bool
++s5b_qev_pop(struct s5b_qevent *ev)
++{
++	if (s5b_qev_tail == s5b_qev_head) {
++		return false;
++	}
++	*ev = s5b_qev[s5b_qev_tail];
++	s5b_qev_tail = (s5b_qev_tail + 1u) % S5B_QEVENTS;
++	return true;
++}
++
++static bool
++s5b_qfilter_match(const struct hakios_qrtr_port *p, uint32_t service, uint32_t version, uint32_t instance)
++{
++	for (unsigned i = 0u; i < S5B_QFILTERS; i++) {
++		if (p->filter[i].valid && p->filter[i].service == service &&
++		    (p->filter[i].version == 0u || p->filter[i].version == version) &&
++		    (p->filter[i].instance == 0u || p->filter[i].instance == instance)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Queue a server event for every open port that asked about that service. */
++static void
++s5b_qserver_notify(bool arrived, uint32_t service, uint32_t version, uint32_t instance, uint32_t node, uint32_t port)
++{
++	for (unsigned i = 0u; i < S5B_QPORTS; i++) {
++		struct hakios_qrtr_port *p = &s5b_qports[i];
++
++		if (!p->active || p->closing || !s5b_qfilter_match(p, service, version, instance)) {
++			continue;
++		}
++		struct s5b_qevent ev = {
++			.is_rx = false, .arrived = arrived, .slot = (uint8_t)i, .local_port = p->local_port,
++			.service = service, .version = version, .instance = instance, .node = node, .port = port,
++		};
++		(void)s5b_qev_push(&ev);
++	}
++}
++
++/* MPSS announced (or withdrew) a server: keep the table, tell the ports that look for it. */
++static void
++s5b_rem_server_update(bool arrived, uint32_t service, uint32_t inst, uint32_t node, uint32_t port)
++{
++	uint32_t version = inst & 0xffu, instance = inst >> 8;
++	struct s5b_rem_server *hit = NULL, *spare = NULL;
++
++	for (unsigned i = 0u; i < S5B_RSERVERS; i++) {
++		if (s5b_rem_servers[i].valid && s5b_rem_servers[i].node == node && s5b_rem_servers[i].port == port) {
++			hit = &s5b_rem_servers[i];
++			break;
++		}
++		if (!s5b_rem_servers[i].valid && spare == NULL) {
++			spare = &s5b_rem_servers[i];
++		}
++	}
++	if (arrived) {
++		if (hit == NULL) {
++			hit = spare;
++		}
++		if (hit != NULL) {
++			hit->valid = true;
++			hit->service = service;
++			hit->version = version;
++			hit->instance = instance;
++			hit->node = node;
++			hit->port = port;
++		}
++		s5b_qserver_notify(true, service, version, instance, node, port);
++	} else if (hit != NULL) {
++		struct s5b_rem_server gone = *hit;
++
++		hit->valid = false;
++		s5b_qserver_notify(false, gone.service, gone.version, gone.instance, gone.node, gone.port);
++	}
++	s5b_qrtr_poke();
++}
++
++/* A client of MPSS went away: so did every server it had. */
++static void
++s5b_rem_server_drop_client(uint32_t node, uint32_t port)
++{
++	for (unsigned i = 0u; i < S5B_RSERVERS; i++) {
++		if (s5b_rem_servers[i].valid && s5b_rem_servers[i].node == node && s5b_rem_servers[i].port == port) {
++			struct s5b_rem_server gone = s5b_rem_servers[i];
++
++			s5b_rem_servers[i].valid = false;
++			s5b_qserver_notify(false, gone.service, gone.version, gone.instance, gone.node, gone.port);
++		}
++	}
++	s5b_qrtr_poke();
++}
++
++/* A datagram for one of ath10k's ports (local port >= 64): queued copy, true if some port owns it. */
++static bool
++s5b_ext_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const uint8_t *body, uint32_t size)
++{
++	if (dst_port < S5B_QPORT_BASE) {
++		return false;
++	}
++	for (unsigned i = 0u; i < S5B_QPORTS; i++) {
++		struct hakios_qrtr_port *p = &s5b_qports[i];
++
++		if (!p->active || p->local_port != dst_port) {
++			continue;
++		}
++		if (!p->closing) {
++			struct s5b_qevent ev = {
++				.is_rx = true, .slot = (uint8_t)i, .local_port = dst_port, .node = src_node, .port = src_port, .len = size,
++			};
++
++			ev.data = (uint8_t *)kalloc_data(size ? size : 1u, Z_NOWAIT);
++			if (ev.data == NULL) {
++				s5b_qev_dropped++;
++				return true;
++			}
++			memcpy(ev.data, body, size);
++			if (!s5b_qev_push(&ev)) {
++				kfree_data(ev.data, size ? size : 1u);
++			}
++		}
++		return true;
++	}
++	return false;
++}
++
++static struct hakios_qrtr_port *
++poplar_qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
++{
++	struct hakios_qrtr_port *port = NULL;
++
++	lck_mtx_lock(&s5b_qrtr_mtx);
++	for (unsigned i = 0u; i < S5B_QPORTS; i++) {
++		if (!s5b_qports[i].active) {
++			port = &s5b_qports[i];
++			memset(port, 0, sizeof(*port));
++			port->slot = (uint8_t)i;
++			port->local_port = S5B_QPORT_BASE + ((s5b_qgen++ & 0x3ffu) * S5B_QPORTS) + i;
++			port->receive = receive;
++			port->server = server;
++			port->context = context;
++			port->active = true;
++			break;
++		}
++	}
++	lck_mtx_unlock(&s5b_qrtr_mtx);
++	return port;
++}
++
++static int
++poplar_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
++{
++	bool ok;
++
++	if (port == NULL || length > 8192u) {
++		return EMSGSIZE;
++	}
++	lck_mtx_lock(&s5b_qrtr_mtx);
++	if (!port->active || port->closing) {
++		lck_mtx_unlock(&s5b_qrtr_mtx);
++		return EBADF;
++	}
++	ok = s5b_ipcrtr_send(QRTR_TYPE_DATA, port->local_port, node, to_port, data, (uint32_t)length);
++	lck_mtx_unlock(&s5b_qrtr_mtx);
++	s5b_qrtr_poke();
++	return ok ? 0 : EIO;
++}
++
++static int
++poplar_qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
++{
++	int error = 0;
++
++	if (port == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&s5b_qrtr_mtx);
++	if (!port->active || port->closing) {
++		error = EBADF;
++	} else {
++		unsigned f;
++
++		for (f = 0u; f < S5B_QFILTERS; f++) {
++			if (!port->filter[f].valid) {
++				port->filter[f].valid = true;
++				port->filter[f].service = service;
++				port->filter[f].version = version;
++				port->filter[f].instance = instance;
++				break;
++			}
++		}
++		if (f == S5B_QFILTERS) {
++			error = ENOSPC;
++		} else {
++			/* the servers that are there already, once */
++			for (unsigned i = 0u; i < S5B_RSERVERS; i++) {
++				const struct s5b_rem_server *r = &s5b_rem_servers[i];
++
++				if (r->valid && r->service == service && (version == 0u || r->version == version) &&
++				    (instance == 0u || r->instance == instance)) {
++					struct s5b_qevent ev = {
++						.is_rx = false, .arrived = true, .slot = port->slot, .local_port = port->local_port,
++						.service = r->service, .version = r->version, .instance = r->instance,
++						.node = r->node, .port = r->port,
++					};
++					(void)s5b_qev_push(&ev);
++				}
++			}
++		}
++	}
++	lck_mtx_unlock(&s5b_qrtr_mtx);
++	s5b_qrtr_poke();
++	return error;
++}
++
++static void
++poplar_qrtr_close(struct hakios_qrtr_port *port)
++{
++	if (port == NULL) {
++		return;
++	}
++	lck_mtx_lock(&s5b_qrtr_mtx);
++	port->closing = true;
++	/* no callback after this returns: wait out one that is running (unless it is us, in a callback) */
++	while (s5b_qcb_slot == (int)port->slot && current_thread() != s5b_qrtr_th) {
++		(void)lck_mtx_sleep(&s5b_qrtr_mtx, LCK_SLEEP_DEFAULT, (event_t)&s5b_qcb_slot, THREAD_UNINT);
++	}
++	/* queued events of this port are dropped by the thread: its local port is no longer active */
++	port->active = false;
++	port->closing = false;
++	(void)s5b_ipcrtr_send_ctrl(s5b.mpss_node_id, QRTR_TYPE_DEL_CLIENT, QRTR_NODE_APPS, port->local_port, 0u, 0u);
++	port->local_port = 0u;
++	lck_mtx_unlock(&s5b_qrtr_mtx);
++	s5b_qrtr_poke();
++}
++
++static const struct hakios_qrtr_ops poplar_qrtr_ops = {
++	.open = poplar_qrtr_open,
++	.send = poplar_qrtr_send,
++	.lookup = poplar_qrtr_lookup,
++	.close = poplar_qrtr_close,
++};
++
++static void
++s5b_qrtr_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		uint32_t seen = s5b_qrtr_rx_seen;
++		bool busy = false;
++		struct s5b_qevent ev;
++
++		lck_mtx_lock(&s5b_qrtr_mtx);
++		s5b_pump_all();
++		while (s5b_qev_pop(&ev)) {
++			struct hakios_qrtr_port *p = &s5b_qports[ev.slot];
++			hakios_qrtr_receive_t receive = p->receive;
++			hakios_qrtr_server_t server = p->server;
++			void *context = p->context;
++			bool valid = p->active && !p->closing && p->local_port == ev.local_port;
++
++			busy = true;
++			if (valid) {
++				s5b_qcb_slot = (int)ev.slot;
++			}
++			lck_mtx_unlock(&s5b_qrtr_mtx);
++			if (valid) {
++				if (ev.is_rx) {
++					if (receive != NULL) {
++						receive(context, ev.node, ev.port, ev.data, ev.len);
++					}
++				} else if (server != NULL) {
++					server(context, ev.arrived, ev.service, ev.version, ev.instance, ev.node, ev.port);
++				}
++			}
++			if (ev.data != NULL) {
++				kfree_data(ev.data, ev.len ? ev.len : 1u);
++			}
++			lck_mtx_lock(&s5b_qrtr_mtx);
++			if (valid) {
++				s5b_qcb_slot = -1;
++				thread_wakeup((event_t)&s5b_qcb_slot);
++			}
++		}
++		for (unsigned ti = 0u; ti < TFTP_MAX_SESS; ti++) {
++			if (s5b.tftp[ti].active) {
++				busy = true;
++				break;
++			}
++		}
++		lck_mtx_unlock(&s5b_qrtr_mtx);
++		if (busy || seen != s5b_qrtr_rx_seen) {
++			delay(100);
++		} else {
++			(void)assert_wait_timeout((event_t)&s5b_qrtr_wakeup, THREAD_UNINT, 1, NSEC_PER_MSEC);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++static void
++s5b_qrtr_start_thread(void)
++{
++	if (s5b_qrtr_th != THREAD_NULL) {
++		return;
++	}
++	s5b_qrtr_threaded = true;
++	if (kernel_thread_start(s5b_qrtr_thread, NULL, &s5b_qrtr_th) != KERN_SUCCESS) {
++		s5b_qrtr_th = THREAD_NULL;
++		s5b_qrtr_threaded = false;
++		printf("WIFI PROBE: [d9w] could not start the poplar-mpss-qrtr thread\n");
++		return;
++	}
++	thread_set_thread_name(s5b_qrtr_th, "poplar-mpss-qrtr");
++	printf("WIFI PROBE: [d9w] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
++}
++
++/* ---- d9w: the radio's own MAC address. Never printed: only where it came from. ---------------------- */
++
++static uint8_t s_poplar_wlan_mac[6] = { 0x02u, 0x50u, 0x4fu, 0x50u, 0x4cu, 0x30u };
++static bool s_poplar_wlan_mac_valid;
++
++static bool
++s5b_mac_ok(const uint8_t *m)
++{
++	return !(m[0] & 1u) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0u;
++}
++
++static bool
++s5b_parse_mac_text(const char *t, uint8_t *mac)
++{
++	unsigned n = 0u, digits = 0u, v = 0u;
++
++	for (const char *c = t;; c++) {
++		int d = -1;
++
++		if (*c >= '0' && *c <= '9') {
++			d = *c - '0';
++		} else if (*c >= 'a' && *c <= 'f') {
++			d = *c - 'a' + 10;
++		} else if (*c >= 'A' && *c <= 'F') {
++			d = *c - 'A' + 10;
++		}
++		if (d >= 0) {
++			if (++digits > 2u) {
++				return false;
++			}
++			v = v * 16u + (unsigned)d;
++			continue;
++		}
++		if (digits == 0u || n >= 6u) {
++			return false;
++		}
++		mac[n++] = (uint8_t)v;
++		digits = 0u;
++		v = 0u;
++		if (*c == '\0') {
++			break;
++		}
++		if (*c != ':') {
++			return false;
++		}
++	}
++	return n == 6u;
++}
++
++/* QMI DMS GET_MAC_ADDRESS (0x005c), device 0 = WLAN: MPSS holds the phone's own address. */
++static bool
++s5b_dms_query_mac(uint8_t *mac)
++{
++	static const uint8_t req[7] = { 0x01u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
++	uint16_t txn = (uint16_t)(++s5b.next_qmi_txn);
++	bool ok = false;
++
++	if (!s5b.dms_up) {
++		return false;
++	}
++	if (txn == 0u) {
++		txn = (uint16_t)(++s5b.next_qmi_txn);
++	}
++	s5b.qmi_resp_ready = false;
++	(void)s5b_qmi_send_sdu(QMI_MSG_REQUEST, txn, QMI_DMS_GET_MAC_ADDRESS_REQ, QRTR_LOCAL_PORT_DMS_CLNT,
++	    s5b.dms_node, s5b.dms_port, req, sizeof(req));
++	for (unsigned ms = 0u; ms < 1500u && !s5b.qmi_resp_ready; ms++) {
++		s5b_pump_all();
++		delay(1000);
++	}
++	if (s5b.qmi_resp_ready && s5b.qmi_resp_msg == QMI_DMS_GET_MAC_ADDRESS_REQ && s5b.qmi_resp_txn == txn) {
++		uint16_t rl = 0u, ml = 0u;
++		const uint8_t *rv = s5b_qmi_find_tlv(s_5b_qmi_resp_buf, s5b.qmi_resp_len, 0x02u, &rl);
++		const uint8_t *mv = s5b_qmi_find_tlv(s_5b_qmi_resp_buf, s5b.qmi_resp_len, 0x10u, &ml);
++
++		if (rv != NULL && rl >= 4u && s5b_rd_le16(rv) == 0u && s5b_rd_le16(rv + 2) == 0u &&
++		    mv != NULL && ml >= 7u && mv[0] == 6u && s5b_mac_ok(mv + 1)) {
++			memcpy(mac, mv + 1, 6u);
++			ok = true;
++		}
++	}
++	memset(s_5b_qmi_resp_buf, 0, sizeof(s_5b_qmi_resp_buf));
++	s5b.qmi_resp_ready = false;
++	s5b.qmi_resp_len = 0u;
++	(void)s5b_ipcrtr_send_ctrl(s5b.mpss_node_id, QRTR_TYPE_DEL_CLIENT, QRTR_NODE_APPS, QRTR_LOCAL_PORT_DMS_CLNT, 0u, 0u);
++	return ok;
++}
++
++/* Sets s_poplar_wlan_mac; returns where it came from. */
++static const char *
++s5b_wlan_mac_resolve(void)
++{
++	const char *src = "fallback";
++	DTEntry chosen = NULL;
++	void const *mprop = NULL;
++	unsigned int mlen = 0;
++	char text[32];
++	uint8_t bytes[6];
++
++	/* 1. wifi_mac= boot-arg, 2. MPSS's QMI DMS (the phone's own address), 3. /chosen (synthetic), 4. fixed */
++	if (PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) && s5b_parse_mac_text(text, bytes) && s5b_mac_ok(bytes)) {
++		memcpy(s_poplar_wlan_mac, bytes, 6u);
++		src = "boot-arg";
++	} else if (s5b_dms_query_mac(bytes)) {
++		memcpy(s_poplar_wlan_mac, bytes, 6u);
++		src = "dms";
++	} else if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "mac-address-wifi0", &mprop, &mlen) == kSuccess &&
++	    mlen == 6u && s5b_mac_ok((const uint8_t *)mprop)) {
++		memcpy(s_poplar_wlan_mac, mprop, 6u);
++		src = "dt";
++	}
++	memset(bytes, 0, sizeof(bytes));
++	memset(text, 0, sizeof(text));
++	s_poplar_wlan_mac_valid = true;
++	return src;
++}
++
 +static void
 +s5b_ipcrtr_rx_packet(const uint8_t *pkt, uint32_t len)
 +{
++	s5b_qrtr_rx_seen++;
 +	if (len < 32u) {
 +		printf("WIFI PROBE: [5B.3] IPCRTR packet too short: len=%u\n", len);
 +		return;
@@ -9041,7 +9583,7 @@ new file mode 100644
 +		if (!sent) {
 +			s5b.qrtr_resume_failures++;
 +		}
-+		printf("WIFI PROBE: [5B.3] QRTR confirm_rx=%u data %u:%x -> %u:%x; RESUME_TX %u:%x -> %u:%x %s\n",
++		if (!s5b_qrtr_threaded) printf("WIFI PROBE: [5B.3] QRTR confirm_rx=%u data %u:%x -> %u:%x; RESUME_TX %u:%x -> %u:%x %s\n",
 +		    confirm_rx, src_node, src_port, dst_node, dst_port, QRTR_NODE_APPS,
 +		    tx_src_port, src_node, tx_dst_port, sent ? "sent" : "failed");
 +	}
@@ -9091,8 +9633,16 @@ new file mode 100644
 +			if (svc == QRTR_SVC_DIAG && snode == s5b.mpss_node_id && inst == 1u) {
 +				mpss_mark("DIAG-MODEM-CMD", s5b_rmtfs_ticks());
 +			}
-+			printf("WIFI PROBE: [5B.3]   NEW_SERVER: svc=0x%04x ver=%u inst=%u node=%u port=%u\n",
-+			    svc, inst & 0xffu, inst >> 8, snode, sport);
++			if (!s5b_qrtr_threaded) {
++				printf("WIFI PROBE: [5B.3]   NEW_SERVER: svc=0x%04x ver=%u inst=%u node=%u port=%u\n",
++				    svc, inst & 0xffu, inst >> 8, snode, sport);
++			}
++			s5b_rem_server_update(true, svc, inst, snode, sport);
++			if (svc == QRTR_SVC_DMS && !s5b.dms_up) {
++				s5b.dms_up   = true;
++				s5b.dms_node = snode;
++				s5b.dms_port = sport;
++			}
 +			if (svc == QRTR_SVC_SERVREG_NOTIF) {
 +				s5b.servreg_notif_up   = true;
 +				s5b.servreg_notif_node = snode;
@@ -9118,6 +9668,9 @@ new file mode 100644
 +				s5b.ssctl_inst = inst >> 8;
 +				printf("WIFI PROBE: [5B.3] SSCTL modem and wcnss startup events suppressed\n");
 +			}
++		} else if (cmd == QRTR_TYPE_DEL_SERVER && size >= 20u) {
++			s5b_rem_server_update(false, s5b_rd_le32(body + 4), s5b_rd_le32(body + 8),
++			    s5b_rd_le32(body + 12), s5b_rd_le32(body + 16));
 +		} else if (cmd == QRTR_TYPE_NEW_LOOKUP && size >= 12u) {
 +			s5b.qrtr_lookup_count++;
 +			if (!s5b.hello_sent) {
@@ -9187,7 +9740,10 @@ new file mode 100644
 +				mpss_mark("EFS-bulk-DEL_CLIENT", efs_trace.client_close);
 +			}
 +			if (cnode != QRTR_NODE_APPS) {
-+				printf("WIFI PROBE: [5B.3] IPCRTR DEL_CLIENT %u:%u\n", cnode, cport);
++				s5b_rem_server_drop_client(cnode, cport);
++				if (!s5b_qrtr_threaded) {
++					printf("WIFI PROBE: [5B.3] IPCRTR DEL_CLIENT %u:%u\n", cnode, cport);
++				}
 +			}
 +			for (unsigned ti = 0u; ti < TFTP_MAX_SESS; ti++) {
 +				if (s5b.tftp[ti].active && s5b.tftp[ti].peer_node == cnode &&
@@ -9195,7 +9751,7 @@ new file mode 100644
 +					s5b.tftp[ti].active = false;
 +				}
 +			}
-+		} else {
++		} else if (!s5b_qrtr_threaded) {
 +			printf("WIFI PROBE: [5B.3] IPCRTR CTRL cmd=%u type=%u src=%u:%u dst=%u:%u sz=%u\n",
 +			    cmd, type, src_node, src_port, dst_node, dst_port, size);
 +		}
@@ -9240,6 +9796,11 @@ new file mode 100644
 +	    dst_port == QRTR_LOCAL_PORT_TFTP_1 ||
 +	    (dst_port >= QRTR_LOCAL_PORT_TFTP_SESS0 && dst_port < QRTR_LOCAL_PORT_TFTP_SESS0 + TFTP_MAX_SESS)) {
 +		s5b_handle_tftp_pkt(dst_port, src_node, src_port, body, size);
++		return;
++	}
++
++	/* d9w: datagrams for ath10k's QMI ports (local port >= 64) go to the transport's queue */
++	if (s5b_ext_qrtr_rx(dst_port, src_node, src_port, body, size)) {
 +		return;
 +	}
 +
@@ -9320,6 +9881,15 @@ new file mode 100644
 +	} else if (dst_port == QRTR_LOCAL_PORT_SONY_SSM) {
 +		if (qtype == QMI_MSG_REQUEST) {
 +			s5b_handle_sony_ssm_qmi(src_node, src_port, qtxn, qmsg, qsdu, qlen);
++		}
++	} else if (dst_port == QRTR_LOCAL_PORT_DMS_CLNT) {
++		/* No dump: the response carries the factory WLAN MAC address. */
++		if (qtype == QMI_MSG_RESPONSE && qlen <= sizeof(s_5b_qmi_resp_buf)) {
++			memcpy(s_5b_qmi_resp_buf, qsdu, qlen);
++			s5b.qmi_resp_txn = qtxn;
++			s5b.qmi_resp_msg = qmsg;
++			s5b.qmi_resp_len = qlen;
++			s5b.qmi_resp_ready = true;
 +		}
 +	} else if (dst_port == QRTR_LOCAL_PORT_WLFW_CLNT) {
 +		s5b_handle_wlfw_qmi(qtype, qtxn, qmsg, qsdu, qlen);
@@ -10067,9 +10637,162 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9v] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9w] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
++}
++
++/* ---- d9w: what wifi/xnu/bsd/dev/poplar_lx.c asks of the platform (the radio's files, memory, address, options) ---- */
++
++bool hakios_wifi_dsp_is_up(void);
++bool hakios_wifi_icnss_ready(void);
++const uint8_t *hakios_wifi_driver_file(const char *name, uint64_t *size);
++bool hakios_wifi_radio_address(uint8_t *address);
++bool hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
++bool hakios_wifi_radio_msi(unsigned long long *address, uint32_t *data, uint32_t *first_spi);
++unsigned hakios_wifi_option(const char *name);
++bool hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
++
++/*
++ * ath10k/WCN3990/hw1.0/firmware-5.bin as upstream (linux-firmware) ships it: 60 bytes, only the
++ * metadata of a firmware that is already running on MPSS's wlan_pd (wlanmdsp.mbn).
++ */
++static const uint8_t s_wcn3990_fw5_bin[60] = {
++	0x51, 0x43, 0x41, 0x2d, 0x41, 0x54, 0x48, 0x31, 0x30, 0x4b, 0x00, 0x77,
++	0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xa4, 0xe4, 0xbe, 0x5b,
++	0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x40, 0x00, 0x0c, 0x77,
++	0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0x06, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++};
++
++bool
++hakios_wifi_dsp_is_up(void)
++{
++	return s5b.wlfw_fw_ready && !s5b.mpss_err_fatal_dumped;
++}
++
++bool
++hakios_wifi_icnss_ready(void)
++{
++	return s5b.wlfw_fw_ready && !s5b.mpss_err_fatal_dumped;
++}
++
++const uint8_t *
++hakios_wifi_driver_file(const char *name, uint64_t *size)
++{
++	if (strcmp(name, "ath10k/WCN3990/hw1.0/firmware-5.bin") == 0) {
++		*size = sizeof(s_wcn3990_fw5_bin);
++		return s_wcn3990_fw5_bin;
++	}
++	return NULL;
++}
++
++bool
++hakios_wifi_radio_address(uint8_t *address)
++{
++	if (!s_poplar_wlan_mac_valid) {
++		return false;
++	}
++	memcpy(address, s_poplar_wlan_mac, 6u);
++	return true;
++}
++
++/* ANOC2 (SIDs 0x1900/0x1901) is an identity bypass: the radio's address is the physical address */
++bool
++hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address)
++{
++	if (size == 0u || physical + size > 0x100000000ULL) {
++		return false;
++	}
++	*address = physical;
++	return true;
++}
++
++bool
++hakios_wifi_radio_msi(__unused unsigned long long *address, __unused uint32_t *data, __unused uint32_t *first_spi)
++{
++	return false;
++}
++
++unsigned
++hakios_wifi_option(const char *name)
++{
++	static const struct {
++		const char *name;
++		unsigned value;
++	} stands_for[] = {
++		{ "wifi_keep", 1u }, { "wifi_ba", 1u }, { "wifi_wide", 1u },
++	};
++	int value = 0;
++
++	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
++		return (unsigned)value;
++	}
++	for (unsigned i = 0u; i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
++		if (strcmp(name, stands_for[i].name) == 0) {
++			return stands_for[i].value;
++		}
++	}
++	return 0u;
++}
++
++/* wifi_ssid= / wifi_pass= boot-args: a network to join at start. Never logged. */
++bool
++hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length)
++{
++	char ssid[33], pass[65];
++	unsigned n, p;
++
++	memset(ssid, 0, sizeof(ssid));
++	memset(pass, 0, sizeof(pass));
++	if (!PE_parse_boot_arg_str("wifi_ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
++		return false;
++	}
++	(void)PE_parse_boot_arg_str("wifi_pass", pass, sizeof(pass));
++	n = (unsigned)sweet_str_len(ssid);
++	p = (unsigned)sweet_str_len(pass);
++	if (n > 32u || p > 64u) {
++		return false;
++	}
++	memcpy(name, ssid, n);
++	*name_length = n;
++	memcpy(passphrase, pass, p);
++	*passphrase_length = p;
++	memset(pass, 0, sizeof(pass));
++	return true;
++}
++
++static void
++s5b_ath10k_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	int err = hakios_lx_start();
++
++	printf("WIFI PROBE: [d9w] ath10k lx_start() -> %d\n", err);
++	thread_terminate(current_thread());
++}
++
++static void
++s5b_ath10k_launch(void)
++{
++	int wlan_ath10k = 1;
++	thread_t th = THREAD_NULL;
++
++	(void)PE_parse_boot_argn("wlan_ath10k", &wlan_ath10k, sizeof(wlan_ath10k));
++	if (wlan_ath10k <= 0) {
++		printf("WIFI PROBE: [d9w] wlan_ath10k=%d: ath10k and en0 are not started\n", wlan_ath10k);
++		return;
++	}
++	hakios_qmi_set_transport(&poplar_qrtr_ops);
++	MiniIONetworkStackStart();
++	hakios_net_init();
++	hakios_lx_net_early();          /* en0 and the registry entries exist before launchd asks for them */
++	if (kernel_thread_start(s5b_ath10k_thread, NULL, &th) != KERN_SUCCESS) {
++		printf("WIFI PROBE: [d9w] could not start the poplar-ath10k-init thread\n");
++		return;
++	}
++	thread_set_thread_name(th, "poplar-ath10k-init");
++	thread_deallocate(th);
++	printf("WIFI PROBE: [d9w] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
 +}
 +
 +static void
@@ -10401,21 +11124,14 @@ new file mode 100644
 +	}
 +	if (!s5b.wlfw_fw_ready) {
 +		if (s5b_wlfw_download_bdf(board_id)) {
-+			uint8_t mac[6] = { 0x02u, 0x50u, 0x4fu, 0x50u, 0x4cu, 0x30u };
-+			DTEntry chosen = NULL;
-+			void const *mprop = NULL;
-+			unsigned int mlen = 0;
-+			if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
-+			    SecureDTGetProperty(chosen, "mac-address-wifi0", &mprop, &mlen) == kSuccess &&
-+			    mlen == 6u) {
-+				memcpy(mac, mprop, 6u);
-+			}
++			const char *mac_src = s5b_wlan_mac_resolve();   /* the address itself is never printed */
 +			uint8_t mac_sdu[12];
-+			uint32_t msl = s5b_qmi_put_tlv(mac_sdu, 0u, 0x10u, 6u, mac);
++			uint32_t msl = s5b_qmi_put_tlv(mac_sdu, 0u, 0x10u, 6u, s_poplar_wlan_mac);
 +			uint16_t mres = 0u, merr = 0u;
 +			bool mok = s5b_wlfw_qmi_sync(WLFW_MAC_ADDR_REQ, mac_sdu, (uint16_t)msl, &mres, &merr);
-+			printf("WIFI PROBE: [5B.4] 5a. MAC_ADDR (0x0033) %02x:%02x:%02x:%02x:%02x:%02x: ok=%d res=%u err=%u\n",
-+			    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mok ? 1 : 0, mres, merr);
++			printf("WIFI PROBE: [5B.4] 5a. MAC_ADDR (0x0033) source=%s: ok=%d res=%u err=%u\n",
++			    mac_src, mok ? 1 : 0, mres, merr);
++			memset(mac_sdu, 0, sizeof(mac_sdu));
 +
 +			uint8_t cal_sdu[8];
 +			uint8_t meta_cnt = 0u;
@@ -10433,6 +11149,22 @@ new file mode 100644
 +	}
 +
 +	printf("WIFI PROBE: [5B] Stage 5B complete (wlfw_fw_ready=%d).\n\n", s5b.wlfw_fw_ready ? 1 : 0);
++
++	/* d9w Stage 5B.5: hand the link to the QRTR thread and start ath10k (wlan_ath10k=0 turns the driver off) */
++	if (s5b.wlfw_fw_ready) {
++		if (!s_poplar_wlan_mac_valid) {
++			(void)s5b_wlan_mac_resolve();
++		}
++		/* the bootstrap client (1:32) is done: the driver's QMI handle registers itself again */
++		(void)s5b_ipcrtr_send_ctrl(s5b.mpss_node_id, QRTR_TYPE_DEL_CLIENT, QRTR_NODE_APPS,
++		    QRTR_LOCAL_PORT_WLFW_CLNT, 0u, 0u);
++		for (unsigned ms = 0u; ms < 20u; ms++) {
++			s5b_pump_all();
++			delay(1000);
++		}
++		s5b_qrtr_start_thread();
++		s5b_ath10k_launch();
++	}
 +}
 +
 +void

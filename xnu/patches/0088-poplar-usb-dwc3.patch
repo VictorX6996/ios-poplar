@@ -16,10 +16,10 @@ index 5fdbc8e..2bdf29e 100644
  	return 0;
  }
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index 9c42e45..4b01314 100644
+index 9c42e45..9f76ac9 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -1,14 +1,21 @@
+@@ -1,14 +1,25 @@
  /*
 - * SWEET: USB bring-up, step 1 - read-only state probe.
 + * POPLAR (Sony Xperia XZ1 / MSM8998): Synopsys DWC3 USB 2.0 High-Speed
@@ -36,21 +36,25 @@ index 9c42e45..4b01314 100644
 - * DWC3 / PHY register blocks only when the GCC status registers say their
 - * power domain and clocks are on (an access to a gated block would hang).
 + * Hardware map (poplar live.dtb, msm8998.dtsi, msm-clocks-hwio-8998.h):
-+ *   GCC      0x00100000 (size 0xb0000), gdsc_usb30 0x0f004
++ *   GCC      0x00100000 (size 0xb0000), gdsc_usb30 0x0f004, USB_30_BCR 0x0f000
 + *   DWC3     0x0a800000 (size 0x0cd00), QSCRATCH 0x0a8f8800
-+ *   QUSB2    0x0c012000 (left calibrated as XBL fastboot configured it)
++ *   QUSB2    0x0c012000 (qcom,qusb2phy-v2), AHB2PHY 0x0c016000
++ *   TCSR     0x01fcb24c (tcsr_clamp_dig_n_1p8), QFPROM 0x00784238 (efuse)
 + *   SMMU     none (direct physical DMA with explicit flush_dcache64)
 + *
 + * Boot-args:
 + *   sweetusb=0      disable probe and gadget completely
-+ *   sweetusb=1      read-only GCC + DWC3 state probe only
++ *   sweetusb=1      read-only GCC + PHY + DWC3 state probe only
 + *   sweetusb=2      (default) probe + start USB Ethernet gadget (ue0)
 + *   sweetusb_ecm=1  expose legacy CDC-ECM instead of default CDC-NCM 1.0
++ *   sweetusb_rpm=0  skip RPM LDO/XO votes for QUSB2 PHY
++ *   sweetusb_bcr=0  skip GCC_USB_30_BCR block reset
++ *   sweetusb_phy=0  skip QUSB2 v2 PHY re-init
 + *   sweetusblog=0   disable UDP live console log streamer to 192.168.7.1:5140
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
-@@ -33,34 +40,40 @@
+@@ -33,34 +44,80 @@
  #include <net/kpi_interface.h>
  #include <net/kpi_protocol.h>
  #include <netinet/in.h>
@@ -59,19 +63,41 @@ index 9c42e45..4b01314 100644
 +#include <sys/kern_event.h>
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
- void sweet_usb_probe(void);
- static void sweet_usb_gadget_start(vm_offset_t dwc);
+-void sweet_usb_probe(void);
+-static void sweet_usb_gadget_start(vm_offset_t dwc);
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
++extern bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
++void sweet_usb_probe(void);
++static void sweet_usb_phy_probe(vm_offset_t gcc);
++static void sweet_usb_gadget_start(vm_offset_t gcc, vm_offset_t dwc);
++
++#define GCC_PA                  0x00100000u
++#define GCC_SIZE                0x000b0000u
++#define GCC_USB_30_BCR          0x0f000u
++#define GCC_USB30_GDSCR         0x0f004u        /* bit 31: PWR_ON, bit 0: SW_COLLAPSE */
++#define GCC_USB30_MASTER_CBCR   0x0f008u
++#define GCC_USB30_SLEEP_CBCR    0x0f00cu
++#define GCC_USB30_MOCK_UTMI_CBCR 0x0f010u
++#define GCC_CFG_NOC_USB3_AXI_CBCR 0x05018u
++#define GCC_QUSB2PHY_PRIM_BCR   0x12000u
++#define GCC_USB3_PHY_AUX_CBCR   0x50000u
++#define GCC_USB3_PHY_PIPE_CBCR  0x50004u
++#define GCC_USB3_PHY_BCR        0x50020u
++#define GCC_USB3PHY_PHY_BCR     0x50024u
++#define GCC_AGGRE1_USB3_AXI_CBCR 0x82024u
++#define GCC_USB3_CLKREF_EN      0x88008u
++#define GCC_RX1_USB2_CLKREF_EN  0x88014u
  
 -#define GCC_PA                  0x00100000
 -#define GCC_SIZE                0x00090000
 -#define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
-+#define GCC_PA                  0x00100000u
-+#define GCC_SIZE                0x000b0000u
-+#define GCC_USB30_GDSCR         0x0f004u        /* bit 31: PWR_ON, bit 0: SW_COLLAPSE */
 +#define GDSCR_PWR_ON            (1u << 31)
 +#define GDSCR_SW_COLLAPSE       (1u << 0)
  #define CBCR_CLK_OFF            (1u << 31)
++#define CBCR_RETAIN_MEM         (1u << 14)      /* clock-local2.c CLKFLAG_RETAIN_MEM */
++#define CBCR_RETAIN_PERIPH      (1u << 13)      /* clock-local2.c CLKFLAG_RETAIN_PERIPH */
++#define CBCR_PERIPH_OFF         (1u << 12)      /* clock-local2.c CLKFLAG_PERIPH_OFF_SET */
 +#define CBCR_HW_CTL             (1u << 1)
 +#define CBCR_CLK_EN             (1u << 0)
  
@@ -87,13 +113,13 @@ index 9c42e45..4b01314 100644
 -	{ "aggre-axi", 0x8201c },
 -	{ "ahb2phy", 0x6a004 },
 -	{ "clkref", 0x8c010 },
-+	{ "master",      0x0f008u, true  },     /* GCC_USB30_MASTER_CBCR */
-+	{ "sleep",       0x0f00cu, true  },     /* GCC_USB30_SLEEP_CBCR */
-+	{ "utmi",        0x0f010u, true  },     /* GCC_USB30_MOCK_UTMI_CBCR */
-+	{ "cfg-noc-axi", 0x05018u, true  },     /* GCC_CFG_NOC_USB3_AXI_CBCR */
-+	{ "aggre1-axi",  0x82024u, true  },     /* GCC_AGGRE1_USB3_AXI_CBCR */
-+	{ "phy-aux",     0x50000u, false },     /* GCC_USB3_PHY_AUX_CBCR */
-+	{ "usb2-clkref", 0x88014u, false },     /* GCC_RX1_USB2_CLKREF_EN */
++	{ "master",      GCC_USB30_MASTER_CBCR,     true  },
++	{ "sleep",       GCC_USB30_SLEEP_CBCR,      true  },
++	{ "utmi",        GCC_USB30_MOCK_UTMI_CBCR,  true  },
++	{ "cfg-noc-axi", GCC_CFG_NOC_USB3_AXI_CBCR, true  },
++	{ "aggre1-axi",  GCC_AGGRE1_USB3_AXI_CBCR,  true  },
++	{ "phy-aux",     GCC_USB3_PHY_AUX_CBCR,     false },
++	{ "usb2-clkref", GCC_RX1_USB2_CLKREF_EN,    false },
  };
  
 -#define DWC3_PA                 0x0a600000
@@ -102,10 +128,30 @@ index 9c42e45..4b01314 100644
 -#define QUSB2_SIZE              0x00000400
 +#define DWC3_PA                 0x0a800000u
 +#define DWC3_SIZE               0x0000d000u
++#define AHB2PHY_PA              0x0c016000u
++#define AHB2PHY_SIZE            0x00000400u
++#define PERIPH_SS_AHB2PHY_TOP_CFG 0x10u
++#define ONE_READ_WRITE_WAIT     0x11u
++
++#define QUSB2_PA                0x0c012000u
++#define QUSB2_SIZE              0x00000300u
++#define TCSR_CLAMP_DIG_N_1P8_PA 0x01fcb24cu
++#define QUSB2_EFUSE_PA          0x00784238u
++#define QUSB2PHY_PLL_ANALOG_CONTROLS_ONE 0x000u
++#define QUSB2PHY_PLL_ANALOG_CONTROLS_TWO 0x004u
++#define QUSB2PHY_PLL_COMMON_STATUS_ONE   0x1a0u
++#define   QUSB2_CORE_READY_STATUS        (1u << 0)
++#define QUSB2PHY_PWR_CTRL1      0x210u
++#define   PWR_CTRL1_POWR_DOWN   (1u << 0)
++#define QUSB2PHY_INTR_CTRL      0x22cu
++#define QUSB2PHY_PORT_TUNE1     0x23cu
++#define QUSB2PHY_PORT_TUNE2     0x240u
++#define QUSB2PHY_PORT_TUNE3     0x244u
++#define QUSB2PHY_PORT_TUNE4     0x248u
  
  static uint32_t
  usb_rd(vm_offset_t base, uint32_t off)
-@@ -70,16 +83,31 @@ usb_rd(vm_offset_t base, uint32_t off)
+@@ -70,16 +127,31 @@ usb_rd(vm_offset_t base, uint32_t off)
  	return v;
  }
  
@@ -140,14 +186,14 @@ index 9c42e45..4b01314 100644
  		return;
  	}
  	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
-@@ -87,15 +115,37 @@ sweet_usb_probe(void)
+@@ -87,26 +159,66 @@ sweet_usb_probe(void)
  		printf("SWEET USB: GCC map failed\n");
  		return;
  	}
 -	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
 -	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
 +	gdscr = usb_rd(gcc, GCC_USB30_GDSCR);
-+	printf("SWEET USB: [d11a] GDSC usb30 0x%08x (%s)\n", gdscr, (gdscr & GDSCR_PWR_ON) ? "on" : "off");
++	printf("SWEET USB: [d11b] GDSC usb30 0x%08x (%s)\n", gdscr, (gdscr & GDSCR_PWR_ON) ? "on" : "off");
  	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
  		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
 -		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
@@ -155,7 +201,13 @@ index 9c42e45..4b01314 100644
 +		const char *st = !(cbcr[i] & CBCR_CLK_OFF) ? "on" :
 +		    ((cbcr[i] & CBCR_HW_CTL) ? "hw-ctl" : "off");
 +		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i], st);
-+	}
+ 	}
+-	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++	printf("SWEET USB: BCR usb30 0x%08x qusb2 0x%08x usb3phy 0x%08x/%08x pipe 0x%08x usb3ref 0x%08x\n",
++	    usb_rd(gcc, GCC_USB_30_BCR), usb_rd(gcc, GCC_QUSB2PHY_PRIM_BCR),
++	    usb_rd(gcc, GCC_USB3_PHY_BCR), usb_rd(gcc, GCC_USB3PHY_PHY_BCR),
++	    usb_rd(gcc, GCC_USB3_PHY_PIPE_CBCR), usb_rd(gcc, GCC_USB3_CLKREF_EN));
 +	if (enabled >= 2) {
 +		if (!(gdscr & GDSCR_PWR_ON)) {
 +			usb_wr(gcc, GCC_USB30_GDSCR, gdscr & ~GDSCR_SW_COLLAPSE);
@@ -169,22 +221,35 @@ index 9c42e45..4b01314 100644
 +			if (!usb_cbcr[i].required || usb_clk_ready(cbcr[i])) {
 +				continue;
 +			}
-+			usb_wr(gcc, usb_cbcr[i].off, cbcr[i] | CBCR_CLK_EN);
++			uint32_t v = cbcr[i] | CBCR_CLK_EN;
++			if (usb_cbcr[i].off == GCC_USB30_MASTER_CBCR) {
++				v = (v & ~CBCR_PERIPH_OFF) | CBCR_RETAIN_MEM | CBCR_RETAIN_PERIPH;
++			}
++			usb_wr(gcc, usb_cbcr[i].off, v);
 +			for (unsigned us = 0; us < 1000 && !usb_clk_ready(cbcr[i] = usb_rd(gcc, usb_cbcr[i].off)); us++) {
 +				delay(1);
 +			}
 +			printf("SWEET USB: clk %-12s wake -> 0x%08x\n", usb_cbcr[i].name, cbcr[i]);
 +		}
- 	}
--	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
--	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++		if ((cbcr[0] & (CBCR_RETAIN_MEM | CBCR_RETAIN_PERIPH)) != (CBCR_RETAIN_MEM | CBCR_RETAIN_PERIPH) ||
++		    (cbcr[0] & CBCR_PERIPH_OFF)) {
++			uint32_t m = (cbcr[0] & ~CBCR_PERIPH_OFF) | CBCR_RETAIN_MEM | CBCR_RETAIN_PERIPH | CBCR_CLK_EN;
++			usb_wr(gcc, GCC_USB30_MASTER_CBCR, m);
++			delay(5);
++			cbcr[0] = usb_rd(gcc, GCC_USB30_MASTER_CBCR);
++			printf("SWEET USB: clk master       retain -> 0x%08x\n", cbcr[0]);
++		}
++	}
 +	/* DWC3 registers and DMA need GDSC, master, cfg-noc-axi, and aggre1-axi. */
 +	clocks_on = (gdscr & GDSCR_PWR_ON) && usb_clk_ready(cbcr[0]) &&
 +	    usb_clk_ready(cbcr[3]) && usb_clk_ready(cbcr[4]);
  	if (!clocks_on) {
  		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
  		return;
-@@ -105,8 +155,9 @@ sweet_usb_probe(void)
+ 	}
++	sweet_usb_phy_probe(gcc);
+ 	vm_offset_t dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
+ 	if (dwc == 0) {
  		printf("SWEET USB: DWC3 map failed\n");
  		return;
  	}
@@ -196,14 +261,17 @@ index 9c42e45..4b01314 100644
  	printf("SWEET USB: DWC3 DCFG 0x%08x DCTL 0x%08x DEVTEN 0x%08x DSTS 0x%08x DALEPENA 0x%08x\n",
  	    usb_rd(dwc, 0xc700), usb_rd(dwc, 0xc704), usb_rd(dwc, 0xc708), usb_rd(dwc, 0xc70c),
  	    usb_rd(dwc, 0xc720));
-@@ -116,125 +167,168 @@ sweet_usb_probe(void)
+@@ -114,127 +226,192 @@ sweet_usb_probe(void)
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
  	if (enabled >= 2) {
- 		sweet_usb_gadget_start(dwc);
- 	}
+-		sweet_usb_gadget_start(dwc);
+-	}
 -	if (cbcr[5] & CBCR_CLK_OFF) {
 -		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
 -		return;
--	}
++		sweet_usb_gadget_start(gcc, dwc);
+ 	}
 -	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
 -	if (phy == 0) {
 -		return;
@@ -252,15 +320,30 @@ index 9c42e45..4b01314 100644
 -#define QSCRATCH_PA             0x0a6f8800
 -#define QSCRATCH_HS_PHY_CTRL    0x10
 +#define GCTL            0xc110u
-+#define GCTL_PRTCAP_MASK (3u << 12)
-+#define GCTL_PRTCAP_DEV  (2u << 12)
++#define GCTL_DSBLCLKGTNG     (1u << 0)
++#define GCTL_DISSCRAMBLE     (1u << 3)
++#define GCTL_SCALEDOWN_MASK  (3u << 4)
++#define GCTL_CORESOFTRESET   (1u << 11)
++#define GCTL_PRTCAP_MASK     (3u << 12)
++#define GCTL_PRTCAP_DEV      (2u << 12)
++#define GSTS            0xc118u
++#define GUCTL           0xc12cu
++#define GUCTL_REFCLKPER_MASK  (0x3ffu << 22)
++#define GUCTL_REFCLKPER_19P2M (52u << 22)
 +#define GUSB2PHYCFG0    0xc200u
-+#define GUSB2PHYCFG_SUSPHY   (1u << 6)
-+#define GUSB2PHYCFG_ENBLSLPM (1u << 8)
++#define GUSB2PHYCFG_ULPI_UTMI (1u << 4)
++#define GUSB2PHYCFG_SUSPHY    (1u << 6)
++#define GUSB2PHYCFG_ENBLSLPM  (1u << 8)
++#define GUSB3PIPECTL0   0xc2c0u
++#define GUSB3PIPECTL_SUSPHY       (1u << 17)
++#define GUSB3PIPECTL_DELAYP1TRANS (1u << 18)
++#define GUSB3PIPECTL_UX_EXIT_IN_PX (1u << 27)
 +#define GEVNTADRLO      0xc400u
 +#define GEVNTADRHI      0xc404u
 +#define GEVNTSIZ        0xc408u
 +#define GEVNTCOUNT      0xc40cu
++#define GFLADJ          0xc630u
++#define GFLADJ_19P2M    ((1u << 31) | (12u << 24) | (1u << 23) | (200u << 8))
 +#define DCFG            0xc700u
 +#define DCTL            0xc704u
 +#define DEVTEN          0xc708u
@@ -281,6 +364,8 @@ index 9c42e45..4b01314 100644
  #define   UTMI_OTG_VBUS_VALID   (1u << 20)
  #define   SW_SESSVLD_SEL        (1u << 28)
 -#define QSCRATCH_SS_PHY_CTRL    0x30
++#define QSCRATCH_CGCTL          0x28u
++#define   CGCTL_RAM_CLK_EN      0x18u
 +#define QSCRATCH_SS_PHY_CTRL    0x30u
  #define   LANE0_PWR_PRESENT     (1u << 24)
  
@@ -350,7 +435,8 @@ index 9c42e45..4b01314 100644
 +#define USB_CDC_NCM_NDP16_NOCRC_SIGN 0x304d434eu /* "NCM0" */
 +#define USB_CDC_NCM_NDP16_CRC_SIGN   0x314d434eu /* "NCM1" */
 +#define USB_CDC_NCM_BITRATE_HS       425984000u  /* 13 * 512 * 8 * 1000 * 8 */
-+
+ 
+-#define UD_TXQ          32
 +/* DMA area layout (64 KiB contiguous) */
 +#define UD_EVT          0x0000u         /* event buffer, 4 KiB */
 +#define UD_EVT_SIZE     0x1000u
@@ -370,8 +456,7 @@ index 9c42e45..4b01314 100644
 +
 +#define UD_NCM_TX_MAX_FRAMES 8u
 +#define UD_NCM_DATA_OFF      56u        /* 12 B NTH16 + up to 44 B NDP16 (8 frames + null) */
- 
--#define UD_TXQ          32
++
 +/* Physical endpoints: 2n = OUT, 2n+1 = IN */
 +#define EP_RX           2u              /* 0x01 bulk OUT */
 +#define EP_TX           3u              /* 0x81 bulk IN */
@@ -379,8 +464,13 @@ index 9c42e45..4b01314 100644
 +#define UD_TXQ          32u
  
  static struct {
++	vm_offset_t gcc;
  	vm_offset_t dwc;
 +	vm_offset_t qs;
++	vm_offset_t phy;
++	vm_offset_t ahb2phy;
++	vm_offset_t tcsr_clamp;
++	vm_offset_t efuse;
  	vm_offset_t dma;
  	uint64_t    dma_pa;
  	uint32_t    evt_pos;
@@ -443,8 +533,12 @@ index 9c42e45..4b01314 100644
  static inline void
  dwc_wr(uint32_t off, uint32_t v)
  {
-@@ -273,19 +367,34 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
- 	for (int i = 0; i < 1000; i++) {
+@@ -270,22 +447,41 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ 	dwc_wr(DEPCMDPAR1(ep), p1);
+ 	dwc_wr(DEPCMDPAR2(ep), p2);
+ 	dwc_wr(DEPCMD(ep), cmd | DEPCMD_CMDACT);
+-	for (int i = 0; i < 1000; i++) {
++	for (int i = 0; i < 3000; i++) {
  		uint32_t v = dwc_rd(DEPCMD(ep));
  		if (!(v & DEPCMD_CMDACT)) {
 -			uint32_t status = (v >> 12) & 0xf;
@@ -462,7 +556,11 @@ index 9c42e45..4b01314 100644
  		delay(1);
  	}
 -	printf("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xf);
-+	printf("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xfu);
++	uint32_t gcfg = (ud.qs != 0) ? usb_rd(ud.qs, QSCRATCH_GENERAL_CFG) : 0u;
++	uint32_t pll = (ud.phy != 0) ? (usb_rd(ud.phy, QUSB2PHY_PLL_COMMON_STATUS_ONE) & 0xffu) : 0xffu;
++	printf("SWEET USB: ep%u cmd 0x%x timeout (DEPCMD 0x%08x GSTS 0x%08x DSTS 0x%08x GCTL 0x%08x PHY2 0x%08x PIPE3 0x%08x GCFG 0x%08x PLL 0x%02x)\n",
++	    ep, cmd & 0xfu, dwc_rd(DEPCMD(ep)), dwc_rd(GSTS), dwc_rd(DSTS), dwc_rd(GCTL),
++	    dwc_rd(GUSB2PHYCFG0), dwc_rd(GUSB3PIPECTL0), gcfg, pll);
  	return -1;
  }
  
@@ -481,7 +579,7 @@ index 9c42e45..4b01314 100644
  /* One TRB (at DMA offset trb) on physical endpoint ep. */
  static void
  ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl)
-@@ -302,7 +411,7 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+@@ -302,7 +498,7 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
  		ud_sync(buf, len);
  	}
  	uint64_t tpa = ud.dma_pa + trb;
@@ -490,7 +588,7 @@ index 9c42e45..4b01314 100644
  }
  
  static void
-@@ -315,40 +424,80 @@ static void
+@@ -315,40 +511,80 @@ static void
  ud_start_setup(void)
  {
  	ud.state = EP0_SETUP;
@@ -589,7 +687,7 @@ index 9c42e45..4b01314 100644
  };
  static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
  
-@@ -375,25 +524,68 @@ ud_string(unsigned idx, uint8_t *out)
+@@ -375,25 +611,68 @@ ud_string(unsigned idx, uint8_t *out)
  
  static void ud_rx_arm(void);
  static void ud_tx_kick_locked(void);
@@ -661,7 +759,7 @@ index 9c42e45..4b01314 100644
  	}
  	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0) ||
  	    ud_epcmd(EP_RX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_RX << 25), 0) ||
-@@ -407,9 +599,16 @@ ud_configure(void)
+@@ -407,9 +686,16 @@ ud_configure(void)
  		return;
  	}
  	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
@@ -680,7 +778,7 @@ index 9c42e45..4b01314 100644
  }
  
  static void
-@@ -418,32 +617,119 @@ ud_setup(void)
+@@ -418,32 +704,119 @@ ud_setup(void)
  	const uint8_t *st = (const uint8_t *)(ud.dma + UD_SETUP);
  	uint8_t *data = (uint8_t *)(ud.dma + UD_DATA);
  	uint8_t type = st[0], req = st[1];
@@ -815,7 +913,7 @@ index 9c42e45..4b01314 100644
  		}
  		printf("SWEET USB: configured (%u)\n", value);
  	} else if (req == 8) {          /* GET_CONFIGURATION */
-@@ -452,23 +738,45 @@ ud_setup(void)
+@@ -452,23 +825,45 @@ ud_setup(void)
  		data[0] = 0; data[1] = 0; n = 2;
  	} else if (req == 11) {         /* SET_INTERFACE */
  		if (index == 1) {
@@ -867,7 +965,7 @@ index 9c42e45..4b01314 100644
  		return;
  	}
  	ud.state = EP0_DATA;
-@@ -478,78 +786,205 @@ ud_setup(void)
+@@ -478,78 +873,205 @@ ud_setup(void)
  		}
  		ud_start(1, UD_DATA, n, TRBCTL_DATA);
  	} else {
@@ -1028,7 +1126,7 @@ index 9c42e45..4b01314 100644
 +				continue;
 +			}
 +			mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
-+			mbuf_freem(m);
+ 			mbuf_freem(m);
 +			if ((len % 512u) == 0) {
 +				((uint8_t *)(ud.dma + UD_TX))[len++] = 0;
 +			}
@@ -1074,7 +1172,7 @@ index 9c42e45..4b01314 100644
 +				bzero(buf + off, aligned - off);
 +			}
 +			mbuf_copydata(m, 0, flen, buf + aligned);
- 			mbuf_freem(m);
++			mbuf_freem(m);
 +			dg_off[count] = (uint16_t)aligned;
 +			dg_len[count] = (uint16_t)flen;
 +			count++;
@@ -1092,7 +1190,7 @@ index 9c42e45..4b01314 100644
 +		if ((off % 512u) == 0 && off + 4u <= max_ntb) {
 +			bzero(buf + off, 4);
 +			off += 4u;
-+		}
+ 		}
 +		uint16_t ndp_len = (uint16_t)(8u + (count + 1u) * 4u);
 +		put_le32(buf + 0, USB_CDC_NCM_NTH16_SIGN);
 +		put_le16(buf + 4, 12u);
@@ -1105,7 +1203,7 @@ index 9c42e45..4b01314 100644
 +		for (uint32_t i = 0; i < count; i++) {
 +			put_le16(buf + 20u + i * 4u, dg_off[i]);
 +			put_le16(buf + 22u + i * 4u, dg_len[i]);
- 		}
++		}
 +		put_le16(buf + 20u + count * 4u, 0u);
 +		put_le16(buf + 22u + count * 4u, 0u);
 +
@@ -1118,7 +1216,7 @@ index 9c42e45..4b01314 100644
  	}
  }
  
-@@ -557,7 +992,7 @@ static errno_t
+@@ -557,7 +1079,7 @@ static errno_t
  ud_if_output(ifnet_t ifp, mbuf_t m)
  {
  	lck_mtx_lock(ud.lock);
@@ -1127,7 +1225,7 @@ index 9c42e45..4b01314 100644
  		lck_mtx_unlock(ud.lock);
  		mbuf_freem(m);
  		ifnet_stat_increment_out(ifp, 0, 0, 1);
-@@ -571,10 +1006,41 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
+@@ -571,10 +1093,41 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
  	return 0;
  }
  
@@ -1170,7 +1268,7 @@ index 9c42e45..4b01314 100644
  	case SIOCSIFADDR:
  	case SIOCAIFADDR:
  		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
-@@ -607,8 +1073,8 @@ ud_if_create(void)
+@@ -607,8 +1160,8 @@ ud_if_create(void)
  	init.ver = IFNET_INIT_CURRENT_VERSION;
  	init.len = sizeof(init);
  	init.flags = IFNET_INIT_LEGACY;
@@ -1181,7 +1279,7 @@ index 9c42e45..4b01314 100644
  	init.name = "ue";
  	init.unit = 0;
  	init.family = IFNET_FAMILY_ETHERNET;
-@@ -671,29 +1137,40 @@ ud_if_create(void)
+@@ -671,29 +1224,40 @@ ud_if_create(void)
  static void
  ud_event(uint32_t ev)
  {
@@ -1231,7 +1329,7 @@ index 9c42e45..4b01314 100644
  		ud_rx_done();
  		return;
  	}
-@@ -704,22 +1181,36 @@ ud_event(uint32_t ev)
+@@ -704,22 +1268,36 @@ ud_event(uint32_t ev)
  		lck_mtx_unlock(ud.lock);
  		return;
  	}
@@ -1275,7 +1373,7 @@ index 9c42e45..4b01314 100644
  			ud.state = EP0_WAIT_STATUS3;
  			break;
  		case EP0_STATUS:
-@@ -732,7 +1223,7 @@ ud_event(uint32_t ev)
+@@ -732,7 +1310,7 @@ ud_event(uint32_t ev)
  	}
  	if (type == 3 && status == 2) { /* XferNotReady, control status phase */
  		if (ud.state == EP0_WAIT_STATUS2 || ud.state == EP0_WAIT_STATUS3) {
@@ -1284,7 +1382,7 @@ index 9c42e45..4b01314 100644
  			ud.state = EP0_STATUS;
  			ud_start(ep, UD_DATA, 0, ctl);
  		}
-@@ -743,13 +1234,14 @@ static void
+@@ -743,13 +1321,14 @@ static void
  ud_thread(void *arg __unused, wait_result_t wr __unused)
  {
  	uint32_t ticks = 0;
@@ -1301,7 +1399,7 @@ index 9c42e45..4b01314 100644
  				if (ud.events++ < 200) {
  					printf("SWEET USB: event 0x%08x\n", ev);
  				}
-@@ -757,7 +1249,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -757,7 +1336,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
  			}
  			dwc_wr(GEVNTCOUNT, count);
  		}
@@ -1312,7 +1410,7 @@ index 9c42e45..4b01314 100644
  			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
  		}
  		ud_sleep_ms(1);
-@@ -765,11 +1259,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -765,11 +1346,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
  }
  
  /*
@@ -1327,7 +1425,7 @@ index 9c42e45..4b01314 100644
   */
  extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
  extern uint64_t sweet_log_position(void);
-@@ -782,7 +1274,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -782,7 +1361,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  	struct sockaddr_in to;
  	uint64_t pos = sweet_log_position();
  
@@ -1336,7 +1434,7 @@ index 9c42e45..4b01314 100644
  	bzero(&to, sizeof(to));
  	to.sin_len = sizeof(to);
  	to.sin_family = AF_INET;
-@@ -790,7 +1282,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -790,7 +1369,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
  	for (;;) {
  		ud_sleep_ms(100);
@@ -1345,7 +1443,7 @@ index 9c42e45..4b01314 100644
  			continue;
  		}
  		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
-@@ -806,18 +1298,49 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -806,18 +1385,203 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  			};
  			size_t sent = 0;
  			if (sock_send(so, &msg, 0, &sent) != 0) {
@@ -1356,6 +1454,157 @@ index 9c42e45..4b01314 100644
  	}
  }
  
+ static void
+-sweet_usb_gadget_start(vm_offset_t dwc)
++sweet_usb_phy_probe(vm_offset_t gcc)
++{
++	ud.gcc = gcc;
++	ud.tcsr_clamp = ml_io_map(TCSR_CLAMP_DIG_N_1P8_PA, 4);
++	ud.ahb2phy = ml_io_map(AHB2PHY_PA, AHB2PHY_SIZE);
++	ud.phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	ud.efuse = ml_io_map(QUSB2_EFUSE_PA, 4);
++
++	uint32_t clamp = (ud.tcsr_clamp != 0) ? usb_rd(ud.tcsr_clamp, 0) : 0xffffffffu;
++	uint32_t ahb_cfg = (ud.ahb2phy != 0) ? usb_rd(ud.ahb2phy, PERIPH_SS_AHB2PHY_TOP_CFG) : 0xffffffffu;
++	uint32_t efuse = (ud.efuse != 0) ? usb_rd(ud.efuse, 0) : 0u;
++	printf("SWEET USB: TCSR clamp 0x%08x AHB2PHY TOP_CFG 0x%08x efuse 0x%08x\n",
++	    clamp, ahb_cfg, efuse);
++
++	uint32_t phy_bcr = usb_rd(gcc, GCC_QUSB2PHY_PRIM_BCR);
++	if ((phy_bcr & 1u) == 0 && ud.phy != 0) {
++		printf("SWEET USB: QUSB2 pre-init PLL 0x%02x PWR 0x%02x ANLG 0x%02x/0x%02x INTR 0x%02x TUNE 0x%02x/0x%02x/0x%02x/0x%02x\n",
++		    usb_rd(ud.phy, QUSB2PHY_PLL_COMMON_STATUS_ONE) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PWR_CTRL1) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PLL_ANALOG_CONTROLS_ONE) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PLL_ANALOG_CONTROLS_TWO) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_INTR_CTRL) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PORT_TUNE1) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PORT_TUNE2) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PORT_TUNE3) & 0xffu,
++		    usb_rd(ud.phy, QUSB2PHY_PORT_TUNE4) & 0xffu);
++	} else {
++		printf("SWEET USB: QUSB2 pre-init skipped (BCR 0x%08x phy %s)\n",
++		    phy_bcr, (ud.phy != 0) ? "mapped" : "unmapped");
++	}
++}
++
++static void
++ud_clk_enable_wait(vm_offset_t gcc, uint32_t off, uint32_t extra_set, uint32_t extra_clr)
++{
++	uint32_t v = (usb_rd(gcc, off) & ~extra_clr) | extra_set | CBCR_CLK_EN;
++	usb_wr(gcc, off, v);
++	for (unsigned us = 0; us < 1000 && !usb_clk_ready(usb_rd(gcc, off)); us++) {
++		delay(1);
++	}
++}
++
++static void
++ud_block_reset(vm_offset_t gcc, bool do_bcr)
++{
++	if (do_bcr) {
++		usb_wr(gcc, GCC_USB30_MOCK_UTMI_CBCR, usb_rd(gcc, GCC_USB30_MOCK_UTMI_CBCR) & ~CBCR_CLK_EN);
++		usb_wr(gcc, GCC_USB30_SLEEP_CBCR, usb_rd(gcc, GCC_USB30_SLEEP_CBCR) & ~CBCR_CLK_EN);
++		usb_wr(gcc, GCC_USB30_MASTER_CBCR, usb_rd(gcc, GCC_USB30_MASTER_CBCR) & ~CBCR_CLK_EN);
++		usb_wr(gcc, GCC_CFG_NOC_USB3_AXI_CBCR, usb_rd(gcc, GCC_CFG_NOC_USB3_AXI_CBCR) & ~CBCR_CLK_EN);
++		delay(50);
++		usb_wr(gcc, GCC_USB_30_BCR, 1u);
++		delay(1100);
++		usb_wr(gcc, GCC_USB_30_BCR, 0u);
++		delay(10);
++	}
++
++	/* Strict MSM8998 FSM order: cfg-noc-axi before master, with MEM+PERIPH retention on. */
++	ud_clk_enable_wait(gcc, GCC_CFG_NOC_USB3_AXI_CBCR, 0u, 0u);
++	ud_clk_enable_wait(gcc, GCC_AGGRE1_USB3_AXI_CBCR, 0u, 0u);
++	ud_clk_enable_wait(gcc, GCC_USB30_MASTER_CBCR, CBCR_RETAIN_MEM | CBCR_RETAIN_PERIPH, CBCR_PERIPH_OFF);
++	delay(5);
++	ud_clk_enable_wait(gcc, GCC_USB30_SLEEP_CBCR, 0u, 0u);
++	ud_clk_enable_wait(gcc, GCC_USB30_MOCK_UTMI_CBCR, 0u, 0u);
++	usb_wr(gcc, GCC_USB3_PHY_AUX_CBCR, usb_rd(gcc, GCC_USB3_PHY_AUX_CBCR) | CBCR_CLK_EN);
++	usb_wr(gcc, GCC_RX1_USB2_CLKREF_EN, usb_rd(gcc, GCC_RX1_USB2_CLKREF_EN) | CBCR_CLK_EN);
++	if (do_bcr) {
++		delay(10000);
++	}
++
++	if (ud.ahb2phy != 0) {
++		uint32_t cfg = usb_rd(ud.ahb2phy, PERIPH_SS_AHB2PHY_TOP_CFG);
++		if (cfg != ONE_READ_WRITE_WAIT) {
++			usb_wr(ud.ahb2phy, PERIPH_SS_AHB2PHY_TOP_CFG, ONE_READ_WRITE_WAIT);
++		}
++	}
++	printf("SWEET USB: post-BCR(%d) master 0x%08x ahb2phy 0x%08x\n",
++	    do_bcr ? 1 : 0, usb_rd(gcc, GCC_USB30_MASTER_CBCR),
++	    (ud.ahb2phy != 0) ? usb_rd(ud.ahb2phy, PERIPH_SS_AHB2PHY_TOP_CFG) : 0xffffffffu);
++}
++
++static void
++ud_qusb2_init(vm_offset_t gcc)
++{
++	/* Sony poplar live.dtb /soc/qusb@c012000 qcom,qusb-phy-init-seq (<val, off>). */
++	static const struct {
++		uint32_t val;
++		uint32_t off;
++	} seq[] = {
++		{ 0x13u, 0x004u },      /* PLL_ANALOG_CONTROLS_TWO */
++		{ 0x7cu, 0x18cu },      /* PLL_CLOCK_INVERTERS */
++		{ 0x80u, 0x02cu },      /* PLL_CMODE */
++		{ 0x0au, 0x184u },      /* PLL_LOCK_DELAY */
++		{ 0xd0u, 0x21cu },      /* IMP_CTRL1 */
++		{ 0x05u, 0x23cu },      /* PORT_TUNE1 */
++		{ 0x08u, 0x240u },      /* PORT_TUNE2 */
++		{ 0xd4u, 0x244u },      /* PORT_TUNE3 */
++		{ 0x04u, 0x248u },      /* PORT_TUNE4 */
++		{ 0x19u, 0x0b4u },      /* PLL_DIGITAL_TIMERS_TWO */
++	};
++
++	if (ud.phy == 0) {
++		printf("SWEET USB: QUSB2 init skipped (unmapped)\n");
++		return;
++	}
++	if (ud.tcsr_clamp != 0) {
++		usb_wr(ud.tcsr_clamp, 0, 1u);
++	}
++	usb_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 1u);
++	delay(150);
++	usb_wr(gcc, GCC_QUSB2PHY_PRIM_BCR, 0u);
++	delay(50);
++
++	usb_wr(ud.phy, QUSB2PHY_PWR_CTRL1, usb_rd(ud.phy, QUSB2PHY_PWR_CTRL1) | PWR_CTRL1_POWR_DOWN);
++	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++		usb_wr(ud.phy, seq[i].off, seq[i].val);
++	}
++
++	uint32_t raw_fuse = (ud.efuse != 0) ? usb_rd(ud.efuse, 0) : 0u;
++	uint32_t fuse_nib = (raw_fuse >> 16) & 0xfu;
++	uint32_t tune1 = usb_rd(ud.phy, QUSB2PHY_PORT_TUNE1) & 0xffu;
++	if (fuse_nib != 0) {
++		int32_t t = (int32_t)fuse_nib + 5;
++		if (t < 0) {
++			t = 0;
++		} else if (t > 0xf) {
++			t = 0xf;
++		}
++		tune1 = (tune1 & 0x0fu) | ((uint32_t)t << 4);
++		usb_wr(ud.phy, QUSB2PHY_PORT_TUNE1, tune1);
++	}
++	usb_wr(ud.phy, QUSB2PHY_INTR_CTRL, 0u);
++	usb_wr(ud.phy, QUSB2PHY_PWR_CTRL1, usb_rd(ud.phy, QUSB2PHY_PWR_CTRL1) & ~PWR_CTRL1_POWR_DOWN);
++	delay(160);
++
++	uint32_t pll = 0;
++	for (unsigned us = 0; us < 2000; us += 10) {
++		pll = usb_rd(ud.phy, QUSB2PHY_PLL_COMMON_STATUS_ONE) & 0xffu;
++		if (pll & QUSB2_CORE_READY_STATUS) {
++			break;
++		}
++		delay(10);
++	}
++	printf("SWEET USB: QUSB2 init: PLL_STATUS 0x%02x (%s) PWR_CTRL1 0x%02x TUNE1 0x%02x efuse 0x%08x\n",
++	    pll, (pll & QUSB2_CORE_READY_STATUS) ? "locked" : "UNLOCKED",
++	    usb_rd(ud.phy, QUSB2PHY_PWR_CTRL1) & 0xffu,
++	    usb_rd(ud.phy, QUSB2PHY_PORT_TUNE1) & 0xffu, raw_fuse);
++}
++
 +static void
 +ud_qscratch_utmi_hs(void)
 +{
@@ -1367,41 +1616,45 @@ index 9c42e45..4b01314 100644
 +	if ((gcfg & want) == want && !(gcfg & PIPE_UTMI_CLK_DIS)) {
 +		return;
 +	}
-+	/* MSM8998 dwc3-msm.c: switch DWC3 PIPE clock to UTMI for High-Speed. */
++	/* MSM8998 dwc3-msm.c / dwc3-qcom.c: switch DWC3 PIPE clock to UTMI for High-Speed. */
 +	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, gcfg | PIPE_UTMI_CLK_DIS);
-+	delay(10);
++	delay(100);
 +	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, gcfg | PIPE_UTMI_CLK_DIS | want);
-+	delay(10);
++	delay(100);
 +	usb_wr(ud.qs, QSCRATCH_GENERAL_CFG, (gcfg | want) & ~PIPE_UTMI_CLK_DIS);
-+	delay(10);
++	delay(100);
 +}
 +
- static void
- sweet_usb_gadget_start(vm_offset_t dwc)
++static void
++sweet_usb_gadget_start(vm_offset_t gcc, vm_offset_t dwc)
  {
  	thread_t thread;
-+	int ecm = 0;
++	int ecm = 0, do_rpm = 1, do_bcr = 1, do_phy = 1;
  
 +	PE_parse_boot_argn("sweetusb_ecm", &ecm, sizeof(ecm));
++	PE_parse_boot_argn("sweetusb_rpm", &do_rpm, sizeof(do_rpm));
++	PE_parse_boot_argn("sweetusb_bcr", &do_bcr, sizeof(do_bcr));
++	PE_parse_boot_argn("sweetusb_phy", &do_phy, sizeof(do_phy));
 +	ud.ncm = (ecm == 0);
 +	ud.ntb_in_size = UD_NTB_MAX;
++	ud.gcc = gcc;
  	ud.dwc = dwc;
 +	ud.qs = ml_io_map(QSCRATCH_PA, 0x100);
 +	if (ud.qs != 0) {
-+		printf("SWEET USB: QSCRATCH GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
++		printf("SWEET USB: QSCRATCH GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x CGCTL 0x%08x SS_PHY_CTRL 0x%08x\n",
 +		    usb_rd(ud.qs, QSCRATCH_GENERAL_CFG), usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL),
-+		    usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL));
++		    usb_rd(ud.qs, QSCRATCH_CGCTL), usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL));
 +	}
 +
  	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
  	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
  		printf("SWEET USB: no DMA memory\n");
-@@ -830,7 +1353,17 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -830,7 +1594,42 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  	ud.dma_pa = ptoa_64(pn);
  	ud_if_create();
  
 -	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
-+	/* Clean disconnect from XBL fastboot before soft reset. */
++	/* Clean disconnect from XBL fastboot before block/PHY reset. */
 +	if (dwc_rd(DCTL) & DCTL_RUN_STOP) {
 +		dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
 +		for (int i = 0; i < 50 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
@@ -1409,24 +1662,60 @@ index 9c42e45..4b01314 100644
 +		}
 +		delay(10000);
 +	}
-+	ud_qscratch_utmi_hs();
 +
-+	/* Device controller soft reset (QUSB2 PHY stays as XBL calibrated it). */
++	if (do_rpm) {
++		(void)poplar_rpm_ldoa(1, 880000u);      /* pm8998_l1  0.88 V (vdd) */
++		(void)poplar_rpm_ldoa(2, 1200000u);     /* pm8998_l2  1.20 V (vdda12) */
++		(void)poplar_rpm_ldoa(12, 1800000u);    /* pm8998_l12 1.80 V (vdda18) */
++		(void)poplar_rpm_ldoa(24, 3088000u);    /* pm8998_l24 3.088 V (vdda33) */
++		(void)poplar_rpm_clka(1, 1u);           /* ln_bb_clk1 19.2 MHz XO buffer */
++	}
++
++	ud_block_reset(gcc, do_bcr != 0);
++	if (do_phy) {
++		ud_qusb2_init(gcc);
++	}
++
++	/* Sony dwc3_core_reset + QSCRATCH UTMI-as-PIPE + 19.2 MHz refclk setup. */
++	uint32_t pipe = dwc_rd(GUSB3PIPECTL0);
++	pipe = (pipe & ~(GUSB3PIPECTL_DELAYP1TRANS | GUSB3PIPECTL_SUSPHY)) | GUSB3PIPECTL_UX_EXIT_IN_PX;
++	dwc_wr(GUSB3PIPECTL0, pipe);
++	uint32_t phycfg = dwc_rd(GUSB2PHYCFG0);
++	dwc_wr(GUSB2PHYCFG0, phycfg & ~(GUSB2PHYCFG_ULPI_UTMI | GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
++	if (ud.qs != 0) {
++		usb_wr(ud.qs, QSCRATCH_CGCTL, usb_rd(ud.qs, QSCRATCH_CGCTL) | CGCTL_RAM_CLK_EN);
++	}
++	ud_qscratch_utmi_hs();
++	dwc_wr(GUCTL, (dwc_rd(GUCTL) & ~GUCTL_REFCLKPER_MASK) | GUCTL_REFCLKPER_19P2M);
++	dwc_wr(GFLADJ, GFLADJ_19P2M);
++
++	/* Device controller soft reset after QUSB2 PLL lock and UTMI PIPE mux switch. */
  	dwc_wr(DCTL, DCTL_CSFTRST);
  	int i;
  	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
-@@ -842,17 +1375,27 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -842,17 +1641,38 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  		return;
  	}
  
-+	ud_qscratch_utmi_hs();
++	/* Global control: Device mode + snps,disable-clk-gating (DWC_usb3 3.00a RAM clock erratum). */
 +	uint32_t gctl = dwc_rd(GCTL);
-+	if ((gctl & GCTL_PRTCAP_MASK) != GCTL_PRTCAP_DEV) {
-+		dwc_wr(GCTL, (gctl & ~GCTL_PRTCAP_MASK) | GCTL_PRTCAP_DEV);
-+	}
-+	uint32_t phycfg = dwc_rd(GUSB2PHYCFG0);
-+	if (phycfg & (GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM)) {
-+		dwc_wr(GUSB2PHYCFG0, phycfg & ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
++	gctl &= ~(GCTL_SCALEDOWN_MASK | GCTL_DISSCRAMBLE | GCTL_CORESOFTRESET | GCTL_PRTCAP_MASK);
++	gctl |= GCTL_DSBLCLKGTNG | GCTL_PRTCAP_DEV;
++	dwc_wr(GCTL, gctl);
++	phycfg = dwc_rd(GUSB2PHYCFG0);
++	dwc_wr(GUSB2PHYCFG0, phycfg & ~(GUSB2PHYCFG_ULPI_UTMI | GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
++	pipe = dwc_rd(GUSB3PIPECTL0);
++	dwc_wr(GUSB3PIPECTL0, (pipe & ~GUSB3PIPECTL_SUSPHY) | GUSB3PIPECTL_UX_EXIT_IN_PX);
++
++	/* VBUS override before EP0 setup (matches dwc3-msm.c:4288 and dwc3-qcom.c:692). */
++	if (ud.qs != 0) {
++		uint32_t hs = usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL);
++		uint32_t ss = usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL);
++		usb_wr(ud.qs, QSCRATCH_HS_PHY_CTRL, hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
++		usb_wr(ud.qs, QSCRATCH_SS_PHY_CTRL, ss & ~LANE0_PWR_PRESENT);
++		printf("SWEET USB: VBUS override on (HS): GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x CGCTL 0x%08x SS_PHY_CTRL 0x%08x\n",
++		    usb_rd(ud.qs, QSCRATCH_GENERAL_CFG), usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL),
++		    usb_rd(ud.qs, QSCRATCH_CGCTL), usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL));
 +	}
 +
  	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
@@ -1446,7 +1735,7 @@ index 9c42e45..4b01314 100644
  
  	/* Endpoint 0 OUT/IN: start config, control type, max packet 512 until connect done. */
  	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
-@@ -863,26 +1406,25 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -863,26 +1683,15 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  		printf("SWEET USB: endpoint 0 setup failed\n");
  		return;
  	}
@@ -1464,16 +1753,8 @@ index 9c42e45..4b01314 100644
 -		__asm__ volatile ("dsb sy" ::: "memory");
 -		printf("SWEET USB: VBUS override on: HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
 -		    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
-+	if (ud.qs != 0) {
-+		uint32_t hs = usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL);
-+		uint32_t ss = usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL);
-+		usb_wr(ud.qs, QSCRATCH_HS_PHY_CTRL, hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
-+		usb_wr(ud.qs, QSCRATCH_SS_PHY_CTRL, ss & ~LANE0_PWR_PRESENT);
-+		printf("SWEET USB: VBUS override on (HS): GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
-+		    usb_rd(ud.qs, QSCRATCH_GENERAL_CFG), usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL),
-+		    usb_rd(ud.qs, QSCRATCH_SS_PHY_CTRL));
- 	}
- 
+-	}
+-
  	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
  	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
  		delay(1000);

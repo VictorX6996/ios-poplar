@@ -1,8 +1,46 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index b23eee5..c98cafd 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -13,6 +13,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "sweet_spmi.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -79,6 +80,8 @@ keys_read(vm_offset_t obs_ch, uint16_t apid, uint16_t addr, uint8_t *out)
+ 		return false;
+ 	}
+ 	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
++	/* SPMI v3 EE 0 observer hardware is shared across APIDs; serialize with sweet_spmi.c. */
++	sweet_spmi_obs_lock();
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)obs_ch = cmd; /* EXT_READL, one byte */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+@@ -86,13 +89,16 @@ keys_read(vm_offset_t obs_ch, uint16_t apid, uint16_t addr, uint8_t *out)
+ 		keys_last_status = keys_rd(obs_ch, 0x08u);
+ 		if (keys_last_status & 1u) {
+ 			if (keys_last_status & 0x0eu) {
++				sweet_spmi_obs_unlock();
+ 				return false;
+ 			}
+ 			*out = (uint8_t)keys_rd(obs_ch, 0x18u);
++			sweet_spmi_obs_unlock();
+ 			return true;
+ 		}
+ 		delay(1);
+ 	}
++	sweet_spmi_obs_unlock();
+ 	return false;
+ }
+ 
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 1981490..d97301d 100644
+index 1981490..e45b9e1 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
-@@ -1,9 +1,9 @@
+@@ -1,30 +1,64 @@
  /*
 - * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
 - * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
@@ -15,7 +53,11 @@ index 1981490..d97301d 100644
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
-@@ -14,17 +14,38 @@
+ #include <sys/systm.h>
++#include <kern/locks.h>
+ #include <machine/machine_routines.h>
+-#include <IOKit/IOLocks.h>
+ #include "sweet_spmi.h"
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  
@@ -30,6 +72,7 @@ index 1981490..d97301d 100644
 +#define SP_NO_APID    0xffffu
  
 -static vm_offset_t sp_core, sp_obs, sp_cfg;
+-static IOLock *sp_lock;
 +struct sp_slot_entry {
 +	uint8_t     periph;
 +	uint16_t    apid;
@@ -53,15 +96,28 @@ index 1981490..d97301d 100644
 +};
 +
 +static vm_offset_t sp_core, sp_cfg;
- static IOLock *sp_lock;
++static LCK_GRP_DECLARE(sweet_spmi_grp, "sweet_spmi");
++static LCK_MTX_DECLARE(sweet_spmi_mtx, &sweet_spmi_grp);
  static unsigned sp_count;
  static bool sp_attempted, sp_ready;
 -/* A timed-out command may complete late: never reuse that lane this boot. */
 -static bool sp_poisoned[512];
++
++void
++sweet_spmi_obs_lock(void)
++{
++	lck_mtx_lock(&sweet_spmi_mtx);
++}
++
++void
++sweet_spmi_obs_unlock(void)
++{
++	lck_mtx_unlock(&sweet_spmi_mtx);
++}
  
  static uint32_t
  sp_rd(vm_offset_t base, unsigned off)
-@@ -34,12 +55,24 @@ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,12 +68,24 @@ sp_rd(vm_offset_t base, unsigned off)
  	return value;
  }
  
@@ -88,9 +144,14 @@ index 1981490..d97301d 100644
  		if (!map || ((map >> 8) & 0xfffu) != ppid) {
  			continue;
  		}
-@@ -63,63 +96,91 @@ sweet_spmi_init(void)
- 		return -1;
+@@ -58,69 +104,93 @@ sweet_spmi_init(void)
+ 		return sp_ready ? 0 : -1;
  	}
+ 	sp_attempted = true;
+-	sp_lock = IOLockAlloc();
+-	if (!sp_lock) {
+-		return -1;
+-	}
  	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
 -	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
 -	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
@@ -133,7 +194,7 @@ index 1981490..d97301d 100644
 +	struct sp_slot_entry *s_misc = sp_find_slot(0x16u);
 +	if (!s_soc || !s_soc->obs || !s_info || !s_info->obs ||
 +	    !s_chgr || !s_chgr->obs || !s_usb || !s_usb->obs) {
-+		printf("SWEET BATTERY: [d12a] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u\n",
++		printf("SWEET BATTERY: [d12b] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u\n",
 +		    arb_version,
 +		    s_soc ? s_soc->apid : SP_NO_APID,
 +		    s_info ? s_info->apid : SP_NO_APID,
@@ -145,7 +206,7 @@ index 1981490..d97301d 100644
  	sp_ready = true;
 -	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
 -	    arb_version, sp_count);
-+	printf("SWEET BATTERY: [d12a] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u usb=%u misc=%u\n",
++	printf("SWEET BATTERY: [d12b] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u usb=%u misc=%u\n",
 +	    arb_version, sp_count, s_soc->apid, s_info->apid, s_chgr->apid,
 +	    s_usb->apid, s_misc ? s_misc->apid : SP_NO_APID);
  	return 0;
@@ -167,11 +228,13 @@ index 1981490..d97301d 100644
 +	if (!slot || slot->apid == SP_NO_APID || !slot->obs) {
  		return -1;
  	}
- 	IOLockLock(sp_lock);
+-	IOLockLock(sp_lock);
 -	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
 -	if (apid == SP_NO_APID || sp_poisoned[apid]) {
+-		IOLockUnlock(sp_lock);
++	sweet_spmi_obs_lock();
 +	if (slot->poisoned) {
- 		IOLockUnlock(sp_lock);
++		sweet_spmi_obs_unlock();
  		return -1;
  	}
 -	unsigned off = 0x80u * apid;
@@ -185,12 +248,14 @@ index 1981490..d97301d 100644
 +		uint32_t status = sp_rd(slot->obs, 0x08u);
  		if (status & 1u) {
  			if (status & 0x0eu) {
- 				IOLockUnlock(sp_lock);
+-				IOLockUnlock(sp_lock);
++				sweet_spmi_obs_unlock();
  				return -1;
  			}
 -			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
+-			IOLockUnlock(sp_lock);
 +			*out = (uint8_t)sp_rd(slot->obs, 0x18u);
- 			IOLockUnlock(sp_lock);
++			sweet_spmi_obs_unlock();
  			return 0;
  		}
  		delay(1);
@@ -199,10 +264,26 @@ index 1981490..d97301d 100644
 +	slot->poisoned = true;
  	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
 -	    sid, addr, apid);
+-	IOLockUnlock(sp_lock);
 +	    sid, addr, slot->apid);
- 	IOLockUnlock(sp_lock);
++	sweet_spmi_obs_unlock();
  	return -1;
  }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index 45565d1..7ff7af0 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -8,6 +8,9 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* Serialize all EE 0 SPMI observer EXT_READL users (sweet_keys + sweet_spmi). */
++void sweet_spmi_obs_lock(void);
++void sweet_spmi_obs_unlock(void);
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
 index 9969739..7caa44e 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp

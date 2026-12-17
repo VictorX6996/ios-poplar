@@ -34,6 +34,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/kernel.h>
@@ -74,6 +75,12 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 115, "POWER_DEBUG_INFO" }, { 365, "DISPLAY_STATE" },
+		{ 383, "SET_PROPERTY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" },
+		{ 481, "HEARTBEAT" }, { 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 512, "INFRA_ENUMERATED" },
+		{ 552, "DEVICE_TYPE_IN_DHCP_ALLOW" }, { 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" },
+		{ 564, "FILTER_MONITOR_EVENTS" }, { 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" },
+		{ 582, "REAL_TIME_3PARTY_APP" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -194,7 +201,25 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct 
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10 };
+       EVENT_SCAN_DONE = 10, EVENT_LQM = 39 };
+
+/* Link quality event (event 39, APPLE80211_M_RSSI_CHANGED): 0x250 bytes for IO80211 __dispatchlqmChangedEvent. */
+struct apple80211_lqm {
+	uint8_t rssi_valid, unused_0[3];
+	int32_t rssi;                           /* 0x04 */
+	uint8_t per_core_valid;                 /* 0x08 */
+	int8_t per_core_rssi[2];                /* 0x09, 0x0a (0x80: none) */
+	uint8_t snr_valid;                      /* 0x0b */
+	int16_t snr;                            /* 0x0c */
+	uint8_t noise_valid, unused_1;          /* 0x0e */
+	int16_t noise;                          /* 0x10 */
+	uint8_t rest[0x250 - 0x12];
+};
+
+_Static_assert(sizeof(struct apple80211_lqm) == 0x250 && offsetof(struct apple80211_lqm, snr) == 0x0c &&
+    offsetof(struct apple80211_lqm, noise) == 0x10, "the LQM event as IO80211 reads it");
+
+#define NOISE_FLOOR     (-95)
 
 static const char interface_name[16] = "en0";   /* (bsd/dev/hakios.net.c makes one interface, and that is its name) */
 
@@ -266,6 +291,9 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
 	result->rssi = bss->rssi;
+	result->noise_known = 1;
+	result->noise = NOISE_FLOOR;
+	result->snr = (int16_t)(bss->rssi > NOISE_FLOOR ? bss->rssi - NOISE_FLOOR : 0);
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
@@ -335,6 +363,27 @@ get(struct apple80211req *request)
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 		request->req_val = 1;
 		return 0;
+	case 5:                                 /* power save: off (APPLE80211_POWERSAVE_MODE_DISABLED) */
+		request->req_val = 0;
+		return 0;
+	case 106: {
+		/*
+		 * RSSI_BOUNDS, queried once at wifid startup for auto-join minimum RSSI threshold.
+		 * Unanswered (EOPNOTSUPP), wifid keeps threshold +7 dBm and rejects every saved network
+		 * ("Below minimum RSSI threshold") until tapped manually in Settings.
+		 */
+		struct {
+			uint32_t version;
+			int32_t least, most, threshold;
+		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -80 };
+		int32_t threshold = 0;
+
+		if (PE_parse_boot_argn("wifi_rssi_threshold", &threshold, sizeof(threshold)) &&
+		    threshold >= -127 && threshold <= -1) {
+			answer.threshold = threshold;
+		}
+		return give(request, &answer, sizeof(answer));
+	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
@@ -447,6 +496,25 @@ get(struct apple80211req *request)
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
+	case 17: {                              /* noise floor in dBm, same layout as RSSI (16) */
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { NOISE_FLOOR }, .all = NOISE_FLOOR,
+			     .each_ext = { NOISE_FLOOR }, .all_ext = NOISE_FLOOR };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 14: {                              /* PHY modes supported and active (APPLE80211_MODE_*) */
+		struct {
+			uint32_t version, modes, active;
+		} answer = { .version = 1, .modes = 0x2u | 0x4u | 0x8u | 0x10u | 0x80u,
+			     .active = state->bss.frequency >= 5000u ? 0x80u : 0x10u };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
 		struct {
 			uint32_t version, lower, upper, extended;
@@ -473,7 +541,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len < sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
@@ -507,9 +575,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
+		/* Keep result_next intact until EVENT_SCAN_DONE replaces the scan list. */
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -608,6 +674,10 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	/* Accept wifid environmental/state notifications so wifid does not retry them as driver errors. */
+	case 365: case 383: case 471: case 473: case 481: case 483: case 485: case 512: case 560: case 564: case 571:
+	case 572: case 582:
+		return 0;
 	default:
 		return EOPNOTSUPP;
 	}
@@ -630,6 +700,40 @@ post(uint32_t code, const void *data, uint32_t length)
 		message.dv[1].data_ptr = __DECONST(void *, data);
 	}
 	kev_post_msg(&message);
+}
+
+/* Post link quality (event 39) so wifid scales status-bar RSSI bars on join. */
+static void
+post_quality(void)
+{
+	struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+	struct apple80211_lqm *lqm = kalloc_data(sizeof(*lqm), Z_WAITOK | Z_ZERO);
+
+	if (state != NULL && lqm != NULL) {
+		hakios_sta_state(state);
+		if (state->phase == HAKIOS_STA_JOINED && state->bss.rssi < 0) {
+			lqm->rssi_valid = 1;
+			lqm->rssi = state->bss.rssi;
+			lqm->per_core_valid = 1;
+			lqm->per_core_rssi[0] = (int8_t)state->bss.rssi;
+			lqm->per_core_rssi[1] = (int8_t)0x80;
+			lqm->snr_valid = 1;
+			lqm->snr = (int16_t)(state->bss.rssi > NOISE_FLOOR ? state->bss.rssi - NOISE_FLOOR : 0);
+			lqm->noise_valid = 1;
+			lqm->noise = (int16_t)NOISE_FLOOR;
+			post(EVENT_LQM, lqm, sizeof(*lqm));
+			if (hakios_wifi_verbose()) {
+				printf("apple80211: link quality: %d dBm, noise %d, SNR %d\n",
+				    lqm->rssi, lqm->noise, lqm->snr);
+			}
+		}
+	}
+	if (state != NULL) {
+		kfree_data(state, sizeof(*state));
+	}
+	if (lqm != NULL) {
+		kfree_data(lqm, sizeof(*lqm));
+	}
 }
 
 /* What the station side says has happened (bsd/dev/hakios.sta.c calls this, on its thread or the station's). */
@@ -674,11 +778,18 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		if (state != NULL) {
 			hakios_sta_state(state);
 			link.rssi = status == 1 ? state->bss.rssi : 0;
+			if (status == 1) {
+				link.noise = (uint16_t)(int16_t)NOISE_FLOOR;
+				link.snr = (uint16_t)(state->bss.rssi > NOISE_FLOOR ? state->bss.rssi - NOISE_FLOOR : 0);
+			}
 			kfree_data(state, sizeof(*state));
 		}
 		post(EVENT_SSID_CHANGED, NULL, 0);
 		post(EVENT_BSSID_CHANGED, NULL, 0);
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+		if (status == 1) {
+			post_quality();
+		}
 		break;
 	}
 	}

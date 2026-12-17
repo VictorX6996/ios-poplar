@@ -37,10 +37,10 @@ index b23eee5..c98cafd 100644
  }
  
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 1981490..e45b9e1 100644
+index 1981490..9a2b07a 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
-@@ -1,30 +1,64 @@
+@@ -1,30 +1,65 @@
  /*
 - * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
 - * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
@@ -54,6 +54,7 @@ index 1981490..e45b9e1 100644
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
  #include <sys/systm.h>
++#include <kern/clock.h>
 +#include <kern/locks.h>
  #include <machine/machine_routines.h>
 -#include <IOKit/IOLocks.h>
@@ -117,7 +118,7 @@ index 1981490..e45b9e1 100644
  
  static uint32_t
  sp_rd(vm_offset_t base, unsigned off)
-@@ -34,12 +68,24 @@ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,12 +69,24 @@ sp_rd(vm_offset_t base, unsigned off)
  	return value;
  }
  
@@ -144,7 +145,7 @@ index 1981490..e45b9e1 100644
  		if (!map || ((map >> 8) & 0xfffu) != ppid) {
  			continue;
  		}
-@@ -58,69 +104,93 @@ sweet_spmi_init(void)
+@@ -58,69 +105,93 @@ sweet_spmi_init(void)
  		return sp_ready ? 0 : -1;
  	}
  	sp_attempted = true;

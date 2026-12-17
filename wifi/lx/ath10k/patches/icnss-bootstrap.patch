@@ -1,6 +1,17 @@
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -6442,8 +6442,16 @@
+@@ -3459,7 +3459,9 @@
+ 			ch->band_center_freq1 = channel->center_freq;
+ 			ch->min_power = 0;
+ 			ch->max_power = channel->max_power * 2;
+-			ch->max_reg_power = channel->max_reg_power * 2;
++			ch->max_reg_power =
++				(channel->max_reg_power ?
++				 channel->max_reg_power : 20) * 2;
+ 			ch->max_antenna_gain = channel->max_antenna_gain;
+ 			ch->reg_class_id = 0; /* FIXME */
+ 
+@@ -6442,8 +6444,16 @@
  	arg->scan_id = ATH10K_SCAN_ID;
  
  	if (req->ie_len) {
@@ -19,7 +30,7 @@
  	}
  
  	if (req->n_ssids) {
-@@ -6452,6 +6460,9 @@
+@@ -6452,6 +6462,9 @@
  			arg->ssids[i].len  = req->ssids[i].ssid_len;
  			arg->ssids[i].ssid = req->ssids[i].ssid;
  		}
@@ -29,7 +40,7 @@
  	} else {
  		arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
  	}
-@@ -7986,7 +7997,12 @@
+@@ -7986,7 +7999,12 @@
  	arg->dwell_time_passive = scan_time_msec;
  	arg->max_scan_time = scan_time_msec;
  	arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
@@ -43,7 +54,23 @@
  	arg->burst_duration_ms = duration;
  
  	ret = ath10k_start_scan(ar, arg);
-@@ -9869,6 +9885,7 @@
+@@ -9536,6 +9554,7 @@
+ 	.flags			= (_flags), \
+ 	.max_antenna_gain	= 0, \
+ 	.max_power		= 30, \
++	.max_reg_power		= 20, \
+ }
+ 
+ #define CHAN5G(_channel, _freq, _flags) { \
+@@ -9545,6 +9564,7 @@
+ 	.flags			= (_flags), \
+ 	.max_antenna_gain	= 0, \
+ 	.max_power		= 30, \
++	.max_reg_power		= 20, \
+ }
+ 
+ static const struct ieee80211_channel ath10k_2ghz_channels[] = {
+@@ -9869,6 +9889,7 @@
  #define WRD_METHOD "WRDD"
  #define WRDD_WIFI  (0x07)
  
@@ -51,7 +78,7 @@
  static u32 ath10k_mac_wrdd_get_mcc(struct ath10k *ar, union acpi_object *wrdd)
  {
  	union acpi_object *mcc_pkg;
-@@ -9951,6 +9968,13 @@
+@@ -9951,6 +9972,13 @@
  	*rd |= COUNTRY_ERD_FLAG;
  	return 0;
  }

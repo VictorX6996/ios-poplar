@@ -25,10 +25,10 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
  }
 
 +/*
-+ * poplar: read-only access to other GPT partitions on LUNs 0-5 (modem firmware in
-+ * modem partition). Never writes; the LUN0 GPT fence state is untouched.
++ * poplar: read-only access to other GPT partitions on LUNs 0-5 (modem, TA, vendor,
++ * RMTFS partitions). Never writes; the LUN0 GPT fence state is untouched.
 + */
-+static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[8];
++static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[16];
 +static unsigned part_cached;
 +
 +static int
@@ -140,7 +140,7 @@ diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,11071 @@
+@@ -0,0 +1,11553 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -9422,11 +9422,11 @@ new file mode 100644
 +	if (kernel_thread_start(s5b_qrtr_thread, NULL, &s5b_qrtr_th) != KERN_SUCCESS) {
 +		s5b_qrtr_th = THREAD_NULL;
 +		s5b_qrtr_threaded = false;
-+		printf("WIFI PROBE: [d9x] could not start the poplar-mpss-qrtr thread\n");
++		printf("WIFI PROBE: [d9y] could not start the poplar-mpss-qrtr thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(s5b_qrtr_th, "poplar-mpss-qrtr");
-+	printf("WIFI PROBE: [d9x] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
++	printf("WIFI PROBE: [d9y] poplar-mpss-qrtr thread started (MPSS services stay served)\n");
 +}
 +
 +/* ---- d9w: the radio's own MAC address. Never printed: only where it came from. ---------------------- */
@@ -10263,41 +10263,523 @@ new file mode 100644
 +	return (s5b.ipcrtr_open_acked && s5b.ipcrtr_rem_open);
 +}
 +
++/*
++ * d9y: read-only ext4 file loader for UFS "vendor" (/firmware/wlan/qca_cld/bdwlan.bin).
++ * Uses static .bss scratch buffers (zero 4 KB stack frames) and sweet_ufs_read_part() only.
++ */
++static uint8_t s_ext4_sb_buf[1024]  __attribute__((aligned(8)));
++static uint8_t s_ext4_blk_buf[4096] __attribute__((aligned(8)));
++static uint8_t s_ext4_ind_buf[4096] __attribute__((aligned(8)));
++static uint8_t s_ext4_ino_buf[1024] __attribute__((aligned(8)));
++
++struct s5b_ext4_fs {
++	char     part[16];
++	uint32_t bsize;
++	uint32_t inodes_count;
++	uint32_t inodes_per_group;
++	uint32_t inode_size;
++	uint32_t desc_size;
++	uint64_t gdt_off;
++	bool     is_64bit;
++};
++
++static bool
++s5b_ext4_copy_str(char *dst, uint32_t cap, const char *src)
++{
++	uint32_t n = (uint32_t)sweet_str_len(src);
++	if (cap == 0u || n >= cap) {
++		return false;
++	}
++	memcpy(dst, src, n + 1u);
++	return true;
++}
++
++static bool
++s5b_ext4_open(const char *part, struct s5b_ext4_fs *fs)
++{
++	if (sweet_ufs_read_part(part, 1024ULL, s_ext4_sb_buf, 1024ULL) != 0) {
++		return false;
++	}
++	if (s5b_rd_le16(s_ext4_sb_buf + 0x38u) != 0xef53u) {
++		return false;
++	}
++	uint32_t log_bsize = s5b_rd_le32(s_ext4_sb_buf + 0x18u);
++	if (log_bsize > 2u) {
++		return false;
++	}
++	uint32_t bsize = 1024u << log_bsize;
++	uint32_t first_data_blk = s5b_rd_le32(s_ext4_sb_buf + 0x14u);
++	uint32_t inodes_count = s5b_rd_le32(s_ext4_sb_buf + 0x00u);
++	uint32_t ipg = s5b_rd_le32(s_ext4_sb_buf + 0x28u);
++	uint32_t rev = s5b_rd_le32(s_ext4_sb_buf + 0x4cu);
++	uint32_t ino_sz = (rev >= 1u) ? (uint32_t)s5b_rd_le16(s_ext4_sb_buf + 0x58u) : 128u;
++	uint32_t incompat = s5b_rd_le32(s_ext4_sb_buf + 0x60u);
++	uint16_t raw_dsz = s5b_rd_le16(s_ext4_sb_buf + 0xfeu);
++	bool is_64 = ((incompat & 0x80u) != 0u) && (raw_dsz >= 64u);
++	uint32_t dsz = is_64 ? (uint32_t)raw_dsz : 32u;
++
++	if (ipg == 0u || inodes_count < 2u || ino_sz < 128u ||
++	    ino_sz > sizeof(s_ext4_ino_buf) || dsz < 32u || dsz > 1024u) {
++		return false;
++	}
++	if (!s5b_ext4_copy_str(fs->part, sizeof(fs->part), part)) {
++		return false;
++	}
++	fs->bsize = bsize;
++	fs->inodes_count = inodes_count;
++	fs->inodes_per_group = ipg;
++	fs->inode_size = ino_sz;
++	fs->desc_size = dsz;
++	fs->gdt_off = ((uint64_t)first_data_blk + 1ULL) * (uint64_t)bsize;
++	fs->is_64bit = is_64;
++	return true;
++}
++
++static bool
++s5b_ext4_load_inode(const struct s5b_ext4_fs *fs, uint32_t ino, uint8_t *ino_out)
++{
++	if (ino == 0u || ino > fs->inodes_count) {
++		return false;
++	}
++	uint32_t grp = (ino - 1u) / fs->inodes_per_group;
++	uint32_t idx = (ino - 1u) % fs->inodes_per_group;
++	uint8_t gd[64];
++	uint32_t gd_read = fs->is_64bit ? 64u : 32u;
++
++	if (sweet_ufs_read_part(fs->part, fs->gdt_off + (uint64_t)grp * (uint64_t)fs->desc_size,
++	    gd, gd_read) != 0) {
++		return false;
++	}
++	uint64_t it_blk = (uint64_t)s5b_rd_le32(gd + 0x08u);
++	if (fs->is_64bit) {
++		it_blk |= ((uint64_t)s5b_rd_le32(gd + 0x28u) << 32);
++	}
++	if (it_blk == 0ULL) {
++		return false;
++	}
++	uint64_t ino_off = it_blk * (uint64_t)fs->bsize + (uint64_t)idx * (uint64_t)fs->inode_size;
++	return sweet_ufs_read_part(fs->part, ino_off, ino_out, fs->inode_size) == 0;
++}
++
++static uint64_t
++s5b_ext4_inode_size(const uint8_t *ino_buf)
++{
++	uint16_t mode = s5b_rd_le16(ino_buf + 0x00u);
++	uint64_t sz = (uint64_t)s5b_rd_le32(ino_buf + 0x04u);
++	if ((mode & 0xf000u) == 0x8000u) {
++		sz |= ((uint64_t)s5b_rd_le32(ino_buf + 0x6cu) << 32);
++	}
++	return sz;
++}
++
++static bool
++s5b_ext4_map_lblk(const struct s5b_ext4_fs *fs, const uint8_t *ino_buf,
++    uint32_t lblk, uint64_t *out_pblk, bool *out_hole)
++{
++	uint32_t flags = s5b_rd_le32(ino_buf + 0x20u);
++	if ((flags & 0x00000800u) != 0u || (flags & 0x10000000u) != 0u) {
++		return false;
++	}
++	if ((flags & 0x00080000u) != 0u) {
++		const uint8_t *node = ino_buf + 0x28u;
++		uint32_t node_cap = 60u;
++		uint16_t prev_depth = 0xffffu;
++
++		for (unsigned hop = 0u; hop < 6u; hop++) {
++			if (s5b_rd_le16(node + 0u) != 0xf30au) {
++				return false;
++			}
++			uint16_t entries = s5b_rd_le16(node + 2u);
++			uint16_t max_ent = s5b_rd_le16(node + 4u);
++			uint16_t depth = s5b_rd_le16(node + 6u);
++			if (entries > max_ent || 12u + (uint32_t)entries * 12u > node_cap ||
++			    depth >= prev_depth) {
++				return false;
++			}
++			if (depth == 0u) {
++				for (uint16_t e = 0u; e < entries; e++) {
++					const uint8_t *ep = node + 12u + (uint32_t)e * 12u;
++					uint32_t ee_blk = s5b_rd_le32(ep + 0u);
++					uint16_t ee_raw = s5b_rd_le16(ep + 4u);
++					bool uninit = (ee_raw > 0x8000u);
++					uint32_t ee_len = uninit ? (uint32_t)(ee_raw - 0x8000u) : (uint32_t)ee_raw;
++					uint64_t ee_start = (uint64_t)s5b_rd_le32(ep + 8u) |
++					    ((uint64_t)s5b_rd_le16(ep + 6u) << 32);
++					if (ee_len > 0u && lblk >= ee_blk && lblk - ee_blk < ee_len) {
++						*out_pblk = ee_start + (uint64_t)(lblk - ee_blk);
++						*out_hole = (uninit || *out_pblk == 0ULL);
++						return true;
++					}
++				}
++				*out_pblk = 0ULL;
++				*out_hole = true;
++				return true;
++			}
++			if (entries == 0u) {
++				*out_pblk = 0ULL;
++				*out_hole = true;
++				return true;
++			}
++			uint16_t chosen = 0u;
++			bool found_idx = false;
++			for (uint16_t e = 0u; e < entries; e++) {
++				uint32_t ei_blk = s5b_rd_le32(node + 12u + (uint32_t)e * 12u);
++				if (ei_blk <= lblk) {
++					chosen = e;
++					found_idx = true;
++				} else {
++					break;
++				}
++			}
++			if (!found_idx) {
++				*out_pblk = 0ULL;
++				*out_hole = true;
++				return true;
++			}
++			const uint8_t *ip = node + 12u + (uint32_t)chosen * 12u;
++			uint64_t leaf = (uint64_t)s5b_rd_le32(ip + 4u) |
++			    ((uint64_t)s5b_rd_le16(ip + 8u) << 32);
++			if (leaf == 0ULL ||
++			    sweet_ufs_read_part(fs->part, leaf * (uint64_t)fs->bsize,
++			    s_ext4_ind_buf, fs->bsize) != 0) {
++				return false;
++			}
++			node = s_ext4_ind_buf;
++			node_cap = fs->bsize;
++			prev_depth = depth;
++		}
++		return false;
++	}
++
++	if (lblk < 12u) {
++		uint32_t p = s5b_rd_le32(ino_buf + 0x28u + lblk * 4u);
++		*out_pblk = (uint64_t)p;
++		*out_hole = (p == 0u);
++		return true;
++	}
++	uint32_t per_blk = fs->bsize / 4u;
++	if (lblk - 12u < per_blk) {
++		uint32_t ind = s5b_rd_le32(ino_buf + 0x28u + 48u);
++		if (ind == 0u) {
++			*out_pblk = 0ULL;
++			*out_hole = true;
++			return true;
++		}
++		if (sweet_ufs_read_part(fs->part, (uint64_t)ind * (uint64_t)fs->bsize,
++		    s_ext4_ind_buf, fs->bsize) != 0) {
++			return false;
++		}
++		uint32_t p = s5b_rd_le32(s_ext4_ind_buf + (lblk - 12u) * 4u);
++		*out_pblk = (uint64_t)p;
++		*out_hole = (p == 0u);
++		return true;
++	}
++	return false;
++}
++
++static bool
++s5b_ext4_dir_lookup(const struct s5b_ext4_fs *fs, const uint8_t *dir_ino_buf,
++    const char *comp, uint32_t comp_len, uint32_t *out_ino)
++{
++	if ((s5b_rd_le16(dir_ino_buf + 0x00u) & 0xf000u) != 0x4000u ||
++	    comp_len == 0u || comp_len > 255u) {
++		return false;
++	}
++	uint64_t dsize = s5b_ext4_inode_size(dir_ino_buf);
++	uint64_t nblks64 = (dsize + (uint64_t)fs->bsize - 1ULL) / (uint64_t)fs->bsize;
++	if (nblks64 == 0ULL || nblks64 > 4096ULL) {
++		return false;
++	}
++	uint32_t nblks = (uint32_t)nblks64;
++	for (uint32_t lblk = 0u; lblk < nblks; lblk++) {
++		uint64_t pblk = 0ULL;
++		bool hole = false;
++		if (!s5b_ext4_map_lblk(fs, dir_ino_buf, lblk, &pblk, &hole)) {
++			return false;
++		}
++		if (hole) {
++			continue;
++		}
++		if (sweet_ufs_read_part(fs->part, pblk * (uint64_t)fs->bsize,
++		    s_ext4_blk_buf, fs->bsize) != 0) {
++			return false;
++		}
++		uint32_t limit = fs->bsize;
++		uint64_t blk_end = (uint64_t)(lblk + 1u) * (uint64_t)fs->bsize;
++		if (blk_end > dsize) {
++			limit = (uint32_t)(dsize - (uint64_t)lblk * (uint64_t)fs->bsize);
++		}
++		uint32_t pos = 0u;
++		while (pos + 8u <= limit) {
++			uint32_t dino = s5b_rd_le32(s_ext4_blk_buf + pos);
++			uint16_t rec_len = s5b_rd_le16(s_ext4_blk_buf + pos + 4u);
++			uint8_t name_len = s_ext4_blk_buf[pos + 6u];
++			if (rec_len < 8u || (rec_len & 3u) != 0u || pos + (uint32_t)rec_len > fs->bsize) {
++				break;
++			}
++			if (dino != 0u && (uint32_t)name_len == comp_len &&
++			    pos + 8u + (uint32_t)name_len <= pos + (uint32_t)rec_len &&
++			    memcmp(s_ext4_blk_buf + pos + 8u, comp, comp_len) == 0) {
++				*out_ino = dino;
++				return true;
++			}
++			pos += (uint32_t)rec_len;
++		}
++	}
++	return false;
++}
++
++static bool
++s5b_ext4_read_symlink(const struct s5b_ext4_fs *fs, const uint8_t *ino_buf,
++    char *out_target, uint32_t max_target)
++{
++	uint64_t fsize = s5b_ext4_inode_size(ino_buf);
++	if (fsize == 0ULL || fsize >= (uint64_t)max_target || fsize > (uint64_t)fs->bsize) {
++		return false;
++	}
++	uint32_t flags = s5b_rd_le32(ino_buf + 0x20u);
++	if (((flags & 0x00080000u) != 0u) && (s5b_rd_le16(ino_buf + 0x28u) == 0xf30au)) {
++		uint64_t pblk = 0ULL;
++		bool hole = false;
++		if (!s5b_ext4_map_lblk(fs, ino_buf, 0u, &pblk, &hole) || hole) {
++			return false;
++		}
++		if (sweet_ufs_read_part(fs->part, pblk * (uint64_t)fs->bsize,
++		    s_ext4_blk_buf, fs->bsize) != 0) {
++			return false;
++		}
++		memcpy(out_target, s_ext4_blk_buf, (size_t)fsize);
++	} else if (fsize < 60ULL) {
++		memcpy(out_target, ino_buf + 0x28u, (size_t)fsize);
++	} else {
++		uint64_t pblk = 0ULL;
++		bool hole = false;
++		if (!s5b_ext4_map_lblk(fs, ino_buf, 0u, &pblk, &hole) || hole) {
++			return false;
++		}
++		if (sweet_ufs_read_part(fs->part, pblk * (uint64_t)fs->bsize,
++		    s_ext4_blk_buf, fs->bsize) != 0) {
++			return false;
++		}
++		memcpy(out_target, s_ext4_blk_buf, (size_t)fsize);
++	}
++	out_target[fsize] = '\0';
++	return true;
++}
++
++static bool
++s5b_ext4_read_path(const char *initial_part, const char *rel_path,
++    uint8_t *dst, uint32_t max_len, uint32_t *out_len)
++{
++	struct s5b_ext4_fs fs;
++	char cur_path[256];
++	char target[192];
++	char merged[256];
++
++	if (!s5b_ext4_open(initial_part, &fs) ||
++	    !s5b_ext4_copy_str(cur_path, sizeof(cur_path), rel_path)) {
++		return false;
++	}
++
++	uint32_t cur_ino = 2u;
++	uint32_t pos = 0u;
++	unsigned symlinks = 0u;
++
++	while (cur_path[pos] != '\0') {
++		while (cur_path[pos] == '/') {
++			pos++;
++		}
++		if (cur_path[pos] == '\0') {
++			break;
++		}
++		uint32_t cstart = pos;
++		while (cur_path[pos] != '\0' && cur_path[pos] != '/') {
++			pos++;
++		}
++		uint32_t clen = pos - cstart;
++		if (clen == 1u && cur_path[cstart] == '.') {
++			continue;
++		}
++		if (!s5b_ext4_load_inode(&fs, cur_ino, s_ext4_ino_buf)) {
++			return false;
++		}
++		uint32_t next_ino = 0u;
++		if (!s5b_ext4_dir_lookup(&fs, s_ext4_ino_buf, cur_path + cstart, clen, &next_ino)) {
++			return false;
++		}
++		if (!s5b_ext4_load_inode(&fs, next_ino, s_ext4_ino_buf)) {
++			return false;
++		}
++		uint16_t mode = s5b_rd_le16(s_ext4_ino_buf + 0x00u) & 0xf000u;
++		if (mode == 0xa000u) {
++			if (++symlinks > 8u) {
++				return false;
++			}
++			if (!s5b_ext4_read_symlink(&fs, s_ext4_ino_buf, target, sizeof(target))) {
++				return false;
++			}
++			const char *t_start = target;
++			if (target[0] == '/') {
++				const char *want_part = NULL;
++				if (strncmp(target, "/vendor/", 8u) == 0) {
++					want_part = "vendor";
++					t_start = target + 7;
++				} else if (strncmp(target, "/oem/", 5u) == 0) {
++					want_part = "oem";
++					t_start = target + 4;
++				} else if (strncmp(target, "/persist/", 9u) == 0) {
++					want_part = "persist";
++					t_start = target + 8;
++				} else if (strncmp(target, "/system/", 8u) == 0) {
++					want_part = "system";
++					t_start = target;
++				}
++				if (want_part != NULL && strcmp(fs.part, want_part) != 0) {
++					if (!s5b_ext4_open(want_part, &fs)) {
++						return false;
++					}
++				}
++				cur_ino = 2u;
++				if (want_part != NULL && strcmp(want_part, "system") == 0) {
++					uint32_t sys_ino = 0u;
++					if (!s5b_ext4_load_inode(&fs, 2u, s_ext4_ino_buf) ||
++					    !s5b_ext4_dir_lookup(&fs, s_ext4_ino_buf, "system", 6u, &sys_ino)) {
++						t_start = target + 7;
++					}
++				}
++			}
++			uint32_t tlen = (uint32_t)sweet_str_len(t_start);
++			uint32_t rlen = (uint32_t)sweet_str_len(cur_path + pos);
++			if (tlen + rlen >= sizeof(merged)) {
++				return false;
++			}
++			memcpy(merged, t_start, tlen);
++			memcpy(merged + tlen, cur_path + pos, rlen + 1u);
++			memcpy(cur_path, merged, tlen + rlen + 1u);
++			pos = 0u;
++		} else {
++			cur_ino = next_ino;
++			if (cur_path[pos] != '\0' && mode != 0x4000u) {
++				return false;
++			}
++		}
++	}
++
++	if (!s5b_ext4_load_inode(&fs, cur_ino, s_ext4_ino_buf)) {
++		return false;
++	}
++	if ((s5b_rd_le16(s_ext4_ino_buf + 0x00u) & 0xf000u) != 0x8000u) {
++		return false;
++	}
++	uint64_t fsize = s5b_ext4_inode_size(s_ext4_ino_buf);
++	if (fsize == 0ULL || fsize > (uint64_t)max_len) {
++		return false;
++	}
++	uint32_t total = (uint32_t)fsize;
++	uint32_t off = 0u;
++	uint32_t lblk = 0u;
++	while (off < total) {
++		uint32_t chunk = total - off;
++		if (chunk > fs.bsize) {
++			chunk = fs.bsize;
++		}
++		uint64_t pblk = 0ULL;
++		bool hole = false;
++		if (!s5b_ext4_map_lblk(&fs, s_ext4_ino_buf, lblk, &pblk, &hole)) {
++			return false;
++		}
++		if (hole) {
++			memset(dst + off, 0, chunk);
++		} else {
++			if (sweet_ufs_read_part(fs.part, pblk * (uint64_t)fs.bsize,
++			    s_ext4_blk_buf, fs.bsize) != 0) {
++				return false;
++			}
++			memcpy(dst + off, s_ext4_blk_buf, chunk);
++		}
++		off += chunk;
++		lblk++;
++	}
++	*out_len = total;
++	return true;
++}
++
 +static bool
 +s5b_wlfw_download_bdf(uint32_t board_id)
 +{
 +	char bdf_name[24];
++	char board_cand[24];
++	char vpath[64];
 +	const char *hex = "0123456789abcdef";
++	const char *bdf_source = "modem-fat16";
 +	uint32_t bclus = 0u, bsize = 0u;
++	bool has_board_cand = false;
 +	bool found = false;
++	int vendor_bdf = 1;
++
++	(void)PE_parse_boot_argn("wlan_vendor_bdf", &vendor_bdf, sizeof(vendor_bdf));
 +
 +	if (board_id >= 0x100u && board_id <= 0xfffu) {
-+		memcpy(bdf_name, "bdwlan.", 7);
-+		bdf_name[7]  = hex[(board_id >> 8) & 0xfu];
-+		bdf_name[8]  = hex[(board_id >> 4) & 0xfu];
-+		bdf_name[9]  = hex[board_id & 0xfu];
-+		bdf_name[10] = '\0';
-+		found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
++		memcpy(board_cand, "bdwlan.", 7);
++		board_cand[7]  = hex[(board_id >> 8) & 0xfu];
++		board_cand[8]  = hex[(board_id >> 4) & 0xfu];
++		board_cand[9]  = hex[board_id & 0xfu];
++		board_cand[10] = '\0';
++		has_board_cand = true;
 +	} else if (board_id > 0u && board_id < 0xffu) {
-+		memcpy(bdf_name, "bdwlan.b", 8);
-+		bdf_name[8]  = hex[(board_id >> 4) & 0xfu];
-+		bdf_name[9]  = hex[board_id & 0xfu];
-+		bdf_name[10] = '\0';
-+		found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
++		memcpy(board_cand, "bdwlan.b", 8);
++		board_cand[8]  = hex[(board_id >> 4) & 0xfu];
++		board_cand[9]  = hex[board_id & 0xfu];
++		board_cand[10] = '\0';
++		has_board_cand = true;
 +	}
++
++	if (vendor_bdf > 0) {
++		if (has_board_cand) {
++			memcpy(vpath, "/firmware/wlan/qca_cld/", 23);
++			memcpy(vpath + 23, board_cand, 11);
++			if (s5b_ext4_read_path("vendor", vpath, s_5b_bdf_buf,
++			    (uint32_t)sizeof(s_5b_bdf_buf), &bsize)) {
++				memcpy(bdf_name, board_cand, 11);
++				bdf_source = "vendor-ext4";
++				found = true;
++			}
++		}
++		if (!found && s5b_ext4_read_path("vendor", "/firmware/wlan/qca_cld/bdwlan.bin",
++		    s_5b_bdf_buf, (uint32_t)sizeof(s_5b_bdf_buf), &bsize)) {
++			memcpy(bdf_name, "bdwlan.bin", 11);
++			bdf_source = "vendor-ext4";
++			found = true;
++		}
++	}
++
 +	if (!found) {
-+		memcpy(bdf_name, "bdwlan.bin", 11);
-+		found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
-+	}
-+	if (!found || bsize == 0u || bsize > sizeof(s_5b_bdf_buf)) {
-+		printf("WIFI PROBE: [5B.4] ERROR: BDF '%s' missing or oversized (%u B)\n", bdf_name, bsize);
-+		return false;
-+	}
-+	if (sweet_modem_fat16_read_slice(bclus, bsize, 0u, bsize, s_5b_bdf_buf) != 0) {
-+		printf("WIFI PROBE: [5B.4] ERROR: failed reading BDF '%s'\n", bdf_name);
-+		return false;
++		if (has_board_cand) {
++			memcpy(bdf_name, board_cand, 11);
++			found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
++		}
++		if (!found) {
++			memcpy(bdf_name, "bdwlan.bin", 11);
++			found = sweet_modem_fat16_lookup_filename(bdf_name, &bclus, &bsize);
++		}
++		if (!found || bsize == 0u || bsize > sizeof(s_5b_bdf_buf)) {
++			printf("WIFI PROBE: [5B.4] ERROR: BDF '%s' missing or oversized (%u B)\n", bdf_name, bsize);
++			return false;
++		}
++		if (sweet_modem_fat16_read_slice(bclus, bsize, 0u, bsize, s_5b_bdf_buf) != 0) {
++			printf("WIFI PROBE: [5B.4] ERROR: failed reading BDF '%s'\n", bdf_name);
++			return false;
++		}
++		bdf_source = "modem-fat16";
 +	}
 +	s_5b_bdf_size = bsize;
++
++	uint16_t bdf_chk = (bsize >= 12u) ? s5b_rd_le16(s_5b_bdf_buf + 0x0au) : 0u;
++	unsigned fem_iso  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0831u] : 0u;
++	unsigned fem_xpa  = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0832u] : 0u;
++	unsigned fem_xlna = (bsize > 0x0833u) ? (unsigned)s_5b_bdf_buf[0x0833u] : 0u;
++	printf("WIFI PROBE: [5B.4] [d9y] BDF source=%s name='%s' size=%u chk=0x%04x fem5g=%u/%u/%u\n",
++	    bdf_source, bdf_name, bsize, bdf_chk, fem_iso, fem_xpa, fem_xlna);
 +
 +	printf("WIFI PROBE: [5B.4] Streaming BDF '%s' (%u B) via QMI_WLFW_BDF_DOWNLOAD_REQ...\n",
 +	    bdf_name, bsize);
@@ -10639,7 +11121,7 @@ new file mode 100644
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d9x] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	printf("WIFI PROBE: [d9y] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}
@@ -10773,7 +11255,7 @@ new file mode 100644
 +{
 +	int err = hakios_lx_start();
 +
-+	printf("WIFI PROBE: [d9x] ath10k lx_start() -> %d\n", err);
++	printf("WIFI PROBE: [d9y] ath10k lx_start() -> %d\n", err);
 +	thread_terminate(current_thread());
 +}
 +
@@ -10785,7 +11267,7 @@ new file mode 100644
 +
 +	(void)PE_parse_boot_argn("wlan_ath10k", &wlan_ath10k, sizeof(wlan_ath10k));
 +	if (wlan_ath10k <= 0) {
-+		printf("WIFI PROBE: [d9x] wlan_ath10k=%d: ath10k and en0 are not started\n", wlan_ath10k);
++		printf("WIFI PROBE: [d9y] wlan_ath10k=%d: ath10k and en0 are not started\n", wlan_ath10k);
 +		return;
 +	}
 +	hakios_qmi_set_transport(&poplar_qrtr_ops);
@@ -10793,12 +11275,12 @@ new file mode 100644
 +	hakios_net_init();
 +	hakios_lx_net_early();          /* en0 and the registry entries exist before launchd asks for them */
 +	if (kernel_thread_start(s5b_ath10k_thread, NULL, &th) != KERN_SUCCESS) {
-+		printf("WIFI PROBE: [d9x] could not start the poplar-ath10k-init thread\n");
++		printf("WIFI PROBE: [d9y] could not start the poplar-ath10k-init thread\n");
 +		return;
 +	}
 +	thread_set_thread_name(th, "poplar-ath10k-init");
 +	thread_deallocate(th);
-+	printf("WIFI PROBE: [d9x] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
++	printf("WIFI PROBE: [d9y] poplar-ath10k-init thread started (rollback: wlan_ath10k=0)\n");
 +}
 +
 +static void

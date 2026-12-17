@@ -145,10 +145,10 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
  }
 
 +/*
-+ * poplar: read-only access to other GPT partitions on LUNs 0-5 (modem firmware in
-+ * modem partition). Never writes; the LUN0 GPT fence state is untouched.
++ * poplar: read-only access to other GPT partitions on LUNs 0-5 (modem, TA, vendor,
++ * RMTFS partitions). Never writes; the LUN0 GPT fence state is untouched.
 + */
-+static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[8];
++static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[16];
 +static unsigned part_cached;
 +
 +static int

@@ -105,7 +105,12 @@ poplar_gic_find(uint32_t intid)
 	return NULL;
 }
 
+kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 void gic_v3_spi_mask(uint32_t intid);
+void gic_v3_spi_unmask(uint32_t intid);
+void gic_v3_spi_detach(uint32_t intid);
+uint64_t gic_v3_spi_count(uint32_t intid);
+bool sweet_gic_spi_dispatch(uint32_t intid);
 
 kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
@@ -161,7 +166,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	mpidr_hi = (uint32_t)((mpidr >> 32) & 0xffu);
 	gicd_wr(GICD_IROUTER(intid), mpidr_lo);
 	gicd_wr(GICD_IROUTER(intid) + 4u, mpidr_hi);
-	__builtin_arm_dsb(DSB_SY);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	gicd_wait_rwp();
 
 	__atomic_store_n(&slot->intid, intid, __ATOMIC_RELEASE);        /* the handler may be called from here on once unmasked */
@@ -176,7 +181,7 @@ gic_v3_spi_mask(uint32_t intid)
 		return;
 	}
 	gicd_wr(GICD_ICENABLER(intid / 32u), 1u << (intid % 32u));
-	__builtin_arm_dsb(DSB_SY);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	gicd_wait_rwp();
 }
 
@@ -187,7 +192,7 @@ gic_v3_spi_unmask(uint32_t intid)
 		return;
 	}
 	gicd_wr(GICD_ISENABLER(intid / 32u), 1u << (intid % 32u));
-	__builtin_arm_dsb(DSB_SY);
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 void

@@ -777,7 +777,7 @@ index c0151d5..aa0ce39 100644
  {
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..3fc5329
+index 0000000..3575253
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
 @@ -0,0 +1,1203 @@
@@ -1624,7 +1624,7 @@ index 0000000..3fc5329
 +	struct msm_gem_submit_cmd *cmds = NULL;
 +	uint64_t addresses[GPU_SUBMIT_CMDS];
 +	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
-+	uint64_t began, nanos = 0, again = 0;
++	uint64_t began, nanos = 0, again = 0, ctxKey = 0;
 +	IOReturn ret = kIOReturnBadArgument;
 +
 +	if (request->nr_cmds == 0u || request->nr_cmds > GPU_SUBMIT_CMDS ||
@@ -1714,7 +1714,7 @@ index 0000000..3fc5329
 +			continue;
 +		}
 +		if (b->surface != NULL) {
-+			uint32_t seed = *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
++			uint32_t seed = ((const volatile uint32_t *)b->surface->state->getBytesNoCopy())[3];
 +
 +			if (seed == b->seed && !b->seen && began - b->pushed < again) {
 +				continue;
@@ -1731,7 +1731,7 @@ index 0000000..3fc5329
 +	gGPUStat.flushing += mach_absolute_time() - began;
 +	gGPUStat.buffers += request->nr_bos;
 +
-+	uint64_t ctxKey = ((uint64_t)fClientID << 32) | (uint64_t)request->queueid;
++	ctxKey = ((uint64_t)fClientID << 32) | (uint64_t)request->queueid;
 +	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 +		if (cmds[i].type == MSM_SUBMIT_CMD_IB_TARGET_BUF) {
 +			continue;

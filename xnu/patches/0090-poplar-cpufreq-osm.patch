@@ -12,21 +12,21 @@ index 00871a8..45d88f9 100644
  bsd/dev/sweet_poplar_wifi_probe.c	standard
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 new file mode 100644
-index 0000000..9e74949
+index 0000000..5f7372c
 --- /dev/null
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,317 @@
 +/*
 + * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.1 read-only
-+ * CPU frequency / OSM / PLL / RCG / SAW4 / CPRh hardware state probe and
-+ * calibrated CNTPCT_EL0 cycle-loop MHz benchmark.
++ * CPU frequency / OSM / PLL / RCG / SAW4 hardware state probe and calibrated
++ * CNTPCT_EL0 cycle-loop MHz benchmark.
 + *
 + * Strictly read-only (zero MMIO writes):
 + *   - OSM (0x179c0000, pwrcl +0x0000 / perfcl +0x2000): ONLY HLOS +0x1000..+0x1fff
 + *     offsets are read; +0x0000..+0x0fff (including SEQ_REG) are TZ/XPU-protected.
 + *   - SAW4 (0x17912000 / 0x17812000): ONLY +0xc18 (SAW4_PMIC_STS) is read.
-+ *   - CPRh (0x179c8000 / 0x179c4000): ONLY read when GCC_HMSS_RBCPR_CBCR
-+ *     (0x00100000 + 0x48008) has CLK_OFF (bit 31) == 0.
++ *   - CPRh is never mapped or read (uninitialized by XBL; d13a boot proved
++ *     steps 1..7 above read cleanly while CPRh triggered SError).
 + *
 + * Boot-arg sweetcpufreq=0 skips the probe (default 1).
 + */
@@ -52,15 +52,11 @@ index 0000000..9e74949
 +#define POPLAR_PERFCL_PLL_PA    0x17816000u
 +#define POPLAR_OSM_PA           0x179c0000u
 +#define POPLAR_OSM_SZ           0x00004000u
-+#define POPLAR_CPRH_APC1_PA     0x179c4000u
-+#define POPLAR_CPRH_APC0_PA     0x179c8000u
-+#define POPLAR_CPRH_SZ          0x00004000u
 +#define POPLAR_APM_PA           0x179d0000u
 +#define POPLAR_APCS_COMMON_PA   0x179d1000u
 +
 +/* GCC clock register offsets (MSM8998). */
 +#define GCC_HMSS_RBCPR_CBCR     0x48008u
-+#define GCC_CLK_OFF_BIT         0x80000000u
 +
 +/* SAW4 HLOS-readable PMIC status offset (the ONLY SAW4 offset read). */
 +#define SAW4_PMIC_STS_OFF       0x0c18u
@@ -222,25 +218,6 @@ index 0000000..9e74949
 +	}
 +}
 +
-+static void
-+cpufreq_dump_cprh(const char *tag, vm_offset_t pa)
-+{
-+	vm_offset_t va = ml_io_map(pa, POPLAR_CPRH_SZ);
-+	if (!va) {
-+		printf("SWEET CPUFREQ: cprh_%s map failed (pa=%#lx)\n", tag, (unsigned long)pa);
-+		return;
-+	}
-+	uint32_t r0004 = cpufreq_rd32(va, 0x0004u);
-+	uint32_t r0008 = cpufreq_rd32(va, 0x0008u);
-+	uint32_t r07f8 = cpufreq_rd32(va, 0x07f8u);
-+	uint32_t r3000 = cpufreq_rd32(va, 0x3000u);
-+	uint32_t r3a00 = cpufreq_rd32(va, 0x3a00u);
-+	uint32_t r3aa0 = cpufreq_rd32(va, 0x3aa0u);
-+	uint32_t r3aa4 = cpufreq_rd32(va, 0x3aa4u);
-+	printf("SWEET CPUFREQ: cprh_%s r4=%#x r8=%#x r7f8=%#x r3000=%#x r3a00=%#x r3aa0=%#x r3aa4=%#x\n",
-+	    tag, r0004, r0008, r07f8, r3000, r3a00, r3aa0, r3aa4);
-+}
-+
 +void sweet_cpufreq_init(void);
 +
 +void
@@ -251,18 +228,17 @@ index 0000000..9e74949
 +	uint64_t cntfrq = 0ULL;
 +	uint64_t mpidr = cpufreq_read_mpidr();
 +	uint32_t loop_mhz;
-+	uint32_t rbcpr_cbcr = GCC_CLK_OFF_BIT;
 +	vm_offset_t gcc_va, qfprom_va, pwr_rcg_va, perf_rcg_va;
 +	vm_offset_t apcs_va, apm_va, pwr_saw_va, perf_saw_va, osm_va;
 +
 +	(void)PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
 +	if (!on) {
-+		printf("SWEET CPUFREQ: [d13a] disabled by boot-arg sweetcpufreq=0\n");
++		printf("SWEET CPUFREQ: [d13a2] disabled by boot-arg sweetcpufreq=0\n");
 +		return;
 +	}
 +
 +	loop_mhz = cpufreq_measure_mhz(&dticks, &cntfrq);
-+	printf("SWEET CPUFREQ: [d13a] loop_mhz=%u (dticks=%llu cntfrq=%llu mpidr=%#llx)\n",
++	printf("SWEET CPUFREQ: [d13a2] loop_mhz=%u (dticks=%llu cntfrq=%llu mpidr=%#llx)\n",
 +	    loop_mhz, (unsigned long long)dticks, (unsigned long long)cntfrq,
 +	    (unsigned long long)mpidr);
 +
@@ -276,7 +252,7 @@ index 0000000..9e74949
 +		uint32_t r4805c = cpufreq_rd32(gcc_va, 0x4805cu);
 +		uint32_t r48060 = cpufreq_rd32(gcc_va, 0x48060u);
 +		uint32_t r4808c = cpufreq_rd32(gcc_va, 0x4808cu);
-+		rbcpr_cbcr = cpufreq_rd32(gcc_va, GCC_HMSS_RBCPR_CBCR);
++		uint32_t rbcpr_cbcr = cpufreq_rd32(gcc_va, GCC_HMSS_RBCPR_CBCR);
 +		printf("SWEET CPUFREQ: gcc vote=%#x slp=%#x rbcpr=%#x r48044=%#x r48048=%#x r4805c=%#x r48060=%#x r4808c=%#x\n",
 +		    vote, sleep_vote, rbcpr_cbcr, r48044, r48048, r4805c, r48060, r4808c);
 +	} else {
@@ -338,15 +314,7 @@ index 0000000..9e74949
 +		printf("SWEET CPUFREQ: osm map failed\n");
 +	}
 +
-+	/* 8. CPRh (ONLY when GCC_HMSS_RBCPR_CBCR CLK_OFF bit 31 == 0). */
-+	if ((rbcpr_cbcr & GCC_CLK_OFF_BIT) == 0u) {
-+		cpufreq_dump_cprh("apc0", POPLAR_CPRH_APC0_PA);
-+		cpufreq_dump_cprh("apc1", POPLAR_CPRH_APC1_PA);
-+	} else {
-+		printf("SWEET CPUFREQ: cprh skipped (rbcpr_cbcr=%#x CLK_OFF=1)\n", rbcpr_cbcr);
-+	}
-+
-+	/* 9. Publish measured boot CPU frequency to sysctl and gPEClockFrequencyInfo. */
++	/* 8. Publish measured boot CPU frequency to sysctl and gPEClockFrequencyInfo. */
 +	poplar_cpu_mhz = loop_mhz;
 +	poplar_cpu_boot_mhz = loop_mhz;
 +	if (loop_mhz > 0u) {
@@ -358,7 +326,7 @@ index 0000000..9e74949
 +	gPEClockFrequencyInfo.cpu_frequency_min_hz = POPLAR_CPU_MIN_HZ;
 +	gPEClockFrequencyInfo.cpu_frequency_max_hz = POPLAR_CPU_MAX_HZ;
 +
-+	printf("SWEET CPUFREQ: [d13a] sysctl hw.poplar_cpu_mhz=%u hw.cpufrequency=%llu (min=%llu max=%llu)\n",
++	printf("SWEET CPUFREQ: [d13a2] sysctl hw.poplar_cpu_mhz=%u hw.cpufrequency=%llu (min=%llu max=%llu)\n",
 +	    poplar_cpu_mhz,
 +	    (unsigned long long)gPEClockFrequencyInfo.cpu_frequency_hz,
 +	    (unsigned long long)gPEClockFrequencyInfo.cpu_frequency_min_hz,

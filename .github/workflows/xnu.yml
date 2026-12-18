@@ -18,6 +18,9 @@ on:
       wifi_ath10k:
         description: "1 = build the ath10k Wi-Fi driver object (wifi/lx, tools/mk-ath10k.py), 0 = bridge only"
         default: "1"
+      runner:
+        description: "GitHub hosted runner label (macos-15 or macos-15-intel)"
+        default: "macos-15"
   push:
     branches: [main]
     paths:
@@ -51,7 +54,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

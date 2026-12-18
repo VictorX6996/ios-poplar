@@ -150,6 +150,9 @@ jobs:
           grep -q '0x16d0' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1740' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'case 106:' xnu/bsd/dev/poplar_apple80211.c
+          test -f xnu/bsd/dev/sweet_cpufreq.c
+          grep -q '\[d13a\]' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q '0x179c0000' xnu/bsd/dev/sweet_cpufreq.c
           if [ "${WIFI_ATH10K:-1}" != "0" ]; then
             test -f xnu/bsd/poplar_ath10k/ath10k.o
           fi

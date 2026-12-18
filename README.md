@@ -67,11 +67,15 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-log-pull.ps1 -Which shim
   - `19.2 MHz` timer (`clock-frequency = 19200000`)
   - `/arm-io` (`0x0..0x20000000`) with `gic` (`0x17a00000`, `0x17b00000`), `ufs0` (`0x01da4000`), `wdt0`, and `disp0` (`0x9d400000`, `1080x1920`)
   - `D22AP` / `iPhone10,3` model identity for iOS 16 userland compatibility
-- [`xnu/patches/`](file:///d:/ios-port/xnu/patches/) (`0001..0085`) + [`.github/workflows/xnu.yml`](file:///d:/ios-port/.github/workflows/xnu.yml) build `xnu-8796` with:
+- [`xnu/patches/`](file:///d:/ios-port/xnu/patches/) (`0001..0090`) + [`.github/workflows/xnu.yml`](file:///d:/ios-port/.github/workflows/xnu.yml) build `xnu-8796` with:
   - `0080..0082`: ARMv8.0 (`-mcpu=cortex-a53`), no PAN, commpage `casa` -> `ldaxr/stxr`, userland LSE & `ldapr` trap emulator in `sleh.c`, Gold boot core `0x100`.
   - `0083`: Write-combine console framebuffer mapping.
   - [`0084-poplar-early-fb-watchdog-keys-scale.patch`](file:///d:/ios-port/xnu/patches/0084-poplar-early-fb-watchdog-keys-scale.patch): `poplar` early framebuffer (`0x9d400000` at `+0x1400000` inside `0x9c000000` 32M L2 block, `1080x1920`), MSM8998 APSS WDT keepalive (`0x17817000`), SPMI v3/v5 key driver (`0x0800f000`), and `1125x2436 -> 1080x1920` full-screen scaling in `SweetFramebuffer` + `SweetHID`.
   - [`0085-poplar-touch-synaptics-rmi4-qup.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-synaptics-rmi4-qup.patch): `poplar` Synaptics ClearPad `S332U` RMI4 touch driver over BLSP1 QUP5 I2C (`0x0c179000`) + RPM GLINK LDO28/LDO14 voting (`bsd/dev/sweet_poplar_touch.c`).
+  - [`0086-poplar-wifi-probe.patch`](file:///d:/ios-port/xnu/patches/0086-poplar-wifi-probe.patch) + [`0087-stage-ath10k.sh`](file:///d:/ios-port/xnu/patches/0087-stage-ath10k.sh): Qualcomm WCN3990 Wi-Fi (`ath10k` SNOC, MPSS/QRTR/RMTFS/MSA, `vendor` `bdwlan.bin`, 2.4/5 GHz, 0-boot-arg default).
+  - [`0088-poplar-usb-dwc3.patch`](file:///d:/ios-port/xnu/patches/0088-poplar-usb-dwc3.patch): MSM8998 Synopsys DWC3 (`0x0a800000`) + QUSB2 PHY v2 (`0x0c012000`) USB CDC-NCM Ethernet (`ue0`, `192.168.7.2/24`) + live UDP `:5140` kernel console.
+  - [`0089-poplar-battery-pmi8998.patch`](file:///d:/ios-port/xnu/patches/0089-poplar-battery-pmi8998.patch): PMI8998 (`SID 2`) FG-gen3 fuel gauge + SMB2 charger + `usb-pdphy@1700` 5V/9V USB-PD Sink + Sony `tlv=0..5` thermal/taper modulation.
+  - [`0090-poplar-cpufreq-osm.patch`](file:///d:/ios-port/xnu/patches/0090-poplar-cpufreq-osm.patch): MSM8998 v2.1 Gold cluster (`perfcl`, `0x100..0x103`) 20-OPP DVFS (`300.0..2361.6 MHz` `TURBO_L1`, `PM8998 S13` `644..988 mV`), Silver cluster (`pwrcl`) `300 MHz` idle park + PLL gate, Android `schedutil` + `100 ms` touch boost, and `TSENS0` (`0x010ab000`) Gold thermal mitigation.
 
 ### Step 4 — CPU cores (SMP)
 - Pass `cpus=4` in boot-args (`shim/build.sh --boot-args "... cpus=4"`).
@@ -91,5 +95,12 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-log-pull.ps1 -Which shim
 - **Buttons**: Polled read-only over MSM8998 SPMI PMIC Arbiter (`0x0800f000` / `0x09400000`) in `bsd/dev/sweet_keys.c` (Power on PON `0x0810`, Vol+ on PM8998 GPIO6 `0xc510`, Vol- on PM8998 GPIO5 `0xc410`).
 - **Touchscreen**: Synaptics ClearPad `S332U` RMI4 (`0x2c`) on BLSP1 QUP5 I2C (`0x0c179000`, active-LOW IRQ GPIO 125, RST GPIO 89, active-LOW VDDIO GPIO 133, RPM LDO28/14) feeding `SweetHIDTouch` (`1080x1920`).
 
-### Step 8 — Next: USB Networking, Battery/Fuel Gauge, and CPU Frequency
-- `poplar` MSM8998 addresses (`ssusb@a800000`, `qusb@c012000`, `pmi8998` `qpnp,fg`, `msm-cpufreq`) are documented in [`NOTES.md`](file:///d:/ios-port/NOTES.md).
+### Step 8 — Wi-Fi, USB Networking, Battery/USB-PD Charging, and CPU Frequency (Verified on Hardware)
+- **Wi-Fi (`en0`)**: Qualcomm WCN3990 (`ath10k` SNOC + MPSS/QRTR/RMTFS/MSA, `bdwlan.bin` from `vendor`, 2.4/5 GHz) auto-joins on boot with **0 Wi-Fi boot-args** (`0086` + `0087`).
+- **USB Networking & Live Console (`ue0`)**: Synopsys DWC3 (`0x0a800000`) + QUSB2 PHY v2 (`0x0c012000`) CDC-NCM Ethernet (`192.168.7.2/24`) streaming live XNU logs over UDP `:5140` to Windows via [`tools/poplar-usbnet.ps1`](file:///d:/ios-port/tools/poplar-usbnet.ps1) (`0088`).
+- **Battery & USB-PD Charging**: PMI8998 (`SID 2`) FG-gen3 (`0x4000`/`0x4100`) + SMB2 (`0x1000..0x1600`) + `usb-pdphy@1700` Sink supporting PC USB `SDP` (`500 mA`), `DCP`/Type-C (`1.5..2.0 A`), `USB-PD` `5 V` and `9 V` (`15.3 W`), and Sony `tlv=0..5` dynamic thermal & taper modulation (`0089`).
+- **CPU Frequency & Power Management**: Gold cluster (`perfcl`, `0x100..0x103`) 20-OPP DVFS (`300.0..2361.6 MHz` `TURBO_L1`, atomic 2-byte `PM8998 S13` `644..988 mV`, `800/880 mV` `APM` + `MEM_ACC` crossover), unused Silver cluster (`pwrcl`) `300 MHz` park + PLL gate, Android `schedutil` + `100 ms` touch boost, and `TSENS0` (`0x010ab000`) Gold core thermal mitigation (`75/82/90 C`, `0090`).
+- **Clean 0-Wi-Fi-arg XNU boot-args** (detailed in [`NOTES.md`](file:///d:/ios-port/NOTES.md)):
+  ```text
+  debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1
+  ```

@@ -93,12 +93,23 @@ Implemented in [`0085-poplar-touch-synaptics-rmi4-qup.patch`](file:///d:/ios-por
 
 ---
 
-## 5. Step 8 Hardware Targets — USB, Battery/Charger & CPU Frequency (`dtb/live.dtb`)
+## 5. Step 8 — Wi-Fi, USB, Battery/USB-PD & CPU Frequency (Complete / Verified on Hardware)
 
-- **USB (`ssusb@a800000` + `qusb@c012000`)**:
-  - `0072-sweet-usb-probe.patch` (`bsd/dev/sweet_usb.c`) targets SM7150 (`0x0a600000` / `0x088e2000`) and is skipped on `poplar` (`sweethw=0`).
-  - `poplar` MSM8998 live DTB uses `/soc/ssusb@a800000` (`qcom,dwc-usb3-msm` `0x0a800000`/`0xf8c00` & `0x0c016000`/`0x400`, `snps,dwc3` `0x0a800000`/`0xcd00`, IRQ `0x83`) and `/soc/qusb@c012000` (`qcom,qusb2phy-v2`, `0x0c012000`/`0x2a8`).
-- **Battery / Fuel Gauge / Charger (`pmi8998@2` over SPMI `0x800f000`)**:
-  - `qpnp,fg` (`qcom,fg-gen3`), `qcom,qpnp-smb2`, `rradc@4500`, `bcl@4200`.
-- **CPU Frequency & Thermal**:
-  - `qcom,msm-cpufreq`, `devfreq-cpufreq`, `cprh-ctrl@179c8000` / `179c4000`, `tsens@10aa000` / `10ad000`.
+- **Wi-Fi (`0086-poplar-wifi-probe.patch` + `0087-stage-ath10k.sh`, WCN3990 / `en0`)**:
+  - Boots MPSS (`modem` FAT16 + `TA`/`modemst1`/`modemst2` RMTFS + `MEMSHARE`/`MSA`), loads `bdwlan.bin` from `vendor` ext4 (`fem5g=1/1/1`), brings up WCN3990 over QRTR (`wlan_qrtr_resume_endpoint` defaults to `0` control-port `RESUME_TX`), and attaches `ath10k` SNOC (`en0`) to `HakiosWLANController` (`poplar_apple80211.c`, 2.4/5 GHz, auto-join on boot with **0 Wi-Fi boot-args**).
+  - Optional boot-args: `wifi_verbose=1` (verbose probe/driver log), `wifiprobe=0` (disable Wi-Fi bring-up).
+- **USB CDC-NCM & Live Console (`0088-poplar-usb-dwc3.patch`, `bsd/dev/sweet_usb.c`, `ue0`)**:
+  - Enables `USB30_GDSC` (`0xa0222000`), clocks/resets, RPM rails (`L1`/`L2`/`L12`/`L24`, `CLK1`), QUSB2 PHY v2 (`0x0c012000`, efuse-tuned, `PLL_STATUS 0x17`), and Synopsys DWC3 (`0x0a800000`, `0xb0000` MMIO) in USB 2.0 High-Speed CDC-NCM device mode (`ue0` `192.168.7.2/24`, MAC `02:00:5e:77:ee:01`).
+  - Streams live XNU kernel console over UDP port `5140` to Windows via `tools/poplar-usbnet.ps1` (`-Out logs\xnu-usb.txt`).
+  - Optional boot-args: `sweetusb=0` (disable), `sweetusb_verbose=1`.
+- **Battery, Fuel Gauge & USB-PD Charging (`0089-poplar-battery-pmi8998.patch`, `bsd/dev/sweet_spmi.c`, `SweetBattery.cpp`)**:
+  - Uses SPMI v3 PMIC Arbiter (`core 0x0800f000`, `chnls 0x08400000`, `obs 0x09400000`, `cnfg 0x0800a000`, `512` APIDs) serialized with `sweet_keys.c` under `sweet_spmi_obs_lock()`.
+  - Reads PMI8998 (`SID 2`) `fg-batt-soc@4000` (APID `58`) and `fg-batt-info@4100` (APID `36`); writes strictly to EE-0-owned SMB2 charger peripherals (`0x10`, `0x11`, `0x13`, `0x16`, `0x17`, never `bat-if@1200` `SHIP_MODE` or `0x1641`/`0x1645` `AFP`/`SHDN`).
+  - Hardware rules verified from Sony `smb-lib.c` & `policy_engine.c`: write `MISC_SEC_ACCESS (0x16d0) = 0xa5` immediately before every `CFG_BUCKBOOST_FREQ_SELECT_BUCK_REG (0x16a0)` write (`600 kHz` @ `5 V`, `1000 kHz` @ `9 V`); use `USBIN_ADAPTER_ALLOW_CFG (0x1360) = 0x08` (`5V_TO_9V`) during `5 V <-> 9 V` transitions and `0x02` (`ALLOW_9V`) after `9 V` `PS_RDY` (`0x00` at `5 V`, never `0x03`); follow 2-step `PDO#1 5 V -> PDO#2 9 V (15.3 W)` negotiation with Sony `tlv=0..5` thermal (`< 42 C` allows `9 V`, `>= 42 C` `tlv=4` stays on `5 V` `1350 mA` / `fcc=1000 mA`) and taper modulation.
+  - Optional boot-args: `sweetchg=0`, `sweetchg_icl=<mA>`, `sweetpd=0`, `sweetpd_max_mv=5000`, `sweetbattery_verbose=1`.
+- **CPU Frequency, DVFS, Governor & Thermal (`0090-poplar-cpufreq-osm.patch`, `bsd/dev/sweet_cpufreq.c`, `bsd/dev/sweet_spmi.c`, `osfmk/kern/recount.c`)**:
+  - **Strict `io_submap` budget (`8 MiB` total in XNU)**: maps only **`28 KiB`** across 6 mappings (`perfcl_rcg 0x17811000`, `perfcl_pll 0x17816000`, `apcs_apm 0x179d0000` `0x2000`, `pwrcl_rcg 0x17911000`, `pwrcl_pll 0x17916000`, `tsens0_tm 0x010ab000`). Never map `GCC 0x00100000` (`576 KiB`, exhausts `io_submap`), unclocked `CPRh 0x179c8000`/`0x179c4000` (`+0x3000` SError), or TZ `TSENS_SROT 0x010aa000`.
+  - **Gold (`perfcl`, `0x100..0x103`) 20-OPP DVFS (`300.0..2361.6 MHz` `TURBO_L1`)**: atomic 2-byte `EXT_WRITEL` `sweet_spmi_write_s13_mv()` on EE-0-owned `PM8998 S13` (`SID 1`, `0x38`, APID `50`, `0x3840..0x3841`, `644..988 mV`, `4 mV` `FTSMPS426` step, `STEP_CTRL 0x3861` slew delay + read-back). Always parks Gold on glitch-free `300 MHz` (`GPLL0/2`, `0x403`) before any voltage/`APM`/`MEM_ACC`/`PLL` change; sequences `880 mV` `APM` crossover (`0x179d0010`/`0x179d0018`, `800 mV` threshold) and `MEM_ACC` (`0x179d1368`/`36c`/`370`, levels `1/2/3`) per `cpr3-regulator.c` and `dtb/live.dtb`.
+  - **Power Management & Thermal**: parks unused Silver cluster (`pwrcl`) `1555.2 -> 300.0 MHz` (`0x403`) and gates `pwrcl_pll` (`MODE = 0x0`) at boot; runs `12 s` boot boost -> Android `schedutil` (`20 ms` `recount` load sampling, `1.25x` formula, `>= 80%` `1728 MHz` NOM jump, `>= 90%` `2362 MHz` Turbo jump, `40 ms` down hysteresis, `100 ms` `1344 MHz` touch boost, drops idle `S13` to `644 mV` `MX` `MEM_ACC=1`); polls `TSENS0_TM` (`0x010ab000`, Gold sensors `7..10`) every `500 ms` with step-wise thermal capping (`75/82/90 C` -> `1958/1728/1133 MHz`, `5 C` hysteresis).
+  - Sysctls: `hw.poplar_cpu_mhz`, `hw.poplar_cpu_boot_mhz`, `hw.poplar_cpu_max_mhz`, `hw.poplar_cpu_vdd_mv`, `hw.poplar_cpu_apm`, `hw.poplar_cpu_temp_deci_c`, `hw.poplar_cpu_busy_pct`, `hw.poplar_cpu_switches`.
+  - Optional boot-args: `sweetcpufreq=0` (off), `1` (default `schedutil`), `2` (`performance`), `3` (`powersave`), `N>=300` (MHz cap), `sweetcpufreq_nodvfs=1`, `sweetcpufreq_tsens=0`, `sweetcpufreq_verbose=1`.

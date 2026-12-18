@@ -43,7 +43,7 @@ static unsigned sta_reads;                      /* ... and so many others are in
 static bool sta_on;                             /* the radio's power, as last asked for */
 
 /* what has been asked for and not begun */
-static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave, asked_leave_quiet;
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -73,7 +73,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		bool power = false, power_on = false, leave = false, leave_quiet = false, do_join = false, do_scan = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
@@ -88,7 +88,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_power = false;
 		} else if (asked_leave) {
 			leave = true;
+			leave_quiet = asked_leave_quiet;
 			asked_leave = false;
+			asked_leave_quiet = false;
 		} else if (asked_join) {
 			do_join = true;
 			join = asked_join_what;
@@ -124,7 +126,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 		} else if (leave) {
 			ops->leave();
-			hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+			if (!leave_quiet) {
+				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+			}
 		} else if (do_join) {
 			error = ops->join(&join);
 			bzero(&join, sizeof(join));
@@ -168,7 +172,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
-		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_power = asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
@@ -205,6 +209,13 @@ void
 hakios_sta_lost(int error)
 {
 	hakios_apple80211_event(HAKIOS_STA_LINK, error != 0 ? error : ECONNRESET);
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops != NULL && sta_on && !asked_power && !asked_join && !asked_leave) {
+		asked_leave = true;
+		asked_leave_quiet = true;
+		thread_wakeup((event_t)&sta_ops);
+	}
+	lck_mtx_unlock(&sta_lock);
 }
 
 /* ---- who wants a network ------------------------------------------------------------------------------- */
@@ -244,7 +255,7 @@ hakios_sta_ask_power(bool on)
 	asked_power = true;
 	asked_power_on = on;
 	if (!on) {
-		asked_scan = asked_join = asked_leave = false;
+		asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -294,6 +305,7 @@ hakios_sta_ask_join(const struct hakios_sta_join *what)
 	asked_join_what = *what;
 	asked_join = true;
 	asked_leave = false;
+	asked_leave_quiet = false;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
@@ -308,6 +320,7 @@ hakios_sta_ask_leave(void)
 		return ENXIO;
 	}
 	asked_leave = true;
+	asked_leave_quiet = false;
 	asked_join = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));

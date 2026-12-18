@@ -45,6 +45,7 @@ enum {
 	LX_WPA_ANSWER = 1,		/* message 1: send the reply (message 2) */
 	LX_WPA_KEYS = 2,		/* message 3: send the reply (message 4), then both keys are to be used */
 	LX_WPA_GROUP = 3,		/* a new group key later on: send the reply, then use the new group key */
+	LX_WPA_AGAIN = 4,		/* a key message repeated (our answer lost): send the reply again, keys unchanged */
 };
 int lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply,
     unsigned *reply_length, const char **why);

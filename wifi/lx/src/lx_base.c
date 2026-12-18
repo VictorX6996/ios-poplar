@@ -241,6 +241,11 @@ ticks_to_ns(unsigned long ticks)
 }
 
 static struct timer_list *armed[16];
+static struct timer_list *firing;		/* the timer whose function the ticker runs now (timer_delete_sync() waits for it) */
+static void *ticker_self;			/* lx_os_thread_self() of the ticker */
+enum { WORK_IDLE = 0, WORK_QUEUED = 2 };	/* a piece of work's state (below: work queues) */
+static bool queue_work_locked(struct workqueue_struct *wq, struct work_struct *work);
+static bool unqueue_work_locked(struct work_struct *work);
 static struct {
 	struct delayed_work *work;		/* to be queued on ... */
 	struct workqueue_struct *queue;		/* ... when the ticks have reached ... */
@@ -252,6 +257,7 @@ ticker(void *argument)
 {
 	unsigned long long began = lx_os_nanoseconds();
 
+	ticker_self = lx_os_thread_self();
 	for (;;) {
 		struct timer_list *due = NULL;
 		struct delayed_work *work = NULL;
@@ -273,13 +279,24 @@ ticker(void *argument)
 				later[i].work = NULL;
 			}
 		}
+		/*
+		 * Queue due work before dropping lx_os_lock() so cancel_delayed_work_sync()
+		 * cannot miss an item in transit between later[] and its workqueue.
+		 */
+		if (work != NULL && !queue_work_locked(queue, &work->work)) {
+			printf("lx: work whose time has come finds its queue full: it will not be done\n");
+		}
+		firing = due;
 		lx_os_unlock();
 		/* (a timer that a part of the driver not built yet would have given its function has none) */
 		if (due != NULL && due->function_415 != NULL) {
 			due->function_415(due);
 		}
-		if (work != NULL) {
-			linux_queue_work_on(0, queue, &work->work);
+		if (due != NULL) {
+			lx_os_lock();
+			firing = NULL;
+			lx_os_wakeup(&firing);
+			lx_os_unlock();
 		}
 	}
 }
@@ -296,11 +313,13 @@ bool
 linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
 {
 	int slot = -1;
+	bool queued;
 
-	if (delay == 0) {
-		return (linux_queue_work_on(cpu, wq, &dwork->work));
-	}
 	lx_os_lock();
+	if (atomic_read(&dwork->work.state) != WORK_IDLE) {
+		lx_os_unlock();
+		return (false);
+	}
 	for (unsigned i = 0; i < nitems(later); i++) {
 		if (later[i].work == dwork) {
 			lx_os_unlock();
@@ -309,6 +328,14 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 		if (later[i].work == NULL && slot < 0) {
 			slot = (int)i;
 		}
+	}
+	if (delay == 0) {
+		queued = queue_work_locked(wq, &dwork->work);
+		lx_os_unlock();
+		if (!queued) {
+			printf("lx: a queue is full: a piece of work will not be done\n");
+		}
+		return (queued);
 	}
 	if (slot >= 0) {
 		later[slot].work = dwork;
@@ -322,7 +349,7 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 	return (slot >= 0);
 }
 
-/* Not to be queued any more, if it waits for its time; true if it did. */
+/* Not to be queued any more, if it waits for its time or sits queued; true if it did either. */
 bool
 linux_cancel_delayed_work(struct delayed_work *dwork)
 {
@@ -335,6 +362,7 @@ linux_cancel_delayed_work(struct delayed_work *dwork)
 			waited = true;
 		}
 	}
+	waited |= unqueue_work_locked(&dwork->work);
 	lx_os_unlock();
 	return (waited);
 }
@@ -358,13 +386,16 @@ lx_work_purge_range(const void *begin, unsigned long size)
 	lx_os_unlock();
 }
 
-/* (A timer's function that is running on the ticker's thread at this moment is not waited for.) */
+/* Not armed any more; and if its function runs on the ticker's thread, until it has ended. */
 int
 timer_delete_sync(struct timer_list *timer)
 {
 	int was = 0;
 
 	lx_os_lock();
+	while (firing == timer && lx_os_thread_self() != ticker_self) {
+		lx_os_sleep(&firing, SLICE_NS);
+	}
 	for (unsigned i = 0; i < nitems(armed); i++) {
 		if (armed[i] == timer) {
 			armed[i] = NULL;
@@ -600,8 +631,6 @@ autoremove_wake_function(wait_queue_t *wq, unsigned int state, int flags, void *
  * kinds do. A piece of work that is queued while it waits is not queued twice; one that is
  * queued while it runs runs again.
  */
-enum { WORK_IDLE = 0, WORK_QUEUED = 2 };
-
 struct lx_workqueue {
 	struct workqueue_struct shown;		/* what LinuxKPI's headers know of a queue (nothing of it is used) */
 	struct work_struct *waiting[64];
@@ -654,39 +683,62 @@ linux_create_workqueue_common(const char *name, int cpus)
 void
 linux_destroy_workqueue(struct workqueue_struct *wq)
 {
-	/* (its thread stays, asleep: queues are made once here and never given up while the kernel runs) */
+	struct lx_workqueue *queue = __containerof(wq, struct lx_workqueue, shown);
+
+	lx_os_lock();
+	while ((queue->count != 0 || queue->running != NULL) && queue->thread != lx_os_thread_self()) {
+		lx_os_sleep(&queue->running, SLICE_NS);
+	}
+	lx_os_unlock();
+}
+
+/* With lx_os_lock() held. */
+static bool
+queue_work_locked(struct workqueue_struct *wq, struct work_struct *work)
+{
+	struct lx_workqueue *queue = __containerof(wq, struct lx_workqueue, shown);
+
+	if (atomic_read(&work->state) != WORK_IDLE) {
+		return (true);
+	}
+	if (queue->count >= nitems(queue->waiting)) {
+		return (false);
+	}
+	atomic_set(&work->state, WORK_QUEUED);
+	work->work_queue = wq;
+	queue->waiting[(queue->first + queue->count++) % nitems(queue->waiting)] = work;
+	lx_os_wakeup(queue);
+	return (true);
 }
 
 bool
 linux_queue_work_on(int cpu, struct workqueue_struct *wq, struct work_struct *work)
 {
 	struct lx_workqueue *queue = __containerof(wq, struct lx_workqueue, shown);
-	bool queued = false;
+	bool queued = false, full = false;
 
 	lx_os_lock();
-	if (atomic_read(&work->state) == WORK_IDLE && queue->count < nitems(queue->waiting)) {
-		atomic_set(&work->state, WORK_QUEUED);
-		work->work_queue = wq;
-		queue->waiting[(queue->first + queue->count++) % nitems(queue->waiting)] = work;
-		lx_os_wakeup(queue);
-		queued = true;
+	if (atomic_read(&work->state) == WORK_IDLE) {
+		queued = queue_work_locked(wq, work);
+		full = !queued;
 	}
 	lx_os_unlock();
+	if (full) {
+		printf("lx: the queue %s is full: a piece of work will not be done\n", queue->name);
+	}
 	return (queued);
 }
 
-/* Not to run any more if it waits; and if it runs, until it has ended (unless it is the caller that runs it). */
-bool
-linux_cancel_work_sync(struct work_struct *work)
+/* With lx_os_lock() held: off its queue's list, if it waits there; true if it did. */
+static bool
+unqueue_work_locked(struct work_struct *work)
 {
 	struct lx_workqueue *queue;
-	bool waited = false;
 
 	if (work->work_queue == NULL) {
 		return (false);
 	}
 	queue = __containerof(work->work_queue, struct lx_workqueue, shown);
-	lx_os_lock();
 	for (unsigned i = 0; i < queue->count; i++) {
 		unsigned at = (queue->first + i) % nitems(queue->waiting);
 
@@ -697,10 +749,25 @@ linux_cancel_work_sync(struct work_struct *work)
 			}
 			queue->count--;
 			atomic_set(&work->state, WORK_IDLE);
-			waited = true;
-			break;
+			return (true);
 		}
 	}
+	return (false);
+}
+
+/* Not to run any more if it waits; and if it runs, until it has ended (unless it is the caller that runs it). */
+bool
+linux_cancel_work_sync(struct work_struct *work)
+{
+	struct lx_workqueue *queue;
+	bool waited;
+
+	if (work->work_queue == NULL) {
+		return (false);
+	}
+	queue = __containerof(work->work_queue, struct lx_workqueue, shown);
+	lx_os_lock();
+	waited = unqueue_work_locked(work);
 	while (queue->running == work && queue->thread != lx_os_thread_self()) {
 		lx_os_sleep(&queue->running, SLICE_NS);
 		waited = true;

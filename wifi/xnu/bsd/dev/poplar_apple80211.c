@@ -515,10 +515,10 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
+	case 2: {                               /* how it was joined: open system, then WPA2-PSK or WPA3-SAE */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = 1, .upper = state->sae ? AUTH_WPA3_SAE : 8 };
 
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -766,7 +766,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		break;
 	case HAKIOS_STA_JOIN_DONE:
 		lck_mtx_lock(&apple80211_lock);
-		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+		join_result = status == 0 ? 1 : status == EAUTH ? 21 : (status == ETIMEDOUT || status == ENOENT) ? 9 : 2;
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_ASSOC_DONE, NULL, 0);
 		break;

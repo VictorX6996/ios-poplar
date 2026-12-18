@@ -152,6 +152,8 @@ jobs:
           grep -q '0x16d0' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1740' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'case 106:' xnu/bsd/dev/poplar_apple80211.c
+          grep -q 'AUTH_WPA3_SAE' xnu/bsd/dev/poplar_apple80211.c
+          grep -q 'asked_leave_quiet' xnu/bsd/dev/poplar_sta.c
           grep -q 'int resume_endpoint = 0;' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           test -f xnu/bsd/dev/sweet_cpufreq.c
           grep -q '\[d13c\]' xnu/bsd/dev/sweet_cpufreq.c

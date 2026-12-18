@@ -506,7 +506,10 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 
 	/* message 1: the access point's nonce, unsigned */
 	if ((info & (INFO_PAIRWISE | INFO_ACK | INFO_MIC)) == (INFO_PAIRWISE | INFO_ACK)) {
-		if (wpa->replay_known) { *why = "a new authentication is needed before replacing pairwise keys"; return LX_WPA_BAD; }
+		if (wpa->replay_known) {
+			*why = "it is a message 1 after the keys were proven";
+			return (LX_WPA_NOTHING);
+		}
 		memcpy(wpa->peer_nonce, message + AT_NONCE, 32);
 		if (derive(wpa) || answer(wpa, message, version | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn,
 		    wpa->rsn_length, reply, reply_length)) { *why = "key derivation or MIC failed"; return LX_WPA_BAD; }
@@ -548,6 +551,10 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		return (LX_WPA_BAD);
 	}
 	if (wpa->sae && !next.igtk_valid) { memset(data, 0, sizeof(data)); *why = "PMF requires an IGTK"; return LX_WPA_BAD; }
+	int first = (info & INFO_PAIRWISE) && !wpa->replay_known;
+	int fresh = next.group_length != wpa->group_length || next.group_index != wpa->group_index ||
+	    memcmp(next.group, wpa->group, next.group_length) != 0 || next.igtk_valid != wpa->igtk_valid ||
+	    (next.igtk_valid && (next.igtk_index != wpa->igtk_index || memcmp(next.igtk, wpa->igtk, 16) != 0));
 	memset(data, 0, sizeof(data));
 	memcpy(next.replay, message + AT_REPLAY, 8);
 	next.replay_known = 1;
@@ -556,11 +563,11 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 	if (info & INFO_PAIRWISE) {
 		if (answer(wpa, message, version | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length)) return LX_WPA_BAD;
 		*wpa = next;
-		return (LX_WPA_KEYS);
+		return (first ? LX_WPA_KEYS : fresh ? LX_WPA_GROUP : LX_WPA_AGAIN);
 	}
 	if (answer(wpa, message, version | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length)) return LX_WPA_BAD;
 	*wpa = next;
-	return (LX_WPA_GROUP);
+	return (fresh ? LX_WPA_GROUP : LX_WPA_AGAIN);
 }
 
 /* BIP-CMAC-128 for group robust management frames; unicast CCMP is verified by the driver. */

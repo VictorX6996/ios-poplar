@@ -57,7 +57,8 @@ enum hakios_sta_phase { HAKIOS_STA_OFF, HAKIOS_STA_IDLE, HAKIOS_STA_SCANNING, HA
 struct hakios_sta_state {
 	enum hakios_sta_phase phase;
 	struct hakios_sta_bss bss;             /* the network joined or being joined */
-	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
+	bool sae;                              /* true when joined/joining via WPA3-SAE */
+	int last_error;                        /* why the last join failed or the network was lost (an errno); 0: it was not */
 };
 
 #define HAKIOS_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */

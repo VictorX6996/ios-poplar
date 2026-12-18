@@ -10,7 +10,23 @@
  	wake_up(&ar->htt.empty_tx_wq);
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -843,6 +843,8 @@
+@@ -324,9 +324,13 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
++	time_left = wait_for_completion_timeout(&ar->install_key_done,
++						(cmd == DISABLE_KEY &&
++						 ar->hw_rev == ATH10K_HW_WCN3990) ?
++						HZ / 2 : 3 * HZ);
+ 	if (time_left == 0)
+-		return -ETIMEDOUT;
++		return (cmd == DISABLE_KEY &&
++			ar->hw_rev == ATH10K_HW_WCN3990) ? 0 : -ETIMEDOUT;
+ 
+ 	return 0;
+ }
+@@ -843,6 +847,8 @@
  
  	lockdep_assert_held(&ar->conf_mutex);
  
@@ -19,7 +35,7 @@
  	ret = ath10k_wmi_peer_delete(ar, vdev_id, addr);
  	if (ret)
  		return ret;
-@@ -851,7 +853,9 @@
+@@ -851,7 +857,9 @@
  	if (ret)
  		return ret;
  
@@ -30,7 +46,20 @@
  		unsigned long time_left;
  
  		time_left = wait_for_completion_timeout
-@@ -3205,11 +3209,13 @@
+@@ -2253,9 +2261,10 @@
+ 		arg->peer_flags |= ar->wmi.peer_flags->need_gtk_2_way;
+ 	}
+ 
+ 	if (sta->mfp &&
+-	    test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
+-		     ar->running_fw->fw_file.fw_features)) {
++	    (ar->hw_rev == ATH10K_HW_WCN3990 ||
++	     test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
++		      ar->running_fw->fw_file.fw_features))) {
+ 		arg->peer_flags |= ar->wmi.peer_flags->pmf;
+ 	}
+ }
+@@ -3205,11 +3214,13 @@
  
  	arvif->def_wep_key_idx = -1;
  
@@ -49,7 +78,7 @@
  	}
  
  	arvif->is_up = false;
-@@ -3459,7 +3465,9 @@
+@@ -3459,7 +3470,9 @@
  			ch->band_center_freq1 = channel->center_freq;
  			ch->min_power = 0;
  			ch->max_power = channel->max_power * 2;
@@ -60,7 +89,7 @@
  			ch->max_antenna_gain = channel->max_antenna_gain;
  			ch->reg_class_id = 0; /* FIXME */
  
-@@ -6442,8 +6450,16 @@
+@@ -6442,8 +6455,16 @@
  	arg->scan_id = ATH10K_SCAN_ID;
  
  	if (req->ie_len) {
@@ -79,7 +108,7 @@
  	}
  
  	if (req->n_ssids) {
-@@ -6452,6 +6468,9 @@
+@@ -6452,6 +6473,9 @@
  			arg->ssids[i].len  = req->ssids[i].ssid_len;
  			arg->ssids[i].ssid = req->ssids[i].ssid;
  		}
@@ -89,7 +118,7 @@
  	} else {
  		arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
  	}
-@@ -7986,7 +8005,12 @@
+@@ -7986,7 +8010,12 @@
  	arg->dwell_time_passive = scan_time_msec;
  	arg->max_scan_time = scan_time_msec;
  	arg->scan_ctrl_flags |= WMI_SCAN_FLAG_PASSIVE;
@@ -103,7 +132,7 @@
  	arg->burst_duration_ms = duration;
  
  	ret = ath10k_start_scan(ar, arg);
-@@ -9536,6 +9560,7 @@
+@@ -9536,6 +9565,7 @@
  	.flags			= (_flags), \
  	.max_antenna_gain	= 0, \
  	.max_power		= 30, \
@@ -111,7 +140,7 @@
  }
  
  #define CHAN5G(_channel, _freq, _flags) { \
-@@ -9545,6 +9570,7 @@
+@@ -9545,6 +9575,7 @@
  	.flags			= (_flags), \
  	.max_antenna_gain	= 0, \
  	.max_power		= 30, \
@@ -119,7 +148,7 @@
  }
  
  static const struct ieee80211_channel ath10k_2ghz_channels[] = {
-@@ -9869,6 +9895,7 @@
+@@ -9869,6 +9900,7 @@
  #define WRD_METHOD "WRDD"
  #define WRDD_WIFI  (0x07)
  
@@ -127,7 +156,7 @@
  static u32 ath10k_mac_wrdd_get_mcc(struct ath10k *ar, union acpi_object *wrdd)
  {
  	union acpi_object *mcc_pkg;
-@@ -9951,6 +9978,13 @@
+@@ -9951,6 +9983,13 @@
  	*rd |= COUNTRY_ERD_FLAG;
  	return 0;
  }
@@ -284,19 +313,22 @@
  	ptr += sizeof(*cmd);
 --- a/ath10k/wmi.c
 +++ b/ath10k/wmi.c
-@@ -7095,7 +7095,14 @@
+@@ -7095,7 +7095,17 @@
  		| WMI_SCAN_EVENT_FOREIGN_CHANNEL
  		| WMI_SCAN_EVENT_FOREIGN_CHANNEL_EXIT
  		| WMI_SCAN_EVENT_DEQUEUED;
 -	arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
-+	if (ar->hw_rev == ATH10K_HW_WCN3990)
++	if (ar->hw_rev == ATH10K_HW_WCN3990) {
++		arg->dwell_time_active = 80;
++		arg->repeat_probe_time = 25;
 +		arg->scan_ctrl_flags = WMI_SCAN_ADD_BCAST_PROBE_REQ |
 +				       WMI_SCAN_ADD_CCK_RATES |
 +				       WMI_SCAN_ADD_OFDM_RATES |
 +				       WMI_SCAN_FILTER_PROBE_REQ |
 +				       WMI_SCAN_ADD_DS_IE_IN_PROBE_REQ;
-+	else
++	} else {
 +		arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
++	}
  	arg->n_bssids = 1;
  	arg->bssids[0].bssid = "\xFF\xFF\xFF\xFF\xFF\xFF";
  }

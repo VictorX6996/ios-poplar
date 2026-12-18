@@ -37,19 +37,20 @@ index b23eee5..c98cafd 100644
  }
  
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 1981490..9a2b07a 100644
+index 1981490..2e5f236 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
-@@ -1,30 +1,65 @@
+@@ -1,30 +1,68 @@
  /*
 - * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
 - * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
-+ * poplar (MSM8998 + PMI8998 SID 2): SPMI v3 observer EXT_READL for battery/charger.
-+ * PMIC READ ONLY. The only MMIO store issues a one-byte read command on EE 0.
-  * No interrupt clear, peripheral enable, charger config, or PMIC writes.
-  * Init is serialized by the single built-in SweetBattery personality.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
+- * Init is serialized by the single built-in SweetBattery personality.
 - * Battery APIDs are disjoint from the existing keys' 008/4c1 APIDs.
-+ * PMI8998 SID 2 APIDs are disjoint from sweet_keys.c's PM8998 SID 0 APIDs.
++ * poplar (MSM8998 + PMI8998 SID 2): SPMI v3 observer EXT_READL for FG-gen3/SMB2
++ * and EE-0-owned chnls EXT_WRITEL restricted to SMB2 charger blocks (0x10, 0x11,
++ * 0x13, 0x16). FG-gen3 (0x40, 0x41), bat-if (0x12), AFP/SHDN (0x1641, 0x1645),
++ * and PM8998 SID 0 (sweet_keys.c) are never written.
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
@@ -67,6 +68,7 @@ index 1981490..9a2b07a 100644
 -#define SP_CFG_PA  0x0c40a000u
 -#define SP_NO_APID 0xffffu
 +#define SP_CORE_PA    0x0800f000u
++#define SP_CHNLS_PA   0x08400000u
 +#define SP_OBS_PA     0x09400000u
 +#define SP_CFG_PA     0x0800a000u
 +#define SP_POPLAR_SID 2u
@@ -76,24 +78,27 @@ index 1981490..9a2b07a 100644
 -static IOLock *sp_lock;
 +struct sp_slot_entry {
 +	uint8_t     periph;
++	bool        writable;
 +	uint16_t    apid;
++	uint8_t     owner;
 +	bool        poisoned;
 +	vm_offset_t obs;
++	vm_offset_t chn;
 +};
 +
 +/* Whitelisted PMI8998 (SID 2) revid, SMB2 charger, FG-gen3, BCL, and RRADC blocks. */
 +static struct sp_slot_entry sp_slots[] = {
-+	{ 0x01u, SP_NO_APID, false, 0 }, /* revid@100 */
-+	{ 0x10u, SP_NO_APID, false, 0 }, /* chgr@1000 */
-+	{ 0x11u, SP_NO_APID, false, 0 }, /* otg@1100 */
-+	{ 0x12u, SP_NO_APID, false, 0 }, /* bat-if@1200 */
-+	{ 0x13u, SP_NO_APID, false, 0 }, /* usb-chgpth@1300 */
-+	{ 0x14u, SP_NO_APID, false, 0 }, /* dc-chgpth@1400 */
-+	{ 0x16u, SP_NO_APID, false, 0 }, /* chgr-misc@1600 */
-+	{ 0x40u, SP_NO_APID, false, 0 }, /* fg-batt-soc@4000 */
-+	{ 0x41u, SP_NO_APID, false, 0 }, /* fg-batt-info@4100 */
-+	{ 0x42u, SP_NO_APID, false, 0 }, /* bcl@4200 */
-+	{ 0x45u, SP_NO_APID, false, 0 }, /* rradc@4500 */
++	{ 0x01u, false, SP_NO_APID, 7u, false, 0, 0 }, /* revid@100 */
++	{ 0x10u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* chgr@1000 */
++	{ 0x11u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* otg@1100 */
++	{ 0x12u, false, SP_NO_APID, 7u, false, 0, 0 }, /* bat-if@1200 (never touch SHIP_MODE) */
++	{ 0x13u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* usb-chgpth@1300 */
++	{ 0x14u, false, SP_NO_APID, 7u, false, 0, 0 }, /* dc-chgpth@1400 */
++	{ 0x16u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* chgr-misc@1600 */
++	{ 0x40u, false, SP_NO_APID, 7u, false, 0, 0 }, /* fg-batt-soc@4000 */
++	{ 0x41u, false, SP_NO_APID, 7u, false, 0, 0 }, /* fg-batt-info@4100 */
++	{ 0x42u, false, SP_NO_APID, 7u, false, 0, 0 }, /* bcl@4200 */
++	{ 0x45u, false, SP_NO_APID, 7u, false, 0, 0 }, /* rradc@4500 */
 +};
 +
 +static vm_offset_t sp_core, sp_cfg;
@@ -118,7 +123,7 @@ index 1981490..9a2b07a 100644
  
  static uint32_t
  sp_rd(vm_offset_t base, unsigned off)
-@@ -34,12 +69,24 @@ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,20 +72,37 @@ sp_rd(vm_offset_t base, unsigned off)
  	return value;
  }
  
@@ -136,16 +141,31 @@ index 1981490..9a2b07a 100644
 +/* v3 (0x800) / v5 (0x900) APID table; prefer the apps-owned (EE 0) entry. */
  static uint16_t
 -sp_find_apid(unsigned ppid)
-+sp_find_apid(unsigned ppid, unsigned map_base)
++sp_find_apid(unsigned ppid, unsigned map_base, uint8_t *owner_out)
  {
  	uint16_t found = SP_NO_APID;
++	uint8_t found_owner = 7u;
  	for (unsigned i = 0; i < sp_count; ++i) {
 -		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
 +		uint32_t map = sp_rd(sp_core, map_base + 4u * i);
  		if (!map || ((map >> 8) & 0xfffu) != ppid) {
  			continue;
  		}
-@@ -58,69 +105,93 @@ sweet_spmi_init(void)
+-		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
+-		if (found == SP_NO_APID || owner == 0) {
++		uint8_t owner = (uint8_t)(sp_rd(sp_cfg, 0x700u + 4u * i) & 7u);
++		if (found == SP_NO_APID || owner == 0u) {
+ 			found = (uint16_t)i;
++			found_owner = owner;
+ 		}
+ 	}
++	if (owner_out) {
++		*owner_out = found_owner;
++	}
+ 	return found;
+ }
+ 
+@@ -58,69 +113,144 @@ sweet_spmi_init(void)
  		return sp_ready ? 0 : -1;
  	}
  	sp_attempted = true;
@@ -177,14 +197,20 @@ index 1981490..9a2b07a 100644
 +		sp_count = 512u;
 +	}
 +	unsigned map_base = (arb_version >= 0x50000000u) ? 0x900u : 0x800u;
-+	uint32_t stride = (arb_version >= 0x50000000u) ? 0x80u : 0x8000u;
++	uint32_t obs_stride = (arb_version >= 0x50000000u) ? 0x80u : 0x8000u;
++	uint32_t wr_stride = (arb_version >= 0x50000000u) ? 0x10000u : 0x8000u;
 +
 +	for (unsigned i = 0; i < sizeof(sp_slots) / sizeof(sp_slots[0]); ++i) {
 +		unsigned ppid = (SP_POPLAR_SID << 8) | sp_slots[i].periph;
-+		uint16_t apid = sp_find_apid(ppid, map_base);
++		uint8_t owner = 7u;
++		uint16_t apid = sp_find_apid(ppid, map_base, &owner);
 +		sp_slots[i].apid = apid;
++		sp_slots[i].owner = owner;
 +		if (apid != SP_NO_APID) {
-+			sp_slots[i].obs = ml_io_map(SP_OBS_PA + stride * (uint32_t)apid, 0x1000);
++			sp_slots[i].obs = ml_io_map(SP_OBS_PA + obs_stride * (uint32_t)apid, 0x1000);
++			if (sp_slots[i].writable && owner == 0u) {
++				sp_slots[i].chn = ml_io_map(SP_CHNLS_PA + wr_stride * (uint32_t)apid, 0x1000);
++			}
 +		}
 +	}
 +
@@ -195,7 +221,7 @@ index 1981490..9a2b07a 100644
 +	struct sp_slot_entry *s_misc = sp_find_slot(0x16u);
 +	if (!s_soc || !s_soc->obs || !s_info || !s_info->obs ||
 +	    !s_chgr || !s_chgr->obs || !s_usb || !s_usb->obs) {
-+		printf("SWEET BATTERY: [d12b] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u\n",
++		printf("SWEET BATTERY: [d12c] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u\n",
 +		    arb_version,
 +		    s_soc ? s_soc->apid : SP_NO_APID,
 +		    s_info ? s_info->apid : SP_NO_APID,
@@ -207,9 +233,10 @@ index 1981490..9a2b07a 100644
  	sp_ready = true;
 -	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
 -	    arb_version, sp_count);
-+	printf("SWEET BATTERY: [d12b] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u usb=%u misc=%u\n",
-+	    arb_version, sp_count, s_soc->apid, s_info->apid, s_chgr->apid,
-+	    s_usb->apid, s_misc ? s_misc->apid : SP_NO_APID);
++	printf("SWEET BATTERY: [d12c] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u\n",
++	    arb_version, sp_count, s_soc->apid, s_info->apid,
++	    s_chgr->apid, s_chgr->owner, s_usb->apid, s_usb->owner,
++	    s_misc ? s_misc->apid : SP_NO_APID, s_misc ? s_misc->owner : 7u);
  	return 0;
  }
  
@@ -223,16 +250,16 @@ index 1981490..9a2b07a 100644
 -	    peripheral != 0x13 && peripheral != 0x48)) {
 +	/* Restrict access to PMI8998 SID 2 battery/charger blocks; keys retain SID 0. */
 +	if (!sp_ready || !out || sid != SP_POPLAR_SID || addr > 0xffffu) {
-+		return -1;
-+	}
-+	struct sp_slot_entry *slot = sp_find_slot((addr >> 8) & 0xffu);
-+	if (!slot || slot->apid == SP_NO_APID || !slot->obs) {
  		return -1;
  	}
 -	IOLockLock(sp_lock);
 -	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
 -	if (apid == SP_NO_APID || sp_poisoned[apid]) {
 -		IOLockUnlock(sp_lock);
++	struct sp_slot_entry *slot = sp_find_slot((addr >> 8) & 0xffu);
++	if (!slot || slot->apid == SP_NO_APID || !slot->obs) {
++		return -1;
++	}
 +	sweet_spmi_obs_lock();
 +	if (slot->poisoned) {
 +		sweet_spmi_obs_unlock();
@@ -268,38 +295,86 @@ index 1981490..9a2b07a 100644
 -	IOLockUnlock(sp_lock);
 +	    sid, addr, slot->apid);
 +	sweet_spmi_obs_unlock();
++	return -1;
++}
++
++int
++sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val)
++{
++	/* Block non-SMB2 peripherals plus AFP_MODE (0x1641) and SHDN_CMD (0x1645). */
++	if (!sp_ready || sid != SP_POPLAR_SID || addr > 0xffffu ||
++	    addr == 0x1641u || addr == 0x1645u) {
++		return -1;
++	}
++	struct sp_slot_entry *slot = sp_find_slot((addr >> 8) & 0xffu);
++	if (!slot || !slot->writable || slot->owner != 0u ||
++	    slot->apid == SP_NO_APID || !slot->chn) {
++		return -1;
++	}
++	sweet_spmi_obs_lock();
++	if (slot->poisoned) {
++		sweet_spmi_obs_unlock();
++		return -1;
++	}
++	*(volatile uint32_t *)(slot->chn + 0x10u) = (uint32_t)val; /* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	uint32_t cmd = ((addr & 0xffu) << 4); /* EXT_WRITEL (opc=0), BC=0 */
++	*(volatile uint32_t *)slot->chn = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(slot->chn, 0x08u);
++		if (status & 1u) {
++			if (status & 0x0eu) {
++				printf("SWEET CHARGER: SPMI write err=%#x addr=%#x APID=%u\n",
++				    status, addr, slot->apid);
++				sweet_spmi_obs_unlock();
++				return -1;
++			}
++			sweet_spmi_obs_unlock();
++			return 0;
++		}
++		delay(1);
++	}
++	slot->poisoned = true;
++	printf("SWEET CHARGER: SPMI write timeout addr=%#x APID=%u disabled\n",
++	    addr, slot->apid);
++	sweet_spmi_obs_unlock();
  	return -1;
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
-index 45565d1..7ff7af0 100644
+index 45565d1..947efda 100644
 --- a/bsd/dev/sweet_spmi.h
 +++ b/bsd/dev/sweet_spmi.h
-@@ -8,6 +8,9 @@ extern "C" {
+@@ -8,6 +8,11 @@ extern "C" {
  int sweet_spmi_init(void);
  /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
  int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
-+/* Serialize all EE 0 SPMI observer EXT_READL users (sweet_keys + sweet_spmi). */
++/* Restricted to EE-0-owned PMI8998 SID 2 SMB2 charger blocks (0x10,0x11,0x13,0x16). */
++int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
++/* Serialize all EE 0 SPMI observer/chnls users (sweet_keys + sweet_spmi). */
 +void sweet_spmi_obs_lock(void);
 +void sweet_spmi_obs_unlock(void);
  #ifdef __cplusplus
  }
  #endif
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index 9969739..7caa44e 100644
+index 9969739..e7fa075 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
-@@ -1,21 +1,68 @@
+@@ -1,20 +1,105 @@
  /*
 - * Built-in iOS battery bring-up service. Default: 100%, AC, not charging.
 - * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
 - * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
 - * See report.md for binary evidence, register provenance and integration.
 + * Built-in iOS battery service for Sony Xperia XZ1 (poplar, MSM8998 + PMI8998 SID 2).
-+ * Default: read-only PMI8998 FG-gen3 fuel gauge + SMB2 charger polling every 10 s
-+ * over SPMI v3 observer channels (zero PMIC writes).
-+ * Boot-args: sweetbattery=0 selects static 100% fallback; sweetbattery_verbose=1
-+ * logs full register snapshots on each poll.
++ * Polls PMI8998 FG-gen3 fuel gauge + SMB2 charger over SPMI v3 observer channels
++ * every 10 s and programs SMB2 BC1.2/Type-C input current limits (5V only, 4.5V AICL)
++ * plus Sony poplar DTB software JEITA limits (5/10/45/55 C, 4.38 V, 2.0 A).
++ * Boot-args: sweetbattery=0 selects static 100% fallback; sweetchg=0 disables all
++ * PMIC charger writes (read-only); sweetchg_icl=N caps USB ICL to N mA (100..3000);
++ * sweetbattery_verbose=1 logs raw register snapshots on each poll.
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
@@ -314,11 +389,13 @@ index 9969739..7caa44e 100644
  /* bsd/dev/sweet_spmi.c */
  extern "C" int sweet_spmi_init(void);
  extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
- 
++extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
++
 +/* Sony Xperia XZ1 (poplar) PMI8998 SID 2 constants (dtb/live.dtb + Sony lineage-21). */
 +static const unsigned kPoplarSpmiSid      = 2u;
 +static const unsigned kPoplarDesignMah    = 2792u; /* somc,initial-capacity-uah = 2792000 */
 +static const unsigned kPoplarPollMs       = 10000u;
++static const unsigned kPoplarQuickPollMs  = 1500u;
 +
 +/* PMI8998 REVID (0x0100) */
 +static const unsigned kRegRevMinor        = 0x0102u;
@@ -342,10 +419,18 @@ index 9969739..7caa44e 100644
 +static const uint8_t  kFgSocSubtypePmi    = 0x10u;
 +static const uint8_t  kFgInfoSubtypePmi   = 0x11u;
 +
-+/* PMI8998 SMB2 charger (0x1000 chgr, 0x1200 bat-if, 0x1300 usb-chgpth, 0x1600 chgr-misc) */
++/* PMI8998 SMB2 charger (0x1000 chgr, 0x1100 otg, 0x1200 bat-if, 0x1300 usb-chgpth, 0x1600 misc) */
 +static const unsigned kRegChgSt1          = 0x1006u;
 +static const unsigned kRegChgSt2          = 0x1007u;
 +static const unsigned kRegChgSt5          = 0x100bu;
++static const unsigned kRegChgEnCmd        = 0x1042u;
++static const unsigned kRegChgrCfg2        = 0x1051u;
++static const unsigned kRegPreChgCfg       = 0x1060u;
++static const unsigned kRegFastChgCfg      = 0x1061u;
++static const unsigned kRegFloatVoltCfg    = 0x1070u;
++static const unsigned kRegJeitaEnCfg      = 0x1090u;
++static const unsigned kRegCmdOtg          = 0x1140u;
++static const unsigned kRegOtgCfg          = 0x1153u;
 +static const unsigned kRegBatifRtSts      = 0x1210u;
 +static const unsigned kRegUsbinInSts      = 0x1306u;
 +static const unsigned kRegApsdSts         = 0x1307u;
@@ -354,23 +439,50 @@ index 9969739..7caa44e 100644
 +static const unsigned kRegTypecSt4        = 0x130eu;
 +static const unsigned kRegUsbRtSts        = 0x1310u;
 +static const unsigned kRegUsbinCmdIl      = 0x1340u;
++static const unsigned kRegCmdApsd         = 0x1341u;
++static const unsigned kRegUsbinOpt1Cfg    = 0x1362u;
++static const unsigned kRegUsbinLoadCfg    = 0x1365u;
++static const unsigned kRegUsbinIclOpt     = 0x1366u;
 +static const unsigned kRegUsbinIclCfg     = 0x1370u;
++static const unsigned kRegUsbinAiclOpt    = 0x1380u;
++static const unsigned kRegUsbin5vAiclThr  = 0x1381u;
++static const unsigned kRegUsbinContAicl   = 0x1384u;
 +static const unsigned kRegMiscIclSts      = 0x1607u;
 +static const unsigned kRegPowerPathSts    = 0x160bu;
 +static const unsigned kRegWdCfg           = 0x1651u;
++static const unsigned kRegBiteWdCfg       = 0x1653u;
++static const unsigned kRegAiclRerunCfg    = 0x1661u;
 +
++/* Sony poplar DTB JEITA zones (qcom,fg-jeita-thresholds = <5 10 45 55>, hyst = 2 C). */
++struct PoplarJeitaZone {
++	int minCentiC;
++	unsigned fccMa;
++	unsigned fvMv;
++};
++
++static const PoplarJeitaZone kPoplarJeita[] = {
++	{ -10000,    0u,    0u }, /* < 5.0 C: Cold (stop) */
++	{    500,  800u, 4380u }, /* 5.0 .. 10.0 C: Cool */
++	{   1000, 2000u, 4380u }, /* 10.0 .. 45.0 C: Normal */
++	{   4500,  800u, 4200u }, /* 45.0 .. 55.0 C: Warm */
++	{   5500,    0u,    0u }, /* >= 55.0 C: Hot (stop) */
++};
++static const unsigned kPoplarJeitaCount   = sizeof(kPoplarJeita) / sizeof(kPoplarJeita[0]);
++static const int      kPoplarJeitaHystCC  = 200; /* 2.0 C hysteresis toward higher charge */
+ 
  class SweetBattery : public IOPMPowerSource {
  	OSDeclareDefaultStructors(SweetBattery);
- public:
-@@ -26,16 +73,27 @@ public:
+@@ -26,16 +111,35 @@ public:
  private:
  	IOWorkLoop *fLoop;
  	IOTimerEventSource *fTimer;
 -	bool fTimerAdded, fRunning, fReal;
 -	int fLastMode;
 +	bool fTimerAdded, fRunning, fReal, fVerbose, fV1Swap;
++	bool fChgCtrl, fChgArmed, fQuickPoll;
 +	uint8_t fRevMajor, fRevMinor;
-+	int fLastMode, fLastLogPct, fLastExt, fLastChg, fLastFull;
++	unsigned fIclCapMa, fJeitaZone, fLastIinMa, fApsdWaitPolls, fOverrideTries;
++	int fLastMode, fLastLogPct, fLastExt, fLastChg, fLastFull, fLastLogIclMa;
  	void putNumber(const char *key, UInt32 value);
  	void putBool(const char *key, bool value);
 -	void publish(unsigned percent, unsigned mv, int ma, bool external,
@@ -381,6 +493,8 @@ index 9969739..7caa44e 100644
 +	    bool charging, bool full, unsigned adapterFamilyCode,
 +	    unsigned adapterMv, unsigned adapterMa, bool measured,
 +	    bool currentValid, bool socEstimated);
++	bool updateCharger(bool external, int centiC, uint8_t apsdRes,
++	    unsigned iinMa, const char *tag, bool apsdPending);
  	void poll(void);
  	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
  	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
@@ -391,27 +505,40 @@ index 9969739..7caa44e 100644
 +	static unsigned vbattToMv(uint16_t raw);
 +	static int ibattToMa(uint16_t raw);
 +	static int tempToCentiC(uint8_t lsb, uint8_t msb);
-+	static unsigned adapterFamily(bool external, uint8_t apsdSt, uint8_t apsdRes, uint8_t typec1);
++	static unsigned jeitaZone(int centiC);
++	static uint8_t fvToReg(unsigned fvMv);
++	static const char *classifyAdapter(bool external, uint8_t apsdSt,
++	    uint8_t apsdRes, uint8_t typec1, uint8_t typec4,
++	    unsigned *iinMaOut, unsigned *famOut, bool *pendingOut);
  	static unsigned estimatePercent(unsigned mv);
  };
  OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
-@@ -51,7 +109,14 @@ SweetBattery::init(OSDictionary *dictionary)
+@@ -51,7 +155,23 @@ SweetBattery::init(OSDictionary *dictionary)
  	}
  	fLoop = NULL;
  	fTimer = NULL;
 -	fTimerAdded = fRunning = fReal = false;
 +	fTimerAdded = fRunning = fReal = fVerbose = fV1Swap = false;
++	fChgCtrl = true;
++	fChgArmed = false;
++	fQuickPoll = false;
 +	fRevMajor = 0;
 +	fRevMinor = 0;
++	fIclCapMa = 0;
++	fJeitaZone = kPoplarJeitaCount;
++	fLastIinMa = 0;
++	fApsdWaitPolls = 0;
++	fOverrideTries = 0;
 +	fLastMode = -1;
 +	fLastLogPct = -1;
 +	fLastExt = -1;
 +	fLastChg = -1;
 +	fLastFull = -1;
++	fLastLogIclMa = -1;
  	if (dictionary) {
  		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
  		if (!it) {
-@@ -71,7 +136,6 @@ SweetBattery::init(OSDictionary *dictionary)
+@@ -71,7 +191,6 @@ SweetBattery::init(OSDictionary *dictionary)
  			return false;
  		}
  	}
@@ -419,7 +546,7 @@ index 9969739..7caa44e 100644
  	return true;
  }
  
-@@ -98,48 +162,99 @@ SweetBattery::putBool(const char *key, bool value)
+@@ -98,48 +217,99 @@ SweetBattery::putBool(const char *key, bool value)
  }
  
  void
@@ -539,7 +666,7 @@ index 9969739..7caa44e 100644
  		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
  			OSNumber *number = OSNumber::withNumber(values[i], 32);
  			if (number) {
-@@ -151,43 +266,127 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -151,43 +321,192 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
  		legacy->release();
  	}
  	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
@@ -557,10 +684,15 @@ index 9969739..7caa44e 100644
 +		fLastExt = -1;
 +		fLastChg = -1;
 +		fLastFull = -1;
-+	}
-+}
-+
-+bool
++		fLastLogIclMa = -1;
+ 	}
+ }
+ 
+-/* Keep the proven single-byte observer command. Read two matching whole
+- * words to reject most torn ADC samples without writing the QG HOLD bit.
+- * This is a bounded consistency check, not a hardware snapshot guarantee. */
+ bool
+-SweetBattery::readWord(unsigned address, uint16_t *value)
 +SweetBattery::readMsocRaw(uint8_t *out)
 +{
 +	uint8_t prev0 = 0;
@@ -579,17 +711,13 @@ index 9969739..7caa44e 100644
 +			return true;
 +		}
 +		prev0 = s0;
- 	}
++	}
 +	*out = prev0;
 +	return true;
- }
- 
--/* Keep the proven single-byte observer command. Read two matching whole
-- * words to reject most torn ADC samples without writing the QG HOLD bit.
-- * This is a bounded consistency check, not a hardware snapshot guarantee. */
++}
++
 +/* Tear-free 16-bit observer read without PMIC writes: match MSB across two reads. */
- bool
--SweetBattery::readWord(unsigned address, uint16_t *value)
++bool
 +SweetBattery::readWord(unsigned address, bool bigEndian, uint16_t *value)
  {
  	uint16_t previous = 0;
@@ -615,7 +743,8 @@ index 9969739..7caa44e 100644
  		}
  		previous = next;
 +		have = true;
-+	}
+ 	}
+-	return false;
 +	*value = previous;
 +	return have;
 +}
@@ -628,8 +757,7 @@ index 9969739..7caa44e 100644
 +	}
 +	if (raw == 0u) {
 +		return 0u;
- 	}
--	return false;
++	}
 +	return (((unsigned)(raw - 1u) * 98u) + 126u) / 253u + 1u;
 +}
 +
@@ -659,23 +787,87 @@ index 9969739..7caa44e 100644
 +}
 +
 +unsigned
-+SweetBattery::adapterFamily(bool external, uint8_t apsdSt, uint8_t apsdRes, uint8_t typec1)
++SweetBattery::jeitaZone(int centiC)
 +{
++	unsigned z = 0u;
++	while (z + 1u < kPoplarJeitaCount && centiC >= kPoplarJeita[z + 1u].minCentiC) {
++		++z;
++	}
++	return z;
++}
++
++uint8_t
++SweetBattery::fvToReg(unsigned fvMv)
++{
++	/* PMI8998 SMB2 FLOAT_VOLTAGE_CFG: min = 3487.5 mV, step = 7.5 mV. */
++	if (fvMv <= 3488u) {
++		return 0u;
++	}
++	unsigned code = (fvMv * 10u - 34875u) / 75u;
++	return (code > 0xffu) ? 0xffu : (uint8_t)code;
++}
++
++const char *
++SweetBattery::classifyAdapter(bool external, uint8_t apsdSt, uint8_t apsdRes,
++    uint8_t typec1, uint8_t typec4, unsigned *iinMaOut, unsigned *famOut,
++    bool *pendingOut)
++{
++	*pendingOut = false;
 +	if (!external) {
-+		return 0u; /* kIOPSFamilyCodeDisconnected */
++		*iinMaOut = 0u;
++		*famOut = 0u;
++		return "none";
 +	}
-+	if (apsdSt & 0x01u) { /* APSD_DTC_STATUS_DONE_BIT */
-+		if ((apsdSt & 0x02u) || (apsdRes & 0x7au)) {
-+			return 0xe0004004u; /* DCP / OCP / FLOAT / QC */
-+		}
-+		if (apsdRes & 0x04u) {
-+			return 0xe0004005u; /* CDP */
-+		}
-+		if (apsdRes & 0x01u) {
-+			return (typec1 & 0x60u) ? 0xe0004009u : 0xe0004000u; /* USB-C or USB Host */
-+		}
++	bool ufp = (typec4 & 0x80u) == 0u;
++	bool tc3p0 = ufp && ((typec1 & 0x20u) != 0u);
++	bool tc1p5 = ufp && ((typec1 & 0x40u) != 0u);
++	bool apsdDone = (apsdSt & 0x01u) != 0u;
++	bool isDcp = apsdDone && (((apsdSt & 0x02u) != 0u) || ((apsdRes & 0x68u) != 0u));
++
++	if (!apsdDone && !tc3p0 && !tc1p5) {
++		*iinMaOut = 500u;
++		*famOut = 0xe0004000u;
++		*pendingOut = true;
++		return "APSD-wait";
 +	}
-+	return (typec1 & 0x60u) ? 0xe0004009u : 0xe0004000u;
++	if (tc3p0 && isDcp) {
++		*iinMaOut = 2000u;
++		*famOut = 0xe0004004u;
++		return "DCP+TypeC-3A";
++	}
++	if (tc3p0) {
++		*iinMaOut = 2000u;
++		*famOut = 0xe0004009u;
++		return "TypeC-3.0A";
++	}
++	if (isDcp) {
++		*iinMaOut = 2000u;
++		*famOut = 0xe0004004u;
++		return "DCP";
++	}
++	if (apsdDone && (apsdRes & 0x04u)) {
++		*iinMaOut = 1500u;
++		*famOut = 0xe0004005u;
++		return "CDP";
++	}
++	if (tc1p5) {
++		*iinMaOut = 1500u;
++		*famOut = 0xe0004009u;
++		return "TypeC-1.5A";
++	}
++	if (apsdDone && (apsdRes & 0x02u)) {
++		*iinMaOut = 1500u;
++		*famOut = 0xe0004004u;
++		return "OCP";
++	}
++	if (apsdDone && (apsdRes & 0x10u)) {
++		*iinMaOut = 1500u;
++		*famOut = 0xe0004004u;
++		return "FLOAT";
++	}
++	*iinMaOut = 500u;
++	*famOut = 0xe0004000u;
++	return "SDP";
  }
  
  unsigned
@@ -686,16 +878,187 @@ index 9969739..7caa44e 100644
  	static const unsigned volts[] = {3400, 3500, 3600, 3700, 3800, 3900,
  	    4000, 4100, 4200, 4350};
  	static const unsigned soc[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
-@@ -197,53 +396,130 @@ SweetBattery::estimatePercent(unsigned mv)
+@@ -197,53 +516,322 @@ SweetBattery::estimatePercent(unsigned mv)
  	for (unsigned i = 1; i < sizeof(volts) / sizeof(volts[0]); ++i) {
  		if (mv < volts[i]) {
  			return soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
 -			       (volts[i] - volts[i - 1]);
 +			    (volts[i] - volts[i - 1]);
++		}
++	}
++	return 100u;
++}
++
++bool
++SweetBattery::updateCharger(bool external, int centiC, uint8_t apsdRes,
++    unsigned iinMa, const char *tag, bool apsdPending)
++{
++	if (!fChgCtrl) {
++		return false;
++	}
++	if (!external) {
++		fApsdWaitPolls = 0u;
++		fOverrideTries = 0u;
++		fLastIinMa = 0u;
++		if (fChgArmed) {
++			uint8_t rLoad = 0, rOpt = 0;
++			if (!sweet_spmi_read(kPoplarSpmiSid, kRegUsbinLoadCfg, &rLoad) &&
++			    !sweet_spmi_read(kPoplarSpmiSid, kRegUsbinIclOpt, &rOpt)) {
++				/* Restore USB 2.0 500 mA default so next PC insertion never starts high. */
++				(void)sweet_spmi_write(kPoplarSpmiSid, kRegUsbinLoadCfg,
++				    (uint8_t)(rLoad & ~0x10u));
++				(void)sweet_spmi_write(kPoplarSpmiSid, kRegUsbinIclOpt,
++				    (uint8_t)((rOpt & ~0x07u) | 0x02u));
++				(void)sweet_spmi_write(kPoplarSpmiSid, kRegUsbinIclCfg, 20u);
++			}
++			fChgArmed = false;
++		}
++		return false;
++	}
++	if (apsdPending) {
++		if (fApsdWaitPolls == 1u) {
++			(void)sweet_spmi_write(kPoplarSpmiSid, kRegCmdApsd, 0x01u); /* APSD_RERUN */
++		}
++		if (fApsdWaitPolls < 4u) {
++			++fApsdWaitPolls;
++			fQuickPoll = true;
++		}
++		return false;
++	}
++
++	fApsdWaitPolls = 0u;
++	if (fIclCapMa >= 100u && fIclCapMa <= 3000u && iinMa > fIclCapMa) {
++		iinMa = (fIclCapMa / 25u) * 25u;
++	}
++	if (iinMa != fLastIinMa) {
++		fOverrideTries = 0u;
++	}
++
++	unsigned z = jeitaZone(centiC);
++	if (fJeitaZone < kPoplarJeitaCount && z != fJeitaZone) {
++		bool stricter = (kPoplarJeita[z].fccMa < kPoplarJeita[fJeitaZone].fccMa) ||
++		    (kPoplarJeita[z].fvMv < kPoplarJeita[fJeitaZone].fvMv);
++		if (!stricter &&
++		    (jeitaZone(centiC - kPoplarJeitaHystCC) != z ||
++		     jeitaZone(centiC + kPoplarJeitaHystCC) != z)) {
++			z = fJeitaZone;
++		}
++	}
++
++	uint8_t rWdCfg = 0, rBiteCfg = 0, rAiclRerun = 0;
++	uint8_t rCmdOtg = 0, rOtgCfg = 0;
++	uint8_t rChgEn = 0, rChgrCfg2 = 0, rPreChg = 0, rFcc = 0, rFv = 0, rJeitaEn = 0;
++	uint8_t rCmdIl = 0, rOpt1 = 0, rLoadCfg = 0, rIclOpt = 0, rIclCfg = 0;
++	uint8_t rAiclOpt = 0, rAicl5v = 0, rAiclCont = 0;
++
++	if (sweet_spmi_read(kPoplarSpmiSid, kRegWdCfg, &rWdCfg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegBiteWdCfg, &rBiteCfg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegAiclRerunCfg, &rAiclRerun) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegCmdOtg, &rCmdOtg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegOtgCfg, &rOtgCfg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegChgEnCmd, &rChgEn) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegChgrCfg2, &rChgrCfg2) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegPreChgCfg, &rPreChg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegFastChgCfg, &rFcc) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegFloatVoltCfg, &rFv) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegJeitaEnCfg, &rJeitaEn) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinCmdIl, &rCmdIl) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinOpt1Cfg, &rOpt1) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinLoadCfg, &rLoadCfg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinIclOpt, &rIclOpt) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinIclCfg, &rIclCfg) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinAiclOpt, &rAiclOpt) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbin5vAiclThr, &rAicl5v) ||
++	    sweet_spmi_read(kPoplarSpmiSid, kRegUsbinContAicl, &rAiclCont)) {
++		return false;
++	}
++
++	bool allow = kPoplarJeita[z].fccMa != 0u;
++	bool highIcl = iinMa > 500u;
++
++	uint8_t wWdCfg = 0x00u;
++	uint8_t wBiteCfg = (uint8_t)(rBiteCfg & ~0x80u);
++	uint8_t wAiclRerun = (uint8_t)(rAiclRerun & ~0x03u);
++	uint8_t wOtgCfg = (uint8_t)(rOtgCfg & ~0x02u);
++	uint8_t wCmdOtg = (uint8_t)(rCmdOtg & ~0x01u);
++	uint8_t wOpt1 = (uint8_t)((rOpt1 & ~0x64u) | 0x08u); /* 5V only (HVDCP off), APSD on */
++	uint8_t wAicl5v = (uint8_t)((rAicl5v & ~0x07u) | 0x05u); /* 4.5 V */
++	uint8_t wAiclCont = (uint8_t)((rAiclCont & ~0x3fu) | 0x05u); /* 4.5 V */
++	uint8_t wAiclOpt = (uint8_t)((rAiclOpt & ~0xa8u) | 0x17u); /* AICL + rerun on, collapse safe */
++	uint8_t wJeitaEn = (uint8_t)((rJeitaEn & ~0x1fu) | 0x10u); /* HW JEITA hardlimit only */
++	uint8_t wPreChg = ((rPreChg & 0x3fu) < 20u) ? (uint8_t)((rPreChg & ~0x3fu) | 20u) : rPreChg;
++	uint8_t wFv = allow ? fvToReg(kPoplarJeita[z].fvMv) : rFv;
++	uint8_t wFcc = allow ? (uint8_t)(kPoplarJeita[z].fccMa / 25u) : rFcc;
++	uint8_t wChgrCfg2 = (uint8_t)(rChgrCfg2 & ~0xc1u); /* SW active-high enable, inhibit off */
++	uint8_t wIclOpt = (uint8_t)((rIclOpt & ~0x07u) | (highIcl ? 0x03u : 0x02u));
++	uint8_t wLoadCfg = (uint8_t)((rLoadCfg & ~0x13u) | (highIcl ? 0x13u : 0x03u));
++	uint8_t wCmdIl = (uint8_t)(rCmdIl & ~0x01u);
++	uint8_t wIclCfg = (uint8_t)(iinMa / 25u);
++	uint8_t wChgEn = (uint8_t)((rChgEn & ~0x01u) | (allow ? 0x01u : 0x00u));
++
++	bool changed = false;
++	if (wBiteCfg != rBiteCfg && !sweet_spmi_write(kPoplarSpmiSid, kRegBiteWdCfg, wBiteCfg)) changed = true;
++	if (wWdCfg != rWdCfg && !sweet_spmi_write(kPoplarSpmiSid, kRegWdCfg, wWdCfg)) changed = true;
++	if (wAiclRerun != rAiclRerun && !sweet_spmi_write(kPoplarSpmiSid, kRegAiclRerunCfg, wAiclRerun)) changed = true;
++	if (wOtgCfg != rOtgCfg && !sweet_spmi_write(kPoplarSpmiSid, kRegOtgCfg, wOtgCfg)) changed = true;
++	if (wCmdOtg != rCmdOtg && !sweet_spmi_write(kPoplarSpmiSid, kRegCmdOtg, wCmdOtg)) changed = true;
++
++	if (wOpt1 != rOpt1 && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinOpt1Cfg, wOpt1)) changed = true;
++	if (wAicl5v != rAicl5v && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbin5vAiclThr, wAicl5v)) changed = true;
++	if (wAiclCont != rAiclCont && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinContAicl, wAiclCont)) changed = true;
++	if (wAiclOpt != rAiclOpt && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinAiclOpt, wAiclOpt)) changed = true;
++
++	if (wJeitaEn != rJeitaEn && !sweet_spmi_write(kPoplarSpmiSid, kRegJeitaEnCfg, wJeitaEn)) changed = true;
++	if (wPreChg != rPreChg && !sweet_spmi_write(kPoplarSpmiSid, kRegPreChgCfg, wPreChg)) changed = true;
++	if (wFv != rFv && !sweet_spmi_write(kPoplarSpmiSid, kRegFloatVoltCfg, wFv)) changed = true;
++	if (wFcc != rFcc && !sweet_spmi_write(kPoplarSpmiSid, kRegFastChgCfg, wFcc)) changed = true;
++	if (wChgrCfg2 != rChgrCfg2 && !sweet_spmi_write(kPoplarSpmiSid, kRegChgrCfg2, wChgrCfg2)) changed = true;
++
++	bool iclPathChanged = (wIclOpt != rIclOpt) || (wLoadCfg != rLoadCfg) ||
++	    (wCmdIl != rCmdIl) || (wIclCfg != rIclCfg);
++	if (wIclOpt != rIclOpt && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinIclOpt, wIclOpt)) changed = true;
++	if (wLoadCfg != rLoadCfg && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinLoadCfg, wLoadCfg)) changed = true;
++	if (wCmdIl != rCmdIl && !sweet_spmi_write(kPoplarSpmiSid, kRegUsbinCmdIl, wCmdIl)) changed = true;
++
++	bool needOverrideStrobe = highIcl &&
++	    (iclPathChanged || (((apsdRes & 0x80u) == 0u) && fOverrideTries < 2u));
++	if (needOverrideStrobe) {
++		if (!sweet_spmi_write(kPoplarSpmiSid, kRegCmdApsd, 0x02u)) { /* ICL_OVERRIDE_BIT */
++			changed = true;
++		}
++		if (fOverrideTries < 2u) {
++			++fOverrideTries;
++		}
++		if (!sweet_spmi_write(kPoplarSpmiSid, kRegUsbinIclCfg, wIclCfg)) {
++			changed = true;
++		}
++	} else if (wIclCfg != rIclCfg) {
++		if (!sweet_spmi_write(kPoplarSpmiSid, kRegUsbinIclCfg, wIclCfg)) {
++			changed = true;
  		}
  	}
 -	return 100;
-+	return 100u;
++
++	if (wChgEn != rChgEn && !sweet_spmi_write(kPoplarSpmiSid, kRegChgEnCmd, wChgEn)) changed = true;
++
++	fChgArmed = highIcl;
++	if (changed || z != fJeitaZone || iinMa != fLastIinMa) {
++		uint8_t iclSts = 0;
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegMiscIclSts, &iclSts);
++		int tAbs = (centiC < 0) ? -centiC : centiC;
++		IOLog("SWEET CHARGER: %s %s%d.%dC zone=%u iin=%umA fcc=%umA fv=%umV %s (opt=%#x load=%#x icl=%#x/%#x en=%#x)\n",
++		    tag, (centiC < 0) ? "-" : "", tAbs / 100, (tAbs % 100) / 10,
++		    z, iinMa, allow ? kPoplarJeita[z].fccMa : 0u,
++		    allow ? kPoplarJeita[z].fvMv : 0u,
++		    allow ? "charging" : "stopped(temp)",
++		    wIclOpt, wLoadCfg, wIclCfg, iclSts, wChgEn);
++		if (changed) {
++			fQuickPoll = true;
++		}
++	}
++	fJeitaZone = z;
++	fLastIinMa = iinMa;
++	return changed;
  }
  
  void
@@ -717,28 +1080,12 @@ index 9969739..7caa44e 100644
 -	valid = valid && mv >= 2800 && mv <= 4600;
 -	if (!valid) {
 -		publish(100, 4200, 0, true, true, false, true, false, false);
++	fQuickPoll = false;
 +	if (!fReal) {
 +		publish(true, 100u, 4200u, 0, 2500, false, true, true, false, true,
 +		    0xe0004000u, 5000u, 500u, false, false, true);
- 		return;
- 	}
--	bool external = (usb & 0x10u) != 0;
--	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
--	unsigned state = charger & 7u;
--	bool charging = capable && state >= 1 && state <= 4 &&
--	    !(error & 2u) && !(temperature & 0x0cu);
--	/* Inhibit (0) does not by itself establish full capacity. */
--	bool full = external && state == 5 && !(error & 2u);
--	int ma = 0;
--	uint8_t subtype;
--	uint16_t rawCurrent;
--	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
--	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
--	    rawCurrent != 0x8000;
--	if (currentValid) {
--		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
--		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
--		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++		return;
++	}
 +
 +	uint8_t socSub = 0, infoSub = 0, msocRaw = 0, socRt = 0;
 +	uint8_t tempSts = 0, sysBatt = 0, tempLsb = 0, tempMsb = 0;
@@ -761,8 +1108,28 @@ index 9969739..7caa44e 100644
 +	if (!coreOk || mv < 2500u || mv > 4600u) {
 +		publish(true, 100u, 4200u, 0, 2500, false, true, true, false, true,
 +		    0xe0004000u, 5000u, 500u, false, false, true);
-+		return;
-+	}
+ 		return;
+ 	}
+-	bool external = (usb & 0x10u) != 0;
+-	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+-	unsigned state = charger & 7u;
+-	bool charging = capable && state >= 1 && state <= 4 &&
+-	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
+-	int ma = 0;
+-	uint8_t subtype;
+-	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
+-	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+-	    rawCurrent != 0x8000;
+-	if (currentValid) {
+-		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+-		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+-		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+-	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+-	    charging, full, true, currentValid);
 +
 +	(void)sweet_spmi_read(kPoplarSpmiSid, kRegFgSocRtSts, &socRt);
 +	(void)sweet_spmi_read(kPoplarSpmiSid, kRegFgTempSts, &tempSts);
@@ -799,6 +1166,22 @@ index 9969739..7caa44e 100644
 +	bool installed = !(batifRt & 0x30u);
 +	bool usbPlugin = (usbRt & 0x10u) != 0;
 +	bool external = usbPlugin || ((pwrPath & 0x11u) == 0x11u) || ((pwrPath & 0x09u) == 0x09u);
++
++	unsigned targetIinMa = 0u, fam = 0u;
++	bool apsdPending = false;
++	const char *adapterTag = classifyAdapter(external, apsdSt, apsdRes,
++	    typec1, typec4, &targetIinMa, &fam, &apsdPending);
++
++	if (updateCharger(external, tempCentiC, apsdRes, targetIinMa, adapterTag, apsdPending)) {
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegChgSt1, &chgSt1);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegChgSt5, &chgSt5);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegUsbinCmdIl, &cmdIl);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegUsbinIclCfg, &iclCfg);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegMiscIclSts, &iclSts);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegPowerPathSts, &pwrPath);
++		(void)sweet_spmi_read(kPoplarSpmiSid, kRegApsdResult, &apsdRes);
++	}
++
 +	bool capable = external && !(pwrPath & 0x40u) && !(cmdIl & 0x01u);
 +	unsigned chgState = chgSt1 & 0x07u;
 +	/* SMB2: 0=TRICKLE, 1=PRE, 2=FAST, 3=FULLON, 4=TAPER, 5=TERMINATE, 6=INHIBIT, 7=DISABLE */
@@ -815,7 +1198,6 @@ index 9969739..7caa44e 100644
 +		percent = 100u;
 +	}
 +
-+	unsigned fam = adapterFamily(external, apsdSt, apsdRes, typec1);
 +	unsigned adapterMv = (usbInSt & 0x20u) ? 12000u : ((usbInSt & 0x18u) ? 9000u : 5000u);
 +	unsigned rawIcl = iclSts ? (unsigned)iclSts : (unsigned)iclCfg;
 +	unsigned adapterMa = rawIcl ? (rawIcl * 25u) : 500u;
@@ -828,16 +1210,20 @@ index 9969739..7caa44e 100644
 +	if (deltaPct < 0) {
 +		deltaPct = -deltaPct;
 +	}
++	int deltaIcl = (fLastLogIclMa < 0) ? 1000 : ((int)adapterMa - fLastLogIclMa);
++	if (deltaIcl < 0) {
++		deltaIcl = -deltaIcl;
++	}
 +	bool logNow = fVerbose || (fLastMode != 1) ||
 +	    ((int)external != fLastExt) || ((int)charging != fLastChg) ||
-+	    ((int)full != fLastFull) || (deltaPct >= 5) ||
-+	    ((percent == 100u || percent <= 15u) && deltaPct >= 1);
++	    ((int)full != fLastFull) || (external && deltaIcl >= 100) ||
++	    (deltaPct >= 5) || ((percent == 100u || percent <= 15u) && deltaPct >= 1);
 +	if (logNow) {
 +		int tAbs = (tempCentiC < 0) ? -tempCentiC : tempCentiC;
-+		IOLog("SWEET BATTERY: PMI8998 v%u.%u %u%% (msoc=%#x) %umV %dmA %s%d.%dC ext=%d chg=%d(st=%u) icl=%umA\n",
++		IOLog("SWEET BATTERY: PMI8998 v%u.%u %u%% (msoc=%#x) %umV %dmA %s%d.%dC ext=%d chg=%d(st=%u) icl=%umA(%s)\n",
 +		    fRevMajor, fRevMinor, percent, msocRaw, mv, ma,
 +		    (tempCentiC < 0) ? "-" : "", tAbs / 100, (tAbs % 100) / 10,
-+		    external ? 1 : 0, charging ? 1 : 0, chgState, adapterMa);
++		    external ? 1 : 0, charging ? 1 : 0, chgState, adapterMa, adapterTag);
 +		if (fVerbose) {
 +			IOLog("SWEET BATTERY: raw st1=%#x st2=%#x st5=%#x batif=%#x usb_rt=%#x apsd=%#x/%#x typec=%#x/%#x path=%#x cmd_il=%#x wd=%#x sys=%#x\n",
 +			    chgSt1, chgSt2, chgSt5, batifRt, usbRt, apsdSt, apsdRes,
@@ -848,31 +1234,36 @@ index 9969739..7caa44e 100644
 +		fLastExt = external ? 1 : 0;
 +		fLastChg = charging ? 1 : 0;
 +		fLastFull = full ? 1 : 0;
- 	}
--	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
--	    charging, full, true, currentValid);
++		fLastLogIclMa = (int)adapterMa;
++	}
  }
  
  void
-@@ -252,7 +528,7 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -252,7 +840,7 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
  	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
  	if (self && self->fRunning) {
  		self->poll();
 -		sender->setTimeoutMS(30000);
-+		sender->setTimeoutMS(kPoplarPollMs);
++		sender->setTimeoutMS(self->fQuickPoll ? kPoplarQuickPollMs : kPoplarPollMs);
  	}
  }
  
-@@ -262,9 +538,23 @@ SweetBattery::start(IOService *provider)
+@@ -262,9 +850,29 @@ SweetBattery::start(IOService *provider)
  	if (!IOPMPowerSource::start(provider)) {
  		return false;
  	}
 -	int real = 0;
 +	int real = 1;
++	int chg = 1;
 +	int verbose = 0;
++	unsigned iclCap = 0u;
  	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
 -	fReal = real == 1 && sweet_spmi_init() == 0;
++	(void)PE_parse_boot_argn("sweetchg", &chg, sizeof(chg));
++	(void)PE_parse_boot_argn("sweetchg_icl", &iclCap, sizeof(iclCap));
 +	(void)PE_parse_boot_argn("sweetbattery_verbose", &verbose, sizeof(verbose));
++	fChgCtrl = (chg != 0);
++	fIclCapMa = iclCap;
 +	fVerbose = (verbose != 0);
 +	fReal = (real != 0) && (sweet_spmi_init() == 0);
 +	if (fReal) {
@@ -889,12 +1280,12 @@ index 9969739..7caa44e 100644
  	/* Publish a complete source BEFORE registerService wakes powerd. */
  	poll();
  	if (fReal) {
-@@ -273,7 +563,7 @@ SweetBattery::start(IOService *provider)
+@@ -273,7 +881,7 @@ SweetBattery::start(IOService *provider)
  		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
  			fTimerAdded = true;
  			fRunning = true;
 -			fTimer->setTimeoutMS(30000);
-+			fTimer->setTimeoutMS(kPoplarPollMs);
++			fTimer->setTimeoutMS(fQuickPoll ? kPoplarQuickPollMs : kPoplarPollMs);
  		} else {
  			fReal = false;
  			poll();

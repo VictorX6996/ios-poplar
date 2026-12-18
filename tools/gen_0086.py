@@ -104,8 +104,93 @@ poplar_rpm_mss_proxy_votes(void)
 	return true;
 }
 
+bool
+poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv)
+{
+	if (uv == 0u) {
+		return poplar_rpm_ldoa(ldo, 0u);
+	}
+
+	static const struct {
+		const char *tag;
+		uint32_t key;
+		uint32_t val;
+	} attempts[] = {
+		{ "lsmd", 0x646d736cu, 1u },
+		{ "ma",   0x0000616du, 600u },
+	};
+
+	rpm_acquire();
+	if (!poplar_rpm_open()) {
+		rpm_release();
+		return false;
+	}
+
+	for (unsigned pass = 0; pass < sizeof(attempts) / sizeof(attempts[0]); pass++) {
+		uint32_t id = ++rpm.msg_id;
+		uint32_t size = 36u;
+		uint32_t w[20] = {
+			CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
+			0x00716572u, 20u + size, id, 0u, 0x616f646cu, ldo, size,
+			0x6e657773u, 4u, 1u,
+			0x00007675u, 4u, uv,
+			attempts[pass].key, 4u, attempts[pass].val,
+		};
+		rpm.resp_ready = false;
+		if (!rpm_send(w, 44u + size)) {
+			printf("SWEET RPM: L%u (HPM %s): send failed\n", ldo, attempts[pass].tag);
+			continue;
+		}
+
+		bool acked = false, error = false;
+		for (unsigned t = 0; t < 1000 && !acked; t++) {
+			while (rpm_rx_one()) {
+				if (!rpm.resp_ready) {
+					continue;
+				}
+				rpm.resp_ready = false;
+				if (rpm.resp_len < 8u) {
+					continue;
+				}
+				uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
+				for (uint32_t i = 2; bytes >= 8u;) {
+					uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
+					if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
+						break;
+					}
+					if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
+						acked = true;
+					} else if (type == 0x00727265u) {
+						error = true;
+					}
+					uint32_t span = 8u + ((len + 3u) & ~3u);
+					i += span / 4u;
+					bytes -= span;
+				}
+				if (acked) {
+					break;
+				}
+				error = false;
+			}
+			if (!acked) {
+				delay(1000);
+			}
+		}
+		if (acked && !error) {
+			rpm_release();
+			printf("SWEET RPM: L%u %u uV (HPM %s): ok\n", ldo, uv, attempts[pass].tag);
+			return true;
+		}
+		printf("SWEET RPM: L%u %u uV (HPM %s): %s\n", ldo, uv, attempts[pass].tag,
+		    !acked ? "no matching ACK" : "RPM rejected");
+	}
+
+	rpm_release();
+	return poplar_rpm_ldoa(ldo, uv);
+}
+
 """
-    new = old.replace(declaration, declaration + "bool poplar_rpm_mss_proxy_votes(void);\n", 1)
+    new = old.replace(declaration, declaration + "bool poplar_rpm_mss_proxy_votes(void);\nbool poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv);\n", 1)
     new = new.replace(anchor, vote_code + anchor, 1)
     return f"diff --git a/{path} b/{path}\n" + "".join(
         unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),

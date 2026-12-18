@@ -4,8 +4,7 @@
  * pexpert/arm/pe_fiq.c brings up the CPU interface, the redistributor and the architected timer
  * and sleh_irq() hands every other interrupt to cdp->interrupt_handler, which nobody installs.
  * This file gives the Wi-Fi copy engines (SPIs 413..418 and 420..425 of qcom,icnss@18800000,
- * INTIDs 445..450 and 452..457) a way in: gic_v3_spi_attach() routes the interrupt to the calling
- * processor, and sweet_gic_spi_dispatch() (called from sleh_irq() for INTIDs that are not the
+ * INTIDs 445..450 and 452..457) a way in: gic_v3_spi_attach() routes the interrupt to boot Gold core 0x100, and sweet_gic_spi_dispatch() (called from sleh_irq() for INTIDs that are not the
  * timer or an IPI) runs the handler in interrupt context. A handler masks its interrupt with
  * gic_v3_spi_mask() (the SPIs are level-triggered) and unmasks it again when the device is serviced.
  *
@@ -117,8 +116,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 {
 	struct poplar_gic_spi *slot = NULL;
 	uint32_t n = intid / 32u, bit = 1u << (intid % 32u);
-	uint32_t reg, shift, mpidr_lo, mpidr_hi;
-	uint64_t mpidr;
+	uint32_t reg, shift;
 
 	if (intid < GIC_SPI_MIN || intid >= GIC_SPI_MAX || handler == NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -160,12 +158,9 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	reg = GICD_ICFGR(intid / 16u);
 	shift = (intid % 16u) * 2u;
 	gicd_wr(reg, (gicd_rd(reg) & ~(3u << shift)) | ((edge ? 2u : 0u) << shift));
-	/* route to this processor (ARE_NS is set by pe_init_fiq()) */
-	mpidr = __builtin_arm_rsr64("MPIDR_EL1");
-	mpidr_lo = (uint32_t)(mpidr & 0x00ffffffu);
-	mpidr_hi = (uint32_t)((mpidr >> 32) & 0xffu);
-	gicd_wr(GICD_IROUTER(intid), mpidr_lo);
-	gicd_wr(GICD_IROUTER(intid) + 4u, mpidr_hi);
+	/* route deterministically to boot Gold core cpu0 (MPIDR 0x100; ARE_NS is set by pe_init_fiq()) */
+	gicd_wr(GICD_IROUTER(intid), 0x100u);
+	gicd_wr(GICD_IROUTER(intid) + 4u, 0u);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	gicd_wait_rwp();
 

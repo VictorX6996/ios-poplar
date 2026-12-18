@@ -141,8 +141,9 @@ jobs:
           grep -q '0x0a800000' xnu/bsd/dev/sweet_usb.c
           grep -q 'USB_CDC_NCM' xnu/bsd/dev/sweet_usb.c
           grep -q '0x0800f000' xnu/bsd/dev/sweet_spmi.c
-          grep -q '\[d13b\]' xnu/bsd/dev/sweet_spmi.c
+          grep -q '\[d13c\]' xnu/bsd/dev/sweet_spmi.c
           grep -q 'sweet_spmi_write' xnu/bsd/dev/sweet_spmi.c
+          grep -q 'sweet_spmi_write_s13_mv' xnu/bsd/dev/sweet_spmi.c
           grep -q 'sweet_spmi_obs_lock' xnu/bsd/dev/sweet_keys.c
           grep -q 'PMI8998' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'sweetchg' xnu/iokit/Kernel/arm/SweetBattery.cpp
@@ -150,12 +151,16 @@ jobs:
           grep -q '0x16d0' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1740' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'case 106:' xnu/bsd/dev/poplar_apple80211.c
+          grep -q 'int resume_endpoint = 0;' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           test -f xnu/bsd/dev/sweet_cpufreq.c
-          grep -q '\[d13b\]' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q '\[d13c\]' xnu/bsd/dev/sweet_cpufreq.c
           grep -q '0x17816000' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q '0x179d0000' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q '0x010ab000' xnu/bsd/dev/sweet_cpufreq.c
           ! grep -q '0x00100000' xnu/bsd/dev/sweet_cpufreq.c
           ! grep -q '0x179c8000' xnu/bsd/dev/sweet_cpufreq.c
           ! grep -q '0x179c4000' xnu/bsd/dev/sweet_cpufreq.c
+          ! grep -q '0x010aa000' xnu/bsd/dev/sweet_cpufreq.c
           grep -q 'sweet_cpu_idle_time' xnu/osfmk/kern/recount.c
           grep -q 'sweet_cpufreq_touch_boost' xnu/bsd/dev/sweet_poplar_touch.c
           if [ "${WIFI_ATH10K:-1}" != "0" ]; then

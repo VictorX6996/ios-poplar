@@ -11332,7 +11332,7 @@ new file mode 100644
 +	memset(&s5b, 0, sizeof(s5b));
 +	s5b.rmtfs_buffer_shared = rmtfs_shared;
 +	memset(&efs_trace, 0, sizeof(efs_trace));
-+	int resume_endpoint = 1;
++	int resume_endpoint = 0;
 +	(void)PE_parse_boot_argn("wlan_qrtr_resume_endpoint", &resume_endpoint, sizeof(resume_endpoint));
 +	s5b.qrtr_resume_endpoint = resume_endpoint != 0;
 +	printf("WIFI PROBE: [5B] QRTR RESUME_TX route: %s\n",

@@ -12,28 +12,33 @@ index 00871a8..45d88f9 100644
  bsd/dev/sweet_poplar_wifi_probe.c	standard
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 new file mode 100644
-index 0000000..35594c9
+index 0000000..06e95df
 --- /dev/null
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,974 @@
 +/*
-+ * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.2 active Gold
-+ * cluster (perfcl, 0x100..0x103) CPU frequency scaling with live PM8998 S13
-+ * voltage ceiling guard and 20 ms XNU recount load + 250 ms touch-boost governor.
++ * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.3 Android-matched
++ * Gold cluster (perfcl, 0x100..0x103) DVFS (300..2362 MHz TURBO_L1, 644..988 mV),
++ * APM/MEM_ACC 800/880 mV crossover sequencing, unused Silver cluster (pwrcl)
++ * 300 MHz park + PLL gate, schedutil load + 100 ms touch-boost governor, and
++ * TSENS0 Gold core thermal mitigation.
 + *
-+ * Minimal MMIO footprint (8 KiB total in XNU's 8 MiB io_submap):
++ * Minimal MMIO footprint (28 KiB across 6 mappings in XNU's 8 MiB io_submap):
 + *   - perfcl_rcg: 0x17811000 (0x1000) -> +0x50 CMD_RCGR, +0x54 CFG_RCGR
 + *   - perfcl_pll: 0x17816000 (0x1000) -> +0x00 MODE, +0x04 L_VAL, +0x0c USER_CTL, +0x2c STATUS
-+ *
-+ * Voltage safety (read-only PM8998 S13 via SPMI SID 1 0x3800):
-+ *   - All active OPPs stay <= 1728.0 MHz (NOM 748 mV, < 800 mV APM/MEM_ACC threshold).
-+ *   - Live S13 voltage clamps max OPP automatically; zero PMIC regulator writes.
++ *   - apcs_apm:   0x179d0000 (0x2000) -> +0x0010/+0x0018 Gold APM, +0x1368/+0x136c/+0x1370 MEM_ACC
++ *   - pwrcl_rcg:  0x17911000 (0x1000) -> +0x50 CMD_RCGR, +0x54 CFG_RCGR
++ *   - pwrcl_pll:  0x17916000 (0x1000) -> +0x00 MODE (gate off unused 1.55 GHz Silver PLL)
++ *   - tsens0_tm:  0x010ab000 (0x1000) -> +0xbc..+0xc8 Gold core sensors 7..10 (HLOS TM only)
 + *
 + * Boot-args:
-+ *   sweetcpufreq=0          disable scaling (stay at boot 300 MHz)
-+ *   sweetcpufreq=1          default: 15 s boot boost + 20 ms dynamic load/touch governor
-+ *   sweetcpufreq=2          pinned max voltage-safe frequency (no dynamic step-down)
-+ *   sweetcpufreq=N (>=300)  dynamic governor capped at <= N MHz (still voltage-clamped)
++ *   sweetcpufreq=0          disable scaling (stay at boot 300 MHz, no writes)
++ *   sweetcpufreq=1          default: 12 s boot boost + Android schedutil (300..2362 MHz)
++ *   sweetcpufreq=2          Android performance (pinned max, still thermally guarded)
++ *   sweetcpufreq=3          Android powersave (300 MHz @ 644 mV MX MEM_ACC=1)
++ *   sweetcpufreq=N (>=300)  schedutil + DVFS capped at <= N MHz
++ *   sweetcpufreq_nodvfs=1   skip S13/APM/MEM_ACC writes (clamp to boot S13 < 800 mV)
++ *   sweetcpufreq_tsens=0    disable TSENS0 thermal polling (default 1)
 + *   sweetcpufreq_verbose=1  log governor stats every 30 s
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
@@ -54,9 +59,13 @@ index 0000000..35594c9
 +extern void thread_deallocate(thread_t);
 +extern bool sweet_cpu_idle_time(int cpu_id, uint64_t *idle_out);
 +
-+/* Minimal Gold cluster MMIO bases (8 KiB total). */
++/* Minimal MSM8998 v2.1 MMIO bases (28 KiB total). */
 +#define POPLAR_PERFCL_RCG_PA    0x17811000u
 +#define POPLAR_PERFCL_PLL_PA    0x17816000u
++#define POPLAR_APCS_APM_PA      0x179d0000u
++#define POPLAR_PWRCL_RCG_PA     0x17911000u
++#define POPLAR_PWRCL_PLL_PA     0x17916000u
++#define POPLAR_TSENS0_TM_PA     0x010ab000u
 +
 +/* Cluster RCG offsets and mux/divider encodings (MSM8998 v2.1). */
 +#define RCG_CMD_OFF             0x50u
@@ -67,14 +76,36 @@ index 0000000..35594c9
 +#define RCG_CFG_PLL_MAIN_DIV2   0x303u  /* PLL_MAIN_SEL (0x300) | div 2.0 */
 +#define RCG_CFG_MASK            0x71fu
 +
-+/* Cluster PLL offsets and bits (MSM8998 v2.1 Kryo Gold). */
++/* Cluster PLL offsets and bits (MSM8998 v2.1 Kryo Gold/Silver). */
 +#define PLL_MODE_OFF            0x00u
 +#define PLL_L_VAL_OFF           0x04u
 +#define PLL_USER_CTL_OFF        0x0cu
 +#define PLL_STATUS_OFF          0x2cu
 +#define PLL_LOCK_DET_MASK       0x10000u
 +
-+/* PM8998 S13 (vdd-perfcl, FTSMPS426) SPMI addresses. */
++/* Gold cluster APM & APCS_COMMON MEM_ACC offsets inside 0x179d0000 (0x2000). */
++#define PERFCL_APM_MODE_CTL     0x0010u
++#define PERFCL_APM_CTRL_STS     0x0018u
++#define APM_MODE_MX             0x0u
++#define APM_MODE_APCC           0x2u
++#define APM_STS_MASK            0x1fu
++#define APM_STS_MX_VAL          0x0u
++#define APM_STS_APCC_VAL        0x3u
++#define PERFCL_MEM_ACC_0        0x1368u
++#define PERFCL_MEM_ACC_1        0x136cu
++#define PERFCL_MEM_ACC_2        0x1370u
++
++/* TSENS0 HLOS TM offsets (0x010ab000, sensors 7..10 = Gold cores 0..3). */
++#define TSENS_TM_SN_STATUS_BASE 0x0a0u
++#define TSENS_TM_GOLD_FIRST     7u
++#define TSENS_TM_GOLD_LAST      10u
++#define TSENS_TM_VALID_BIT      0x200000u
++#define TSENS_TM_TEMP_MASK      0xfffu
++#define TSENS_TM_SIGN_BIT       0x800u
++#define TSENS_TEMP_MIN_DECI_C   (-200)
++#define TSENS_TEMP_MAX_DECI_C   1250
++
++/* PM8998 S13 (vdd-perfcl, FTSMPS426) SPMI addresses and limits. */
 +#define PM8998_S13_SID          1u
 +#define PM8998_S13_PERIPH       0x38u
 +#define PM8998_S13_STATUS1      0x3808u
@@ -82,22 +113,29 @@ index 0000000..35594c9
 +#define PM8998_S13_VSET_MSB     0x3841u
 +#define PM8998_S13_MODE         0x3845u
 +#define PM8998_S13_EN           0x3846u
++#define PM8998_S13_STEP_CTRL    0x3861u
 +#define PM8998_S13_MIN_VALID_MV 468u
 +#define PM8998_S13_MAX_VALID_MV 1100u
++#define PM8998_APM_CROSSOVER_MV 880u
++#define PM8998_SLEW_DEFAULT_UV  2000u
 +
 +/* Calibrated cycle-loop counts: 500,000 iters * 4 serial adds = 2,000,000 cycles. */
 +#define CPUFREQ_WARMUP_ITERS    16384ULL
 +#define CPUFREQ_BENCH_ITERS     500000ULL
 +
-+/* Dynamic governor parameters. */
++/* Android-matched schedutil, touch-boost, and TSENS0 thermal parameters. */
 +#define CPUFREQ_NCPUS           4u
-+#define CPUFREQ_BOOT_BOOST_MS   15000u
++#define CPUFREQ_BOOT_BOOST_MS   12000u
 +#define CPUFREQ_POLL_MS         20u
-+#define CPUFREQ_TOUCH_BOOST_MS  250u
++#define CPUFREQ_TSENS_POLL_MS   500u
++#define CPUFREQ_TSENS_DIVIDER   25u     /* 25 * 20 ms = 500 ms */
++#define CPUFREQ_TOUCH_BOOST_MS  100u
 +#define CPUFREQ_TOUCH_FLOOR_MHZ 1344u
++#define CPUFREQ_NOM_JUMP_MHZ    1728u
 +#define CPUFREQ_HEADROOM_PCT    125u
-+#define CPUFREQ_JUMP_BUSY_PCT   85u
-+#define CPUFREQ_DOWN_HYST       4u      /* 4 * 20 ms = 80 ms */
++#define CPUFREQ_SAT_TURBO_PCT   90u
++#define CPUFREQ_SAT_NOM_PCT     80u
++#define CPUFREQ_DOWN_HYST       2u      /* 2 * 20 ms = 40 ms */
 +#define CPUFREQ_VERBOSE_SEC     30u
 +
 +struct cpufreq_opp {
@@ -105,21 +143,37 @@ index 0000000..35594c9
 +	uint64_t hz;
 +	uint32_t rcg_cfg;
 +	uint32_t pll_l;
-+	uint32_t req_mv;
++	uint16_t req_mv;
++	uint8_t  mem_acc;   /* 1: [0,0,0x80000000], 2: [0,0,0], 3: [0,0,0x1] */
++	bool     apm_apcc;  /* false: MX (<800 mV), true: APCC (>=800 mV) */
 +};
 +
 +/*
-+ * MSM8998 v2.1 Gold cluster OPP table (speedbin 2, all < 800 mV so boot
-+ * APM=MX and MEM_ACC=[0,0,0] need zero changes; L_VAL >= 43 PLL_MIN_LVAL).
++ * MSM8998 v2.1 Gold cluster Speedbin 2 4-core OPP table (300..2361.6 MHz).
++ * Open-loop CPRh ceilings + 8 mV aging margin, 4 mV FTSMPS426 aligned;
++ * PLL_L_VAL >= 44 (> PLL_MIN_LVAL 43); APM & MEM_ACC threshold = 800 mV.
 + */
 +static const struct cpufreq_opp cpufreq_opps[] = {
-+	{  300u,  300000000ULL, RCG_CFG_GPLL0_DIV2,    0x00u,   0u },
-+	{  614u,  614400000ULL, RCG_CFG_PLL_MAIN_DIV2, 0x40u, 634u },
-+	{  902u,  902400000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x2fu, 634u },
-+	{ 1133u, 1132800000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x3bu, 634u },
-+	{ 1344u, 1344000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x46u, 684u },
-+	{ 1574u, 1574400000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x52u, 728u },
-+	{ 1728u, 1728000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x5au, 748u },
++	{  300u,  300000000ULL, RCG_CFG_GPLL0_DIV2,    0x00u, 644u, 1u, false },
++	{  422u,  422400000ULL, RCG_CFG_PLL_MAIN_DIV2, 0x2cu, 644u, 1u, false },
++	{  576u,  576000000ULL, RCG_CFG_PLL_MAIN_DIV2, 0x3cu, 644u, 1u, false },
++	{  730u,  729600000ULL, RCG_CFG_PLL_MAIN_DIV2, 0x4cu, 644u, 1u, false },
++	{  902u,  902400000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x2fu, 644u, 1u, false },
++	{ 1056u, 1056000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x37u, 644u, 1u, false },
++	{ 1133u, 1132800000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x3bu, 644u, 1u, false },
++	{ 1190u, 1190400000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x3eu, 644u, 2u, false },
++	{ 1344u, 1344000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x46u, 676u, 2u, false },
++	{ 1498u, 1497600000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x4eu, 708u, 2u, false },
++	{ 1651u, 1651200000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x56u, 736u, 2u, false },
++	{ 1728u, 1728000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x5au, 752u, 2u, false },
++	{ 1805u, 1804800000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x5eu, 780u, 2u, false },
++	{ 1882u, 1881600000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x62u, 816u, 3u, true  },
++	{ 1958u, 1958400000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x66u, 844u, 3u, true  },
++	{ 2035u, 2035200000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x6au, 876u, 3u, true  },
++	{ 2112u, 2112000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x6eu, 908u, 3u, true  },
++	{ 2208u, 2208000000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x73u, 928u, 3u, true  },
++	{ 2266u, 2265600000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x76u, 952u, 3u, true  },
++	{ 2362u, 2361600000ULL, RCG_CFG_PLL_MAIN_DIV1, 0x7bu, 988u, 3u, true  },
 +};
 +
 +#define CPUFREQ_OPP_COUNT (sizeof(cpufreq_opps) / sizeof(cpufreq_opps[0]))
@@ -129,17 +183,34 @@ index 0000000..35594c9
 +
 +static vm_offset_t perfcl_rcg_va;
 +static vm_offset_t perfcl_pll_va;
++static vm_offset_t apcs_apm_va;
++static vm_offset_t pwrcl_rcg_va;
++static vm_offset_t pwrcl_pll_va;
++static vm_offset_t tsens0_tm_va;
++
 +static unsigned cpufreq_cur_opp;
 +static unsigned cpufreq_top_opp;
++static unsigned cpufreq_eff_top_opp;
 +static unsigned cpufreq_touch_opp;
-+static uint32_t cpufreq_verbose;
++static unsigned cpufreq_nom_opp;
++static unsigned cpufreq_therm_stage;
++static uint16_t cpufreq_cur_mv;
++static uint8_t cpufreq_cur_acc;
++static bool cpufreq_cur_apm;
++static bool cpufreq_dvfs_ok;
++static bool cpufreq_perf_only;
++static bool cpufreq_tsens_en;
 +static bool cpufreq_pll_hard_relock;
++static uint32_t cpufreq_slew_uv_us = PM8998_SLEW_DEFAULT_UV;
++static uint32_t cpufreq_verbose;
 +static uint64_t _Atomic cpufreq_touch_at;
 +
 +static unsigned int poplar_cpu_mhz;
 +static unsigned int poplar_cpu_boot_mhz;
 +static unsigned int poplar_cpu_max_mhz;
 +static unsigned int poplar_cpu_vdd_mv;
++static unsigned int poplar_cpu_apm;
++static int poplar_cpu_temp_deci_c;
 +static unsigned int poplar_cpu_busy_pct;
 +static unsigned int poplar_cpu_switches;
 +
@@ -148,9 +219,13 @@ index 0000000..35594c9
 +SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_boot_mhz, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &poplar_cpu_boot_mhz, 0, "poplar boot measured CPU frequency in MHz");
 +SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_max_mhz, CTLFLAG_RD | CTLFLAG_LOCKED,
-+    &poplar_cpu_max_mhz, 0, "poplar voltage-validated max CPU frequency in MHz");
++    &poplar_cpu_max_mhz, 0, "poplar active max CPU frequency in MHz");
 +SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_vdd_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &poplar_cpu_vdd_mv, 0, "poplar PM8998 S13 Gold rail voltage in mV");
++SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_apm, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &poplar_cpu_apm, 0, "poplar Gold APM supply (0=MX, 1=APCC)");
++SYSCTL_INT(_hw, OID_AUTO, poplar_cpu_temp_deci_c, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &poplar_cpu_temp_deci_c, 0, "poplar max Gold core TSENS0 temperature in 0.1 C");
 +SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_busy_pct, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &poplar_cpu_busy_pct, 0, "poplar busiest Gold core load percent");
 +SYSCTL_UINT(_hw, OID_AUTO, poplar_cpu_switches, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -235,18 +310,36 @@ index 0000000..35594c9
 +}
 +
 +static bool
-+cpufreq_rcg_switch(uint32_t cfg_val)
++cpufreq_rcg_switch_va(vm_offset_t rcg_va, uint32_t cfg_val)
 +{
-+	cpufreq_wr32(perfcl_rcg_va, RCG_CFG_OFF, cfg_val);
-+	cpufreq_wr32(perfcl_rcg_va, RCG_CMD_OFF,
-+	    cpufreq_rd32(perfcl_rcg_va, RCG_CMD_OFF) | RCG_CMD_UPDATE);
++	cpufreq_wr32(rcg_va, RCG_CFG_OFF, cfg_val);
++	cpufreq_wr32(rcg_va, RCG_CMD_OFF,
++	    cpufreq_rd32(rcg_va, RCG_CMD_OFF) | RCG_CMD_UPDATE);
 +	for (unsigned i = 0; i < 500u; ++i) {
-+		if ((cpufreq_rd32(perfcl_rcg_va, RCG_CMD_OFF) & RCG_CMD_UPDATE) == 0u) {
++		if ((cpufreq_rd32(rcg_va, RCG_CMD_OFF) & RCG_CMD_UPDATE) == 0u) {
 +			return true;
 +		}
 +		delay(1);
 +	}
 +	return false;
++}
++
++static bool
++cpufreq_park_silver_cluster(void)
++{
++	if (!pwrcl_rcg_va || !pwrcl_pll_va) {
++		return false;
++	}
++	if ((cpufreq_rd32(pwrcl_rcg_va, RCG_CFG_OFF) & RCG_CFG_MASK) != RCG_CFG_GPLL0_DIV2) {
++		if (!cpufreq_rcg_switch_va(pwrcl_rcg_va, RCG_CFG_GPLL0_DIV2)) {
++			return false;
++		}
++	}
++	if ((cpufreq_rd32(pwrcl_rcg_va, RCG_CFG_OFF) & RCG_CFG_MASK) != RCG_CFG_GPLL0_DIV2) {
++		return false;
++	}
++	cpufreq_wr32(pwrcl_pll_va, PLL_MODE_OFF, 0x0u);
++	return true;
 +}
 +
 +static bool
@@ -290,38 +383,194 @@ index 0000000..35594c9
 +}
 +
 +static bool
++cpufreq_set_s13_mv(uint16_t target_mv)
++{
++	uint8_t lsb = 0u, msb = 0u, st1 = 0u;
++	uint32_t diff_mv, wait_us;
++	bool stepping_up;
++
++	if (target_mv == cpufreq_cur_mv) {
++		return true;
++	}
++	if (sweet_spmi_write_s13_mv(target_mv) != 0) {
++		return false;
++	}
++	stepping_up = (target_mv > cpufreq_cur_mv);
++	diff_mv = stepping_up ? (uint32_t)(target_mv - cpufreq_cur_mv) :
++	    (uint32_t)(cpufreq_cur_mv - target_mv);
++	wait_us = (diff_mv * 1000u + cpufreq_slew_uv_us - 1u) / cpufreq_slew_uv_us + 6u;
++	delay(wait_us);
++
++	if (sweet_spmi_read(PM8998_S13_SID, PM8998_S13_VSET_LSB, &lsb) != 0 ||
++	    sweet_spmi_read(PM8998_S13_SID, PM8998_S13_VSET_MSB, &msb) != 0 ||
++	    sweet_spmi_read(PM8998_S13_SID, PM8998_S13_STATUS1, &st1) != 0) {
++		return false;
++	}
++	if ((uint16_t)(((uint16_t)msb << 8) | (uint16_t)lsb) != target_mv) {
++		return false;
++	}
++	if (stepping_up) {
++		for (unsigned i = 0; i < 20u && (st1 & 0x80u) == 0u; ++i) {
++			delay(5);
++			if (sweet_spmi_read(PM8998_S13_SID, PM8998_S13_STATUS1, &st1) != 0) {
++				return false;
++			}
++		}
++		if ((st1 & 0x80u) == 0u) {
++			return false;
++		}
++	}
++
++	cpufreq_cur_mv = target_mv;
++	poplar_cpu_vdd_mv = target_mv;
++	return true;
++}
++
++static void
++cpufreq_set_mem_acc(uint8_t level)
++{
++	uint32_t val2 = (level == 1u) ? 0x80000000u :
++	    (level == 3u) ? 0x00000001u : 0x00000000u;
++
++	if (!apcs_apm_va) {
++		return;
++	}
++	cpufreq_wr32(apcs_apm_va, PERFCL_MEM_ACC_0, 0x0u);
++	cpufreq_wr32(apcs_apm_va, PERFCL_MEM_ACC_1, 0x0u);
++	cpufreq_wr32(apcs_apm_va, PERFCL_MEM_ACC_2, val2);
++	delay(1);
++	cpufreq_cur_acc = level;
++}
++
++static bool
++cpufreq_set_apm(bool to_apcc)
++{
++	uint32_t mode = to_apcc ? APM_MODE_APCC : APM_MODE_MX;
++	uint32_t want = to_apcc ? APM_STS_APCC_VAL : APM_STS_MX_VAL;
++
++	if (!apcs_apm_va) {
++		return false;
++	}
++	cpufreq_wr32(apcs_apm_va, PERFCL_APM_MODE_CTL, mode);
++	for (unsigned i = 0; i < 500u; ++i) {
++		if ((cpufreq_rd32(apcs_apm_va, PERFCL_APM_CTRL_STS) & APM_STS_MASK) == want) {
++			cpufreq_cur_apm = to_apcc;
++			poplar_cpu_apm = to_apcc ? 1u : 0u;
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++cpufreq_clamp_mx_only_locked(void)
++{
++	unsigned best = 0u;
++
++	for (unsigned i = 1u; i <= cpufreq_top_opp; ++i) {
++		if (!cpufreq_opps[i].apm_apcc) {
++			best = i;
++		}
++	}
++	cpufreq_top_opp = best;
++	if (cpufreq_eff_top_opp > best) {
++		cpufreq_eff_top_opp = best;
++	}
++	if (cpufreq_touch_opp > best) {
++		cpufreq_touch_opp = best;
++	}
++	if (cpufreq_nom_opp > best) {
++		cpufreq_nom_opp = best;
++	}
++	poplar_cpu_max_mhz = cpufreq_opps[best].mhz;
++	gPEClockFrequencyInfo.cpu_frequency_max_hz = cpufreq_opps[best].hz;
++}
++
++static bool
 +cpufreq_apply_opp_locked(unsigned idx)
 +{
 +	if (!perfcl_rcg_va || !perfcl_pll_va || idx > cpufreq_top_opp) {
 +		return false;
 +	}
-+	if (idx == cpufreq_cur_opp) {
++	const struct cpufreq_opp *opp = &cpufreq_opps[idx];
++	if (idx == cpufreq_cur_opp &&
++	    (!cpufreq_dvfs_ok ||
++	    (cpufreq_cur_mv == opp->req_mv &&
++	    cpufreq_cur_apm == opp->apm_apcc &&
++	    cpufreq_cur_acc == opp->mem_acc))) {
 +		return true;
 +	}
 +
-+	const struct cpufreq_opp *opp = &cpufreq_opps[idx];
-+
 +	/* Step 1: Always park Gold cores on glitch-free 300 MHz GPLL0/2 first. */
 +	if ((cpufreq_rd32(perfcl_rcg_va, RCG_CFG_OFF) & RCG_CFG_MASK) != RCG_CFG_GPLL0_DIV2) {
-+		if (!cpufreq_rcg_switch(RCG_CFG_GPLL0_DIV2)) {
++		if (!cpufreq_rcg_switch_va(perfcl_rcg_va, RCG_CFG_GPLL0_DIV2)) {
 +			return false;
++		}
++		cpufreq_cur_opp = 0u;
++		poplar_cpu_mhz = cpufreq_opps[0].mhz;
++		gPEClockFrequencyInfo.cpu_frequency_hz = cpufreq_opps[0].hz;
++		gPEClockFrequencyInfo.cpu_clock_rate_hz = (unsigned long)cpufreq_opps[0].hz;
++	}
++
++	/* Step 2: Sequence PM8998 S13, APM (880 mV crossover), and MEM_ACC at 300 MHz. */
++	if (cpufreq_dvfs_ok) {
++		if (!cpufreq_cur_apm && opp->apm_apcc) {
++			/* Crossing 800 mV UP (cpr3-regulator.c): 880 mV -> MEM_ACC 3 -> APM APCC -> target. */
++			if (!cpufreq_set_s13_mv(PM8998_APM_CROSSOVER_MV)) {
++				return false;
++			}
++			cpufreq_set_mem_acc(3u);
++			if (!cpufreq_set_apm(true)) {
++				cpufreq_set_mem_acc(2u);
++				cpufreq_clamp_mx_only_locked();
++				return false;
++			}
++			if (!cpufreq_set_s13_mv(opp->req_mv)) {
++				return false;
++			}
++		} else if (cpufreq_cur_apm && !opp->apm_apcc) {
++			/* Crossing 800 mV DOWN (cpr3-regulator.c): 880 mV -> APM MX -> MEM_ACC -> target. */
++			if (!cpufreq_set_s13_mv(PM8998_APM_CROSSOVER_MV)) {
++				return false;
++			}
++			if (!cpufreq_set_apm(false)) {
++				return false;
++			}
++			cpufreq_set_mem_acc(opp->mem_acc);
++			if (!cpufreq_set_s13_mv(opp->req_mv)) {
++				return false;
++			}
++		} else {
++			/* Staying within MX (<800 mV) or APCC (>=800 mV). */
++			if (opp->req_mv >= cpufreq_cur_mv) {
++				if (!cpufreq_set_s13_mv(opp->req_mv)) {
++					return false;
++				}
++				if (opp->mem_acc != cpufreq_cur_acc) {
++					cpufreq_set_mem_acc(opp->mem_acc);
++				}
++			} else {
++				if (opp->mem_acc != cpufreq_cur_acc) {
++					cpufreq_set_mem_acc(opp->mem_acc);
++				}
++				if (!cpufreq_set_s13_mv(opp->req_mv)) {
++					return false;
++				}
++			}
 +		}
 +	}
 +
-+	/* Step 2 & 3: Reprogram perfcl_pll and switch RCG when target > 300 MHz. */
++	/* Step 3: Lock perfcl_pll and unpark perfcl_rcg when target > 300 MHz. */
 +	if (idx > 0u) {
 +		if ((cpufreq_rd32(perfcl_pll_va, PLL_L_VAL_OFF) & 0xffu) != opp->pll_l ||
 +		    (cpufreq_rd32(perfcl_pll_va, PLL_MODE_OFF) & 0x7u) != 0x7u ||
 +		    (cpufreq_rd32(perfcl_pll_va, PLL_STATUS_OFF) & PLL_LOCK_DET_MASK) == 0u) {
 +			if (!cpufreq_pll_lock(opp->pll_l)) {
-+				cpufreq_cur_opp = 0u;
-+				poplar_cpu_mhz = cpufreq_opps[0].mhz;
-+				gPEClockFrequencyInfo.cpu_frequency_hz = cpufreq_opps[0].hz;
-+				gPEClockFrequencyInfo.cpu_clock_rate_hz = (unsigned long)cpufreq_opps[0].hz;
 +				return false;
 +			}
 +		}
-+		if (!cpufreq_rcg_switch(opp->rcg_cfg)) {
++		if (!cpufreq_rcg_switch_va(perfcl_rcg_va, opp->rcg_cfg)) {
 +			return false;
 +		}
 +	}
@@ -334,6 +583,79 @@ index 0000000..35594c9
 +	return true;
 +}
 +
++static bool
++cpufreq_read_tsens_max(int *deci_c_out)
++{
++	bool found = false;
++	int max_t = TSENS_TEMP_MIN_DECI_C;
++
++	if (!tsens0_tm_va || !cpufreq_tsens_en) {
++		return false;
++	}
++	for (unsigned hw = TSENS_TM_GOLD_FIRST; hw <= TSENS_TM_GOLD_LAST; ++hw) {
++		uint32_t v = cpufreq_rd32(tsens0_tm_va, TSENS_TM_SN_STATUS_BASE + 4u * hw);
++		if ((v & TSENS_TM_VALID_BIT) == 0u) {
++			continue;
++		}
++		int32_t raw = (int32_t)(v & TSENS_TM_TEMP_MASK);
++		if ((v & TSENS_TM_SIGN_BIT) != 0u) {
++			raw |= (int32_t)(~TSENS_TM_TEMP_MASK);
++		}
++		if (raw < TSENS_TEMP_MIN_DECI_C || raw > TSENS_TEMP_MAX_DECI_C) {
++			continue;
++		}
++		if (!found || raw > max_t) {
++			max_t = (int)raw;
++			found = true;
++		}
++	}
++	if (found && deci_c_out) {
++		*deci_c_out = max_t;
++	}
++	return found;
++}
++
++static void
++cpufreq_update_thermal_locked(int temp_deci_c)
++{
++	static const uint32_t stage_cap_mhz[4] = { 0xffffffffu, 1958u, 1728u, 1133u };
++	unsigned stage = cpufreq_therm_stage;
++
++	if (stage == 0u && temp_deci_c >= 750) {
++		stage = 1u;
++	}
++	if (stage == 1u && temp_deci_c >= 820) {
++		stage = 2u;
++	}
++	if (stage == 2u && temp_deci_c >= 900) {
++		stage = 3u;
++	}
++	if (stage == 3u && temp_deci_c < 850) {
++		stage = 2u;
++	}
++	if (stage == 2u && temp_deci_c < 770) {
++		stage = 1u;
++	}
++	if (stage == 1u && temp_deci_c < 700) {
++		stage = 0u;
++	}
++
++	uint32_t cap = stage_cap_mhz[stage];
++	unsigned eff = 0u;
++	for (unsigned i = 1u; i <= cpufreq_top_opp; ++i) {
++		if (cpufreq_opps[i].mhz <= cap) {
++			eff = i;
++		}
++	}
++	cpufreq_eff_top_opp = eff;
++	if (stage != cpufreq_therm_stage) {
++		int abs_t = (temp_deci_c < 0) ? -temp_deci_c : temp_deci_c;
++		cpufreq_therm_stage = stage;
++		printf("SWEET CPUFREQ: [d13c] thermal stage %u (%d.%uC -> cap %u MHz)\n",
++		    stage, temp_deci_c / 10, (unsigned)(abs_t % 10), cpufreq_opps[eff].mhz);
++	}
++}
++
 +void sweet_cpufreq_touch_boost(void);
 +
 +void
@@ -343,19 +665,24 @@ index 0000000..35594c9
 +}
 +
 +static unsigned
-+cpufreq_choose_opp(unsigned cur, unsigned busy_pct, bool touched)
++cpufreq_choose_opp(unsigned cur, unsigned eff_top, unsigned busy_pct, bool touched)
 +{
 +	uint32_t need_mhz = (cpufreq_opps[cur].mhz * busy_pct * CPUFREQ_HEADROOM_PCT) / 10000u;
 +	unsigned want = 0u;
 +
-+	while (want < cpufreq_top_opp && cpufreq_opps[want].mhz < need_mhz) {
++	while (want < eff_top && cpufreq_opps[want].mhz < need_mhz) {
 +		want++;
 +	}
-+	if (busy_pct >= CPUFREQ_JUMP_BUSY_PCT) {
-+		want = cpufreq_top_opp;
++	if (busy_pct >= CPUFREQ_SAT_TURBO_PCT) {
++		want = eff_top;
++	} else if (busy_pct >= CPUFREQ_SAT_NOM_PCT && want < cpufreq_nom_opp) {
++		want = cpufreq_nom_opp;
 +	}
 +	if (touched && want < cpufreq_touch_opp) {
 +		want = cpufreq_touch_opp;
++	}
++	if (want > eff_top) {
++		want = eff_top;
 +	}
 +	return want;
 +}
@@ -375,8 +702,22 @@ index 0000000..35594c9
 +	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_TOUCH_BOOST_MS * NSEC_PER_MSEC, &touch_span);
 +	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_VERBOSE_SEC * NSEC_PER_SEC, &log_span);
 +
-+	/* Keep full speed for the first 15 s while launchd/SpringBoard/Wi-Fi boot. */
++	/* Keep full boot performance while launchd/SpringBoard/Wi-Fi start up. */
 +	delay_for_interval(CPUFREQ_BOOT_BOOST_MS, NSEC_PER_MSEC);
++
++	if (cpufreq_perf_only) {
++		for (;;) {
++			int temp = 0;
++			if (cpufreq_read_tsens_max(&temp)) {
++				poplar_cpu_temp_deci_c = temp;
++				lck_mtx_lock(&cpufreq_mtx);
++				cpufreq_update_thermal_locked(temp);
++				(void)cpufreq_apply_opp_locked(cpufreq_eff_top_opp);
++				lck_mtx_unlock(&cpufreq_mtx);
++			}
++			delay_for_interval(CPUFREQ_TSENS_POLL_MS, NSEC_PER_MSEC);
++		}
++	}
 +
 +	then = mach_absolute_time();
 +	last_log = then;
@@ -409,12 +750,29 @@ index 0000000..35594c9
 +		then = now;
 +		poplar_cpu_busy_pct = max_busy;
 +
++		int temp = 0;
++		bool temp_ok = false;
++		if ((ticks % CPUFREQ_TSENS_DIVIDER) == 0u) {
++			temp_ok = cpufreq_read_tsens_max(&temp);
++			if (temp_ok) {
++				poplar_cpu_temp_deci_c = temp;
++			}
++		}
++
 +		uint64_t hint = os_atomic_load(&cpufreq_touch_at, relaxed);
 +		bool touched = (hint != 0ULL && now >= hint && (now - hint) < touch_span);
 +
 +		lck_mtx_lock(&cpufreq_mtx);
-+		unsigned want = cpufreq_choose_opp(cpufreq_cur_opp, max_busy, touched);
-+		if (want >= cpufreq_cur_opp) {
++		if (temp_ok) {
++			cpufreq_update_thermal_locked(temp);
++		}
++		unsigned eff_top = cpufreq_eff_top_opp;
++		unsigned want = cpufreq_choose_opp(cpufreq_cur_opp, eff_top, max_busy, touched);
++		if (cpufreq_cur_opp > eff_top) {
++			(void)cpufreq_apply_opp_locked(eff_top);
++			down_ticks = 0u;
++			down_want = 0u;
++		} else if (want >= cpufreq_cur_opp) {
 +			(void)cpufreq_apply_opp_locked(want);
 +			down_ticks = 0u;
 +			down_want = 0u;
@@ -423,6 +781,9 @@ index 0000000..35594c9
 +				down_want = want;
 +			}
 +			if (++down_ticks >= CPUFREQ_DOWN_HYST) {
++				if (down_want > eff_top) {
++					down_want = eff_top;
++				}
 +				(void)cpufreq_apply_opp_locked(down_want);
 +				down_ticks = 0u;
 +				down_want = 0u;
@@ -430,19 +791,27 @@ index 0000000..35594c9
 +		}
 +		unsigned cur_mhz = cpufreq_opps[cpufreq_cur_opp].mhz;
 +		unsigned cur_idx = cpufreq_cur_opp;
++		unsigned cur_mv = cpufreq_cur_mv;
++		unsigned cur_apm = cpufreq_cur_apm ? 1u : 0u;
 +		lck_mtx_unlock(&cpufreq_mtx);
 +
 +		ticks++;
 +		if (!announced && (cur_idx < cpufreq_top_opp || ticks >= 50u)) {
++			int tcur = poplar_cpu_temp_deci_c;
++			int tabs = (tcur < 0) ? -tcur : tcur;
 +			announced = true;
-+			printf("SWEET CPUFREQ: [d13b] governor active (%u..%u MHz, now=%u MHz busy=%u%% switches=%u)\n",
++			printf("SWEET CPUFREQ: [d13c] schedutil active (%u..%u MHz, now=%u MHz %umV apm=%u temp=%d.%uC busy=%u%% switches=%u)\n",
 +			    cpufreq_opps[0].mhz, cpufreq_opps[cpufreq_top_opp].mhz,
-+			    cur_mhz, max_busy, poplar_cpu_switches);
++			    cur_mhz, cur_mv, cur_apm, tcur / 10, (unsigned)(tabs % 10),
++			    max_busy, poplar_cpu_switches);
 +		}
 +		if (cpufreq_verbose && now >= last_log && (now - last_log) >= log_span) {
++			int tcur = poplar_cpu_temp_deci_c;
++			int tabs = (tcur < 0) ? -tcur : tcur;
 +			last_log = now;
-+			printf("SWEET CPUFREQ: [d13b] now=%u MHz busy=%u%% touched=%u switches=%u\n",
-+			    cur_mhz, max_busy, touched ? 1u : 0u, poplar_cpu_switches);
++			printf("SWEET CPUFREQ: [d13c] now=%u MHz %umV apm=%u temp=%d.%uC busy=%u%% touched=%u switches=%u\n",
++			    cur_mhz, cur_mv, cur_apm, tcur / 10, (unsigned)(tabs % 10),
++			    max_busy, touched ? 1u : 0u, poplar_cpu_switches);
 +		}
 +	}
 +}
@@ -453,17 +822,23 @@ index 0000000..35594c9
 +sweet_cpufreq_init(void)
 +{
 +	uint32_t mode_arg = 1u;
++	uint32_t nodvfs = 0u;
++	uint32_t tsens_arg = 1u;
 +	uint64_t dticks = 0ULL;
 +	uint64_t cntfrq = 0ULL;
 +	uint32_t boot_mhz;
-+	uint32_t vdd_mv = 0u;
-+	uint8_t st1 = 0u, lsb = 0u, msb = 0u, rmode = 0u, en = 0u;
++	uint16_t boot_vdd_mv = 0u;
++	uint8_t st1 = 0u, lsb = 0u, msb = 0u, rmode = 0u, en = 0u, step_ctrl = 0u;
 +	uint16_t s13_apid = 0xffffu;
 +	uint8_t s13_owner = 7u;
 +	bool s13_ok = false;
++	bool silver_parked = false;
 +
 +	(void)PE_parse_boot_argn("sweetcpufreq", &mode_arg, sizeof(mode_arg));
 +	(void)PE_parse_boot_argn("sweetcpufreq_verbose", &cpufreq_verbose, sizeof(cpufreq_verbose));
++	(void)PE_parse_boot_argn("sweetcpufreq_nodvfs", &nodvfs, sizeof(nodvfs));
++	(void)PE_parse_boot_argn("sweetcpufreq_tsens", &tsens_arg, sizeof(tsens_arg));
++	cpufreq_tsens_en = (tsens_arg != 0u);
 +
 +	boot_mhz = cpufreq_measure_mhz(&dticks, &cntfrq);
 +	poplar_cpu_boot_mhz = boot_mhz;
@@ -476,19 +851,26 @@ index 0000000..35594c9
 +	gPEClockFrequencyInfo.cpu_frequency_max_hz = cpufreq_opps[0].hz;
 +
 +	if (mode_arg == 0u) {
-+		printf("SWEET CPUFREQ: [d13b] disabled by sweetcpufreq=0 (boot=%u MHz)\n", boot_mhz);
++		printf("SWEET CPUFREQ: [d13c] disabled by sweetcpufreq=0 (boot=%u MHz)\n", boot_mhz);
 +		return;
 +	}
 +
-+	/* Map ONLY 8 KiB total (perfcl_rcg + perfcl_pll) to preserve XNU's 8 MiB io_submap. */
++	/* Map 28 KiB total (6 mappings) to preserve XNU's 8 MiB io_submap. */
 +	perfcl_rcg_va = ml_io_map(POPLAR_PERFCL_RCG_PA, 0x1000u);
 +	perfcl_pll_va = ml_io_map(POPLAR_PERFCL_PLL_PA, 0x1000u);
 +	if (!perfcl_rcg_va || !perfcl_pll_va) {
-+		printf("SWEET CPUFREQ: [d13b] map failed (boot=%u MHz)\n", boot_mhz);
++		printf("SWEET CPUFREQ: [d13c] map failed (boot=%u MHz)\n", boot_mhz);
 +		return;
 +	}
++	apcs_apm_va = ml_io_map(POPLAR_APCS_APM_PA, 0x2000u);
++	pwrcl_rcg_va = ml_io_map(POPLAR_PWRCL_RCG_PA, 0x1000u);
++	pwrcl_pll_va = ml_io_map(POPLAR_PWRCL_PLL_PA, 0x1000u);
++	tsens0_tm_va = ml_io_map(POPLAR_TSENS0_TM_PA, 0x1000u);
 +
-+	/* Read live PM8998 S13 (vdd-perfcl, SID 1 0x3800) voltage without writing PMIC. */
++	/* Park unused Silver cluster (1555 -> 300 MHz GPLL0/2) and disable pwrcl_pll. */
++	silver_parked = cpufreq_park_silver_cluster();
++
++	/* Read live PM8998 S13 (vdd-perfcl, SID 1 0x3800) state and FTSMPS426 slew rate. */
 +	if (sweet_spmi_init() == 0) {
 +		(void)sweet_spmi_slot_info(PM8998_S13_SID, PM8998_S13_PERIPH, &s13_apid, &s13_owner);
 +		if (sweet_spmi_read(PM8998_S13_SID, PM8998_S13_STATUS1, &st1) == 0 &&
@@ -499,23 +881,50 @@ index 0000000..35594c9
 +			uint32_t mv = ((uint32_t)msb << 8) | (uint32_t)lsb;
 +			if ((en & 0x80u) != 0u &&
 +			    mv >= PM8998_S13_MIN_VALID_MV && mv <= PM8998_S13_MAX_VALID_MV) {
-+				vdd_mv = mv;
++				boot_vdd_mv = (uint16_t)mv;
 +				s13_ok = true;
 +			}
 +		}
++		if (sweet_spmi_read(PM8998_S13_SID, PM8998_S13_STEP_CTRL, &step_ctrl) == 0) {
++			uint32_t rate = 8727u >> (step_ctrl & 0x3u);
++			cpufreq_slew_uv_us = (rate >= 1000u) ? rate : 1000u;
++		}
 +	}
-+	poplar_cpu_vdd_mv = vdd_mv;
++	cpufreq_cur_mv = boot_vdd_mv;
++	poplar_cpu_vdd_mv = boot_vdd_mv;
 +
-+	/* Select highest voltage-safe OPP (and apply optional MHz cap if mode_arg >= 300). */
++	/* Discover live Gold APM and MEM_ACC boot state from hardware registers. */
++	cpufreq_cur_apm = false;
++	cpufreq_cur_acc = 2u;
++	if (apcs_apm_va) {
++		uint32_t apm_sts = cpufreq_rd32(apcs_apm_va, PERFCL_APM_CTRL_STS) & APM_STS_MASK;
++		uint32_t acc2 = cpufreq_rd32(apcs_apm_va, PERFCL_MEM_ACC_2);
++		cpufreq_cur_apm = (apm_sts == APM_STS_APCC_VAL);
++		cpufreq_cur_acc = (acc2 == 0x80000000u) ? 1u : (acc2 == 0x1u) ? 3u : 2u;
++	}
++	poplar_cpu_apm = cpufreq_cur_apm ? 1u : 0u;
++	cpufreq_dvfs_ok = (s13_ok && s13_owner == 0u && apcs_apm_va != 0 && nodvfs == 0u);
++
 +	uint32_t cap_mhz = (mode_arg >= 300u) ? mode_arg : cpufreq_opps[CPUFREQ_OPP_COUNT - 1u].mhz;
 +	cpufreq_top_opp = 0u;
-+	if (s13_ok) {
-+		for (unsigned i = 1u; i < CPUFREQ_OPP_COUNT; ++i) {
-+			if (cpufreq_opps[i].req_mv <= vdd_mv && cpufreq_opps[i].mhz <= cap_mhz) {
-+				cpufreq_top_opp = i;
++	if (mode_arg != 3u) {
++		if (cpufreq_dvfs_ok) {
++			for (unsigned i = 1u; i < CPUFREQ_OPP_COUNT; ++i) {
++				if (cpufreq_opps[i].mhz <= cap_mhz) {
++					cpufreq_top_opp = i;
++				}
++			}
++		} else if (s13_ok) {
++			for (unsigned i = 1u; i < CPUFREQ_OPP_COUNT; ++i) {
++				if (!cpufreq_opps[i].apm_apcc && cpufreq_opps[i].mem_acc <= 2u &&
++				    cpufreq_opps[i].req_mv <= boot_vdd_mv &&
++				    cpufreq_opps[i].mhz <= cap_mhz) {
++					cpufreq_top_opp = i;
++				}
 +			}
 +		}
 +	}
++	cpufreq_eff_top_opp = cpufreq_top_opp;
 +
 +	cpufreq_touch_opp = cpufreq_top_opp;
 +	for (unsigned i = 0u; i <= cpufreq_top_opp; ++i) {
@@ -524,24 +933,36 @@ index 0000000..35594c9
 +			break;
 +		}
 +	}
++	cpufreq_nom_opp = cpufreq_top_opp;
++	for (unsigned i = 0u; i <= cpufreq_top_opp; ++i) {
++		if (cpufreq_opps[i].mhz >= CPUFREQ_NOM_JUMP_MHZ) {
++			cpufreq_nom_opp = i;
++			break;
++		}
++	}
 +
 +	poplar_cpu_max_mhz = cpufreq_opps[cpufreq_top_opp].mhz;
 +	gPEClockFrequencyInfo.cpu_frequency_max_hz = cpufreq_opps[cpufreq_top_opp].hz;
 +
-+	if (cpufreq_top_opp == 0u) {
-+		printf("SWEET CPUFREQ: [d13b] holding %u MHz (s13_ok=%u s13=%umV st=%#x/%#x/%#x apid=%u/%u)\n",
-+		    boot_mhz, s13_ok ? 1u : 0u, vdd_mv, st1, rmode, en, s13_apid, s13_owner);
++	if (cpufreq_top_opp == 0u && mode_arg != 3u) {
++		printf("SWEET CPUFREQ: [d13c] holding %u MHz (s13_ok=%u s13=%umV st=%#x/%#x/%#x apid=%u/%u pwrcl=%s)\n",
++		    boot_mhz, s13_ok ? 1u : 0u, (unsigned)boot_vdd_mv, st1, rmode, en,
++		    s13_apid, s13_owner, silver_parked ? "300MHz(pll_off)" : "unchanged");
 +		return;
 +	}
 +
 +	lck_mtx_lock(&cpufreq_mtx);
++	unsigned init_top = cpufreq_top_opp;
 +	bool switched = cpufreq_apply_opp_locked(cpufreq_top_opp);
++	if (!switched && cpufreq_top_opp < init_top) {
++		/* APM switch clamped top OPP to MX-only; retry at clamped ceiling. */
++		switched = cpufreq_apply_opp_locked(cpufreq_top_opp);
++	}
 +	lck_mtx_unlock(&cpufreq_mtx);
 +
 +	uint32_t target_mhz = cpufreq_opps[cpufreq_top_opp].mhz;
 +	uint32_t after_mhz = cpufreq_measure_mhz(&dticks, &cntfrq);
-+	if (switched && after_mhz + (target_mhz / 10u) < target_mhz) {
-+		/* In-place L_VAL did not slew VCO; fall back to clean 0->2->6->7 relock. */
++	if (switched && cpufreq_top_opp > 0u && after_mhz + (target_mhz / 10u) < target_mhz) {
 +		lck_mtx_lock(&cpufreq_mtx);
 +		cpufreq_pll_hard_relock = true;
 +		(void)cpufreq_apply_opp_locked(0u);
@@ -549,14 +970,19 @@ index 0000000..35594c9
 +		lck_mtx_unlock(&cpufreq_mtx);
 +		after_mhz = cpufreq_measure_mhz(&dticks, &cntfrq);
 +	}
++
 +	uint32_t pll_l = cpufreq_rd32(perfcl_pll_va, PLL_L_VAL_OFF) & 0xffu;
 +	uint32_t rcg_cfg = cpufreq_rd32(perfcl_rcg_va, RCG_CFG_OFF);
-+	printf("SWEET CPUFREQ: [d13b] Gold scaled %u -> %u MHz (ok=%u relock=%u target=%u l=%#x rcg=%#x s13=%umV st=%#x/%#x/%#x apid=%u/%u opps=%u mode=%u)\n",
-+	    boot_mhz, after_mhz, switched ? 1u : 0u, cpufreq_pll_hard_relock ? 1u : 0u,
-+	    target_mhz, pll_l, rcg_cfg, vdd_mv, st1, rmode, en, s13_apid, s13_owner,
++	uint32_t apm_sts = apcs_apm_va ? (cpufreq_rd32(apcs_apm_va, PERFCL_APM_CTRL_STS) & APM_STS_MASK) : 0u;
++	printf("SWEET CPUFREQ: [d13c] Gold scaled %u -> %u MHz (ok=%u dvfs=%u relock=%u target=%u l=%#x rcg=%#x s13=%u->%umV apm=%#x acc=%u pwrcl=%s opps=%u mode=%u)\n",
++	    boot_mhz, after_mhz, switched ? 1u : 0u, cpufreq_dvfs_ok ? 1u : 0u,
++	    cpufreq_pll_hard_relock ? 1u : 0u, target_mhz, pll_l, rcg_cfg,
++	    (unsigned)boot_vdd_mv, (unsigned)cpufreq_cur_mv, apm_sts, (unsigned)cpufreq_cur_acc,
++	    silver_parked ? "300MHz(pll_off)" : "unchanged",
 +	    cpufreq_top_opp + 1u, mode_arg);
 +
-+	if (switched && (mode_arg == 1u || mode_arg >= 300u)) {
++	if (switched && (mode_arg == 1u || mode_arg == 2u || mode_arg >= 300u)) {
++		cpufreq_perf_only = (mode_arg == 2u);
 +		thread_t th;
 +		if (kernel_thread_start(cpufreq_gov_thread, NULL, &th) == KERN_SUCCESS) {
 +			thread_deallocate(th);
@@ -587,7 +1013,7 @@ index 377b7f6..e22888b 100644
  		}
  	}
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 8b04c93..1e349ee 100644
+index 8b04c93..1b44f2d 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
 @@ -19,9 +19,11 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -607,7 +1033,7 @@ index 8b04c93..1e349ee 100644
  };
  
 -/* Whitelisted PMI8998 (SID 2) revid, SMB2 charger, FG-gen3, BCL, and RRADC blocks. */
-+/* Whitelisted PMI8998 (SID 2) blocks plus read-only PM8998 (SID 1) S13 Gold rail. */
++/* Whitelisted PMI8998 (SID 2) blocks plus EE-0-owned PM8998 (SID 1) S13 Gold rail. */
  static struct sp_slot_entry sp_slots[] = {
 -	{ 0x01u, false, SP_NO_APID, 7u, false, 0, 0 }, /* revid@100 */
 -	{ 0x10u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* chgr@1000 */
@@ -633,7 +1059,7 @@ index 8b04c93..1e349ee 100644
 +	{ 2u, 0x41u, false, SP_NO_APID, 7u, false, 0, 0 }, /* fg-batt-info@4100 */
 +	{ 2u, 0x42u, false, SP_NO_APID, 7u, false, 0, 0 }, /* bcl@4200 */
 +	{ 2u, 0x45u, false, SP_NO_APID, 7u, false, 0, 0 }, /* rradc@4500 */
-+	{ 1u, 0x38u, false, SP_NO_APID, 7u, false, 0, 0 }, /* pm8998_s13@3800 (vdd-perfcl, read-only) */
++	{ 1u, 0x38u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pm8998_s13@3800 (vdd-perfcl, Gold FTSMPS426) */
  };
  
  static vm_offset_t sp_core, sp_cfg;
@@ -705,7 +1131,7 @@ index 8b04c93..1e349ee 100644
  	if (!s_soc || !s_soc->obs || !s_info || !s_info->obs ||
  	    !s_chgr || !s_chgr->obs || !s_usb || !s_usb->obs) {
 -		printf("SWEET BATTERY: [d12f] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u pd=%u\n",
-+		printf("SWEET BATTERY: [d13b] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u pd=%u\n",
++		printf("SWEET BATTERY: [d13c] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u pd=%u\n",
  		    arb_version,
  		    s_soc ? s_soc->apid : SP_NO_APID,
  		    s_info ? s_info->apid : SP_NO_APID,
@@ -718,7 +1144,7 @@ index 8b04c93..1e349ee 100644
  	}
  	sp_ready = true;
 -	printf("SWEET BATTERY: [d12f] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u pd=%u/%u\n",
-+	printf("SWEET BATTERY: [d13b] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u pd=%u/%u s13=%u/%u\n",
++	printf("SWEET BATTERY: [d13c] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u pd=%u/%u s13=%u/%u\n",
  	    arb_version, sp_count, s_soc->apid, s_info->apid,
  	    s_chgr->apid, s_chgr->owner, s_usb->apid, s_usb->owner,
  	    s_misc ? s_misc->apid : SP_NO_APID, s_misc ? s_misc->owner : 7u,
@@ -773,8 +1199,57 @@ index 8b04c93..1e349ee 100644
  	if (!slot || !slot->writable || slot->owner != 0u ||
  	    slot->apid == SP_NO_APID || !slot->chn) {
  		return -1;
+@@ -257,4 +290,48 @@ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val)
+ 	sweet_spmi_obs_unlock();
+ 	return -1;
+ }
++
++int
++sweet_spmi_write_s13_mv(uint16_t mv)
++{
++	/* FTSMPS426 latches (MSB << 8) | LSB when 0x3841 is written; send 2 bytes atomically. */
++	if (!sp_ready || mv < 568u || mv > 1050u || (mv & 3u) != 0u) {
++		return -1;
++	}
++	struct sp_slot_entry *slot = sp_find_slot(SP_PM8998_SID, 0x38u);
++	if (!slot || !slot->writable || slot->owner != 0u ||
++	    slot->apid == SP_NO_APID || !slot->chn) {
++		return -1;
++	}
++	sweet_spmi_obs_lock();
++	if (slot->poisoned) {
++		sweet_spmi_obs_unlock();
++		return -1;
++	}
++	uint32_t wdata = ((uint32_t)(mv & 0xffu)) | (((uint32_t)((mv >> 8) & 0xffu)) << 8);
++	*(volatile uint32_t *)(slot->chn + 0x10u) = wdata; /* WDATA0: 0x3840=LSB, 0x3841=MSB */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	uint32_t cmd = (0x40u << 4) | 1u; /* EXT_WRITEL (opc=0), addr_low=0x40, BC=1 (2 bytes) */
++	*(volatile uint32_t *)slot->chn = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(slot->chn, 0x08u);
++		if (status & 1u) {
++			if (status & 0x0eu) {
++				printf("SWEET CPUFREQ: SPMI S13 write err=%#x mv=%u APID=%u\n",
++				    status, (unsigned)mv, slot->apid);
++				sweet_spmi_obs_unlock();
++				return -1;
++			}
++			sweet_spmi_obs_unlock();
++			return 0;
++		}
++		delay(1);
++	}
++	slot->poisoned = true;
++	printf("SWEET CPUFREQ: SPMI S13 write timeout mv=%u APID=%u disabled\n",
++	    (unsigned)mv, slot->apid);
++	sweet_spmi_obs_unlock();
++	return -1;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
-index 947efda..c289bfb 100644
+index 947efda..064349d 100644
 --- a/bsd/dev/sweet_spmi.h
 +++ b/bsd/dev/sweet_spmi.h
 @@ -1,4 +1,4 @@
@@ -783,16 +1258,18 @@ index 947efda..c289bfb 100644
  #ifndef SWEET_BATTERY_SPMI_H
  #define SWEET_BATTERY_SPMI_H
  #include <stdint.h>
-@@ -6,10 +6,12 @@
+@@ -6,10 +6,14 @@
  extern "C" {
  #endif
  int sweet_spmi_init(void);
 -/* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
-+/* Thread context only; PMI8998 SID 2 + read-only PM8998 SID 1 0x38 (S13). */
++/* Thread context only; PMI8998 SID 2 + PM8998 SID 1 0x38 (S13). */
  int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 -/* Restricted to EE-0-owned PMI8998 SID 2 SMB2 charger blocks (0x10,0x11,0x13,0x16). */
 +/* Restricted to EE-0-owned PMI8998 SID 2 SMB2 charger blocks (0x10,0x11,0x13,0x16,0x17). */
  int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
++/* Atomic 2-byte EXT_WRITEL strictly for EE-0-owned PM8998 SID 1 S13 (0x3840..0x3841, 568..1050 mV, 4 mV step). */
++int sweet_spmi_write_s13_mv(uint16_t mv);
 +/* Query discovered SPMI APID and EE owner for a whitelisted (sid, periph) slot. */
 +int sweet_spmi_slot_info(unsigned sid, unsigned periph, uint16_t *apid_out, uint8_t *owner_out);
  /* Serialize all EE 0 SPMI observer/chnls users (sweet_keys + sweet_spmi). */

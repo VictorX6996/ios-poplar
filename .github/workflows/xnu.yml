@@ -169,7 +169,9 @@ jobs:
           grep -q 'sweet_dcache_clean' xnu/osfmk/arm/caches.c
           grep -q 'IOAcceleratorES' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14a\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14a3\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q 'ml_io_map_unmappable' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          ! grep -q 'ml_io_map(' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x05000000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x05040000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x05065000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp

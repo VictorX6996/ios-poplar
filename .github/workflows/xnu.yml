@@ -141,12 +141,13 @@ jobs:
           grep -q '0x0a800000' xnu/bsd/dev/sweet_usb.c
           grep -q 'USB_CDC_NCM' xnu/bsd/dev/sweet_usb.c
           grep -q '0x0800f000' xnu/bsd/dev/sweet_spmi.c
-          grep -q '\[d12e\]' xnu/bsd/dev/sweet_spmi.c
+          grep -q '\[d12f\]' xnu/bsd/dev/sweet_spmi.c
           grep -q 'sweet_spmi_write' xnu/bsd/dev/sweet_spmi.c
           grep -q 'sweet_spmi_obs_lock' xnu/bsd/dev/sweet_keys.c
           grep -q 'PMI8998' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'sweetchg' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1670' xnu/iokit/Kernel/arm/SweetBattery.cpp
+          grep -q '0x16d0' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1740' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'case 106:' xnu/bsd/dev/poplar_apple80211.c
           if [ "${WIFI_ATH10K:-1}" != "0" ]; then

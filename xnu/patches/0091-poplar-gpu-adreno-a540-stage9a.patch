@@ -1,0 +1,2319 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1b44f2d..c870a74 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -20,6 +20,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define SP_CFG_PA     0x0800a000u
+ #define SP_POPLAR_SID 2u
+ #define SP_PM8998_SID 1u
++#define SP_PM8005_SID 5u
+ #define SP_NO_APID    0xffffu
+ 
+ struct sp_slot_entry {
+@@ -48,6 +49,7 @@ static struct sp_slot_entry sp_slots[] = {
+ 	{ 2u, 0x42u, false, SP_NO_APID, 7u, false, 0, 0 }, /* bcl@4200 */
+ 	{ 2u, 0x45u, false, SP_NO_APID, 7u, false, 0, 0 }, /* rradc@4500 */
+ 	{ 1u, 0x38u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pm8998_s13@3800 (vdd-perfcl, Gold FTSMPS426) */
++	{ 5u, 0x14u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pm8005_s1@1400 (vdd-gfx, Adreno 540 FTSMPS426) */
+ };
+ 
+ static vm_offset_t sp_core, sp_cfg;
+@@ -162,9 +164,10 @@ sweet_spmi_init(void)
+ 	struct sp_slot_entry *s_misc = sp_find_slot(SP_POPLAR_SID, 0x16u);
+ 	struct sp_slot_entry *s_pd = sp_find_slot(SP_POPLAR_SID, 0x17u);
+ 	struct sp_slot_entry *s_s13 = sp_find_slot(SP_PM8998_SID, 0x38u);
++	struct sp_slot_entry *s_gfx = sp_find_slot(SP_PM8005_SID, 0x14u);
+ 	if (!s_soc || !s_soc->obs || !s_info || !s_info->obs ||
+ 	    !s_chgr || !s_chgr->obs || !s_usb || !s_usb->obs) {
+-		printf("SWEET BATTERY: [d13c] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u pd=%u\n",
++		printf("SWEET BATTERY: [d14a] PMI8998 APIDs incomplete arb=%#x soc=%u info=%u chgr=%u usb=%u misc=%u pd=%u\n",
+ 		    arb_version,
+ 		    s_soc ? s_soc->apid : SP_NO_APID,
+ 		    s_info ? s_info->apid : SP_NO_APID,
+@@ -176,12 +179,13 @@ sweet_spmi_init(void)
+ 		return -1;
+ 	}
+ 	sp_ready = true;
+-	printf("SWEET BATTERY: [d13c] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u pd=%u/%u s13=%u/%u\n",
++	printf("SWEET BATTERY: [d14a] SPMI arb=%#x APIDs=%u soc=%u info=%u chgr=%u/%u usb=%u/%u misc=%u/%u pd=%u/%u s13=%u/%u s1_gfx=%u/%u\n",
+ 	    arb_version, sp_count, s_soc->apid, s_info->apid,
+ 	    s_chgr->apid, s_chgr->owner, s_usb->apid, s_usb->owner,
+ 	    s_misc ? s_misc->apid : SP_NO_APID, s_misc ? s_misc->owner : 7u,
+ 	    s_pd ? s_pd->apid : SP_NO_APID, s_pd ? s_pd->owner : 7u,
+-	    s_s13 ? s_s13->apid : SP_NO_APID, s_s13 ? s_s13->owner : 7u);
++	    s_s13 ? s_s13->apid : SP_NO_APID, s_s13 ? s_s13->owner : 7u,
++	    s_gfx ? s_gfx->apid : SP_NO_APID, s_gfx ? s_gfx->owner : 7u);
+ 	sweet_spmi_obs_unlock();
+ 	return 0;
+ }
+@@ -208,10 +212,11 @@ sweet_spmi_slot_info(unsigned sid, unsigned periph, uint16_t *apid_out, uint8_t
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Allow PMI8998 SID 2 blocks and read-only PM8998 SID 1 S13 (0x38). */
++	/* Allow PMI8998 SID 2, PM8998 SID 1 S13 (0x38), and PM8005 SID 5 S1 (0x14). */
+ 	unsigned periph = (addr >> 8) & 0xffu;
+ 	if (!sp_ready || !out || addr > 0xffffu ||
+-	    !(sid == SP_POPLAR_SID || (sid == SP_PM8998_SID && periph == 0x38u))) {
++	    !(sid == SP_POPLAR_SID || (sid == SP_PM8998_SID && periph == 0x38u) ||
++	    (sid == SP_PM8005_SID && periph == 0x14u))) {
+ 		return -1;
+ 	}
+ 	struct sp_slot_entry *slot = sp_find_slot(sid, periph);
+@@ -334,4 +339,78 @@ sweet_spmi_write_s13_mv(uint16_t mv)
+ 	sweet_spmi_obs_unlock();
+ 	return -1;
+ }
++
++int
++sweet_spmi_set_pm8005_s1(uint16_t mv, bool enable)
++{
++	/* FTSMPS426 VDD_GFX rail on PM8005 SID 5 periph 0x14: atomic 2-byte mV + 1-byte EN_CTL. */
++	if (!sp_ready) {
++		return -1;
++	}
++	if (mv != 0u && (mv < 516u || mv > 1056u || (mv & 3u) != 0u)) {
++		return -1;
++	}
++	struct sp_slot_entry *slot = sp_find_slot(SP_PM8005_SID, 0x14u);
++	if (!slot || !slot->writable || slot->owner != 0u ||
++	    slot->apid == SP_NO_APID || !slot->chn) {
++		return -1;
++	}
++	sweet_spmi_obs_lock();
++	if (slot->poisoned) {
++		sweet_spmi_obs_unlock();
++		return -1;
++	}
++	if (mv != 0u) {
++		uint32_t wdata = ((uint32_t)(mv & 0xffu)) | (((uint32_t)((mv >> 8) & 0xffu)) << 8);
++		*(volatile uint32_t *)(slot->chn + 0x10u) = wdata; /* WDATA0: 0x1440=LSB, 0x1441=MSB */
++		__asm__ volatile("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)slot->chn = (0x40u << 4) | 1u; /* EXT_WRITEL, BC=1 (2 bytes) */
++		__asm__ volatile("dsb osh" ::: "memory");
++		bool ok = false;
++		for (unsigned i = 0; i < 1000; ++i) {
++			uint32_t status = sp_rd(slot->chn, 0x08u);
++			if (status & 1u) {
++				if (status & 0x0eu) {
++					printf("SWEET GPU: SPMI PM8005 S1 mV write err=%#x mv=%u APID=%u\n",
++					    status, (unsigned)mv, slot->apid);
++					sweet_spmi_obs_unlock();
++					return -1;
++				}
++				ok = true;
++				break;
++			}
++			delay(1);
++		}
++		if (!ok) {
++			slot->poisoned = true;
++			printf("SWEET GPU: SPMI PM8005 S1 mV write timeout mv=%u APID=%u disabled\n",
++			    (unsigned)mv, slot->apid);
++			sweet_spmi_obs_unlock();
++			return -1;
++		}
++	}
++	*(volatile uint32_t *)(slot->chn + 0x10u) = enable ? 0x80u : 0x00u; /* WDATA0: 0x1446 EN_CTL */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)slot->chn = (0x46u << 4); /* EXT_WRITEL, BC=0 (1 byte) */
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(slot->chn, 0x08u);
++		if (status & 1u) {
++			if (status & 0x0eu) {
++				printf("SWEET GPU: SPMI PM8005 S1 en write err=%#x en=%u APID=%u\n",
++				    status, enable ? 1u : 0u, slot->apid);
++				sweet_spmi_obs_unlock();
++				return -1;
++			}
++			sweet_spmi_obs_unlock();
++			return 0;
++		}
++		delay(1);
++	}
++	slot->poisoned = true;
++	printf("SWEET GPU: SPMI PM8005 S1 en write timeout en=%u APID=%u disabled\n",
++	    enable ? 1u : 0u, slot->apid);
++	sweet_spmi_obs_unlock();
++	return -1;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index 064349d..4eb643c 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -2,16 +2,19 @@
+ #ifndef SWEET_BATTERY_SPMI_H
+ #define SWEET_BATTERY_SPMI_H
+ #include <stdint.h>
++#include <stdbool.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ int sweet_spmi_init(void);
+-/* Thread context only; PMI8998 SID 2 + PM8998 SID 1 0x38 (S13). */
++/* Thread context only; PMI8998 SID 2 + PM8998 SID 1 0x38 (S13) + PM8005 SID 5 0x14 (S1 VDD_GFX). */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ /* Restricted to EE-0-owned PMI8998 SID 2 SMB2 charger blocks (0x10,0x11,0x13,0x16,0x17). */
+ int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
+ /* Atomic 2-byte EXT_WRITEL strictly for EE-0-owned PM8998 SID 1 S13 (0x3840..0x3841, 568..1050 mV, 4 mV step). */
+ int sweet_spmi_write_s13_mv(uint16_t mv);
++/* Atomic 2-byte mV + 1-byte EN_CTL strictly for EE-0-owned PM8005 SID 5 S1 (0x1440..0x1441, 0x1446, 516..1056 mV, 4 mV step). */
++int sweet_spmi_set_pm8005_s1(uint16_t mv, bool enable);
+ /* Query discovered SPMI APID and EE owner for a whitelisted (sid, periph) slot. */
+ int sweet_spmi_slot_info(unsigned sid, unsigned periph, uint16_t *apid_out, uint8_t *owner_out);
+ /* Serialize all EE 0 SPMI observer/chnls users (sweet_keys + sweet_spmi). */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 9971af9..31ab2b3 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -56,6 +56,7 @@ extern void sweet_poplar_touch_init(void);
+ extern void sweet_poplar_wifi_probe(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
++extern void poplar_adreno_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -773,6 +774,7 @@ sweet_ufs_init(void)
+ 	sweet_poplar_touch_init();
+ 	sweet_poplar_wifi_probe();
+ 	sweet_usb_probe();
++	poplar_adreno_init();
+ 	if (hw == 1) {
+ 		sweet_touch_init();
+ 	}
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+new file mode 100644
+index 0000000..513ede3
+--- /dev/null
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -0,0 +1,1985 @@
++/*
++ * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) GPU bring-up driver.
++ *
++ * Stage 9A (d14a):
++ *   Step 1: Read-only audit of PM8005 S1 (SID 5 0x14 VDD_GFX), GCC GPU clocks,
++ *           GPUCC (only if GCC_GPU_CFG_AHB_CBCR is already on), and vendor ext4
++ *           firmware (/firmware/a530_pm4.fw, a530_pfp.fw, a540_zap.mdt/.bNN).
++ *   Step 2: Enable PM8005 S1 (668 mV default for 342 MHz), GCC/GPUCC clocks,
++ *           GPU_CX and GPU_GX GDSCs, GPU_PLL0 (Fabia Alpha PLL, 8 MSM8998 v2.1
++ *           OPPs 180..710 MHz, GPLL0/2 fallback), RBBM_ALWAYSON_COUNTER check,
++ *           and A540 internal RBCCU/SPTP GDSCs + 95-reg HWCG table.
++ *   Step 3: Configure arm,smmu-kgsl@5040000 CB0 (4 KB Stage-1 AArch64 tables,
++ *           gfx3d_user SID 0, respecting qcom,skip-init and attach-impl-defs),
++ *           allocate/map ringbuffer, scratch, pm4, and pfp buffers (< 4 GiB).
++ *   Step 4: Authenticate a540_zap via TrustZone SCM_SVC_PIL (PAS 13) into
++ *           pil_ipa_gpu_region (0x95200000).
++ *   Step 5: Program A540 VBIF/RBBM/UCHE/CP registers, load pm4/pfp bases,
++ *           unhalt CP, run CP_ME_INIT + CP_SET_SECURE_MODE(0), and verify a
++ *           CP_MEM_WRITE + CACHE_FLUSH_TS hardware fence writeback in RAM.
++ *
++ * Also exports the poplar_gpu_* C interface for Stage 9B PoplarGPU (msm DRM).
++ *
++ * Boot-args:
++ *   poplargpu=0           disable GPU bring-up completely (default 1)
++ *   adreno_step=1..5      stop after step N (default 5)
++ *   adreno_delay_ms=N     delay before bring-up so USB/UFS logs are live (default 8000)
++ *   adreno_pause_ms=N     pause after pre-step log banner for UFS flush (default 1100)
++ *   adreno_mhz=N          target OPP in {180,257,342,414,515,596,670,710} (default 342)
++ *   adreno_mv=N           override PM8005 S1 mV in 516..1056 (default auto by OPP)
++ *   adreno_gpll0=1        use GPLL0/2 (300 MHz) instead of GPU_PLL0 (default 0)
++ *   adreno_smmu_impl=0    skip arm,smmu-kgsl attach-impl-defs writes (default 1)
++ *   adreno_boot_resume=0  skip SCM_SVC_BOOT 0x0a log call after PIL_AUTH_RESET (default 1)
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <device/device_types.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <mach/mach_time.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
++
++#include "../../../bsd/dev/sweet_spmi.h"
++
++extern "C" {
++vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++
++void poplar_adreno_init(void);
++bool poplar_gpu_ready(void);
++bool poplar_gpu_parameter(uint32_t which, uint64_t *value);
++uint64_t poplar_gpu_address(uint64_t size);
++void poplar_gpu_address_free(uint64_t address, uint64_t size);
++bool poplar_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++void poplar_gpu_mapped(void);
++void poplar_gpu_unmap(uint64_t address, uint64_t size);
++void poplar_gpu_to_memory(void *start, uint64_t size);
++uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++bool poplar_gpu_done(uint32_t fence);
++uint32_t poplar_gpu_last(void);
++}
++
++/* ---------------------------------------------------------------- hardware addresses */
++
++/* Four 4 KiB GCC GPU pages ONLY (16 KiB total; never map full GCC base). */
++#define GCC_BIMC_GFX_PAGE_PA    0x00146000u
++#define GCC_BIMC_GFX_OFF        0x040u
++#define GCC_VOTE1_PAGE_PA       0x00152000u
++#define GCC_VOTE1_OFF           0x00cu
++#define GCC_GPU_PAGE_PA         0x00171000u
++#define GCC_GPU_CFG_AHB_OFF     0x004u
++#define GCC_GPU_BIMC_GFX_OFF    0x010u
++#define GCC_GPU_MISC_OFF        0x028u
++#define GCC_IREF_PAGE_PA        0x00188000u
++#define GCC_IREF_EN_OFF         0x010u
++
++#define GPUCC_PA                0x05065000u
++#define GPUCC_SIZE              0x2000u
++#define SMMU_PA                 0x05040000u
++#define SMMU_SIZE               0x10000u
++#define SMMU_CB0                0x8000u
++#define GPU_PA                  0x05000000u
++#define GPU_SIZE                0x40000u
++
++#define ZAP_REGION_PA           0x95200000ull
++#define ZAP_REGION_MAX          (1u << 20)
++#define GPU_PAS_ID              13u
++
++/* GPUCC register offsets (msm-clocks-hwio-8998.h + clock-gpu-8998.c) */
++#define GPUCC_PLL0_MODE         0x0000u
++#define GPUCC_PLL0_L            0x0004u
++#define GPUCC_PLL0_CAL_L        0x0008u
++#define GPUCC_PLL0_USER_CTL_LO  0x000cu
++#define GPUCC_PLL0_OPMODE       0x002cu
++#define GPUCC_PLL0_FRAC         0x0038u
++#define GPUCC_DEBUG_CLK_CTL     0x0120u
++#define GPUCC_GX_DOMAIN_MISC    0x0130u
++#define GPUCC_DD_WRAP_CTRL      0x0430u
++#define GPUCC_CX_GDSCR          0x1004u
++#define GPUCC_CXO_CBCR          0x1020u
++#define GPUCC_GFX3D_CMD_RCGR    0x1070u
++#define GPUCC_GFX3D_CFG_RCGR    0x1074u
++#define GPUCC_GX_BCR            0x1090u
++#define GPUCC_GX_GDSCR          0x1094u
++#define GPUCC_GFX3D_CBCR        0x1098u
++#define GPUCC_CRC_SID_FSM       0x10a0u
++#define GPUCC_CRC_MND_CFG       0x10a4u
++#define GPUCC_RBBMTIMER_CMD     0x10b0u
++#define GPUCC_RBBMTIMER_CFG     0x10b4u
++#define GPUCC_RBBMTIMER_CBCR    0x10d0u
++
++#define CBCR_EN                 (1u << 0)
++#define CBCR_RETAIN_PERIPH      (1u << 13)
++#define CBCR_CLK_OFF            (1u << 31)
++#define GDSC_SW_COLLAPSE        (1u << 0)
++#define GDSC_PWR_ON             (1u << 31)
++#define RCG_UPDATE              (1u << 0)
++
++/* SCM SIP fast/std calls */
++#define SCM_FN(svc, cmd)        (0x42000000u | ((uint32_t)(svc) << 8) | (uint32_t)(cmd))
++#define SCM_SVC_BOOT            0x01u
++#define SCM_SVC_PIL             0x02u
++#define PIL_INIT_IMAGE          0x01u
++#define PIL_MEM_SETUP           0x02u
++#define PIL_AUTH_RESET          0x05u
++#define PIL_SHUTDOWN            0x06u
++#define SCM_ARG_RW              2u
++
++/* A540 GPU constants (dtb/live.dtb + adreno-gpulist.h + a5xx_reg.h) */
++#define POPLAR_GPU_ID           540u
++#define POPLAR_CHIP_ID          0x05040001u
++#define POPLAR_GMEM_BASE        (1u << 20)
++#define POPLAR_GMEM_SIZE        (1u << 20)
++#define POPLAR_HIGHEST_BANK_BIT 15u
++
++#define RB_BYTES                0x8000u
++#define RB_DWORDS               (RB_BYTES / 4u)
++#define CP_INDIRECT_BUFFER_PFE  0x3fu
++#define CP_MEM_WRITE            0x3du
++#define CP_EVENT_WRITE          0x46u
++#define CP_ME_INIT              0x48u
++#define CP_SET_SECURE_MODE      0x66u
++#define CACHE_FLUSH_TS          4u
++
++#define VA_USER_START           0x01000000ull
++#define VA_KERNEL_START         0xf0000000ull
++#define LOW_4G_MASK             0x00000000fffff000ull
++#define SCRATCH_MAGIC_OFF       0x100u
++#define SCRATCH_FENCE_OFF       0x104u
++#define SMOKE_MAGIC_VAL         0x540a5401u
++
++/* PM8005 S1 (SID 5, periph 0x14, FTSMPS426) */
++#define PM8005_SID              5u
++#define PM8005_S1_PERIPH        0x14u
++#define PM8005_S1_BASE          0x1400u
++
++/* ---------------------------------------------------------------- state */
++
++struct gpu_opp {
++	uint32_t mhz;
++	uint32_t pll_l;
++	uint32_t pll_frac;
++	uint16_t mv;
++};
++
++/* MSM8998 v2.1 ftbl_gfx3d_clk_src_v2 (clock-gpu-8998.c) + unit fused OL voltages. */
++static const struct gpu_opp k_gpu_opps[] = {
++	{ 180u, 0x12u, 0xc000u, 588u },
++	{ 257u, 0x1au, 0xc556u, 668u },
++	{ 342u, 0x23u, 0xa000u, 668u },
++	{ 414u, 0x2bu, 0x2000u, 792u },
++	{ 515u, 0x35u, 0xa556u, 792u },
++	{ 596u, 0x3eu, 0x1556u, 964u },
++	{ 670u, 0x45u, 0xcaabu, 964u },
++	{ 710u, 0x49u, 0xf556u, 964u },
++};
++
++/* Sony adreno_a5xx.c a540_hwcg_regs[] (95 entries, word indices). */
++static const struct {
++	uint32_t reg;
++	uint32_t val;
++} k_a540_hwcg[] = {
++	{ 0x068u, 0x02222222u }, { 0x069u, 0x02222222u }, { 0x06au, 0x02222222u }, { 0x06bu, 0x02222222u },
++	{ 0x06cu, 0x02222220u }, { 0x06du, 0x02222220u }, { 0x06eu, 0x02222220u }, { 0x06fu, 0x02222220u },
++	{ 0x070u, 0x0000f3cfu }, { 0x071u, 0x0000f3cfu }, { 0x072u, 0x0000f3cfu }, { 0x073u, 0x0000f3cfu },
++	{ 0x074u, 0x00000080u }, { 0x075u, 0x00000080u }, { 0x076u, 0x00000080u }, { 0x077u, 0x00000080u },
++	{ 0x04au, 0x22222222u }, { 0x04bu, 0x22222222u }, { 0x04cu, 0x22222222u }, { 0x04du, 0x22222222u },
++	{ 0x04eu, 0x22222222u }, { 0x04fu, 0x22222222u }, { 0x050u, 0x22222222u }, { 0x051u, 0x22222222u },
++	{ 0x052u, 0x00002222u }, { 0x053u, 0x00002222u }, { 0x054u, 0x00002222u }, { 0x055u, 0x00002222u },
++	{ 0x0b0u, 0x77777777u }, { 0x0b1u, 0x77777777u }, { 0x0b2u, 0x77777777u }, { 0x0b3u, 0x77777777u },
++	{ 0x0b4u, 0x77777777u }, { 0x0b5u, 0x77777777u }, { 0x0b6u, 0x77777777u }, { 0x0b7u, 0x77777777u },
++	{ 0x0b8u, 0x00007777u }, { 0x0b9u, 0x00007777u }, { 0x0bau, 0x00007777u }, { 0x0bbu, 0x00007777u },
++	{ 0x0a4u, 0x11111111u }, { 0x0a5u, 0x11111111u }, { 0x0a6u, 0x11111111u }, { 0x0a7u, 0x11111111u },
++	{ 0x0a8u, 0x11111111u }, { 0x0a9u, 0x11111111u }, { 0x0aau, 0x11111111u }, { 0x0abu, 0x11111111u },
++	{ 0x0acu, 0x00001111u }, { 0x0adu, 0x00001111u }, { 0x0aeu, 0x00001111u }, { 0x0afu, 0x00001111u },
++	{ 0x05au, 0x22222222u }, { 0x05bu, 0x22222222u }, { 0x05cu, 0x22222222u }, { 0x05du, 0x00222222u },
++	{ 0x05eu, 0x00444444u }, { 0x05fu, 0x00000002u }, { 0x078u, 0x22222222u }, { 0x079u, 0x22222222u },
++	{ 0x07au, 0x22222222u }, { 0x07bu, 0x22222222u }, { 0x07cu, 0x00222222u }, { 0x07du, 0x00222222u },
++	{ 0x07eu, 0x00222222u }, { 0x07fu, 0x00222222u }, { 0x082u, 0x00022220u }, { 0x083u, 0x00022220u },
++	{ 0x084u, 0x00022220u }, { 0x085u, 0x00022220u }, { 0x08au, 0x05522222u }, { 0x08bu, 0x00505555u },
++	{ 0x086u, 0x04040404u }, { 0x087u, 0x04040404u }, { 0x088u, 0x04040404u }, { 0x089u, 0x04040404u },
++	{ 0x080u, 0x07444044u }, { 0x08cu, 0x00000002u }, { 0x08du, 0x00000002u }, { 0x08eu, 0x00000002u },
++	{ 0x08fu, 0x00000002u }, { 0x081u, 0x00010011u }, { 0x063u, 0x04222222u }, { 0x060u, 0x02222222u },
++	{ 0x091u, 0x00002222u }, { 0x064u, 0x00000000u }, { 0x062u, 0x04104004u }, { 0x090u, 0x00000000u },
++	{ 0x066u, 0x00000000u }, { 0x065u, 0x00004000u }, { 0x061u, 0x00000200u }, { 0x092u, 0x00002222u },
++	{ 0x0cau, 0x00000222u }, { 0x0c9u, 0x00000770u }, { 0x0cau, 0x00000004u },
++};
++
++/* arm,smmu-kgsl@5040000 attach-impl-defs from poplar dtb/live.dtb (20 pairs). */
++static const struct {
++	uint32_t off;
++	uint32_t val;
++} k_smmu_impl_defs[] = {
++	{ 0x6000u, 0x00002378u }, { 0x6060u, 0x00001055u }, { 0x6470u, 0x00110011u }, { 0x6478u, 0x00000000u },
++	{ 0x647cu, 0x01000100u }, { 0x6480u, 0x81108110u }, { 0x6484u, 0x81108110u }, { 0x6488u, 0x03e003e0u },
++	{ 0x648cu, 0x03e003e0u }, { 0x6490u, 0x80008010u }, { 0x6494u, 0x00008020u }, { 0x649cu, 0x00000006u },
++	{ 0x6800u, 0x00000006u }, { 0x6900u, 0x000003ffu }, { 0x6924u, 0x00000604u }, { 0x6928u, 0x00011000u },
++	{ 0x6930u, 0x00000800u }, { 0x6960u, 0x00000003u }, { 0x6b64u, 0x001a5551u }, { 0x6b68u, 0x2aaa2f82u },
++};
++
++static volatile uint8_t *g_gcc46, *g_gcc52, *g_gcc71, *g_gcc88;
++static volatile uint8_t *g_gpucc, *g_smmu, *g_gpu;
++static IOLock *g_hw_lock;
++static bool g_ready, g_smmu_on, g_started;
++static uint32_t g_wptr, g_seqno, g_active_mhz = 342u;
++static uint16_t g_active_mv = 668u;
++static uint32_t g_pause_ms = 1100u;
++
++struct gpu_kbuf {
++	IOBufferMemoryDescriptor *md;
++	uint8_t *va;
++	uint64_t pa, iova, size;
++};
++
++static struct gpu_kbuf g_ring, g_scratch, g_pm4, g_pfp;
++static uint64_t g_kernel_va_next = VA_KERNEL_START;
++
++/* ---------------------------------------------------------------- bus-hang watchdog */
++
++#define WATCH_MS                300u
++static thread_call_t g_watch_call;
++static volatile bool g_watch_active;
++static volatile uint64_t g_watch_since;
++static volatile uint32_t g_watch_phys;
++static const char *volatile g_watch_name;
++static uint32_t g_watch_told_phys;
++
++static void
++watch_arm(void)
++{
++	if (!g_watch_active || g_watch_call == NULL) {
++		return;
++	}
++	uint64_t interval = 0;
++	nanoseconds_to_absolutetime((uint64_t)(WATCH_MS / 2u) * NSEC_PER_MSEC, &interval);
++	thread_call_enter_delayed(g_watch_call, mach_absolute_time() + interval);
++}
++
++static void
++watch_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	if (!g_watch_active) {
++		return;
++	}
++	uint64_t since = g_watch_since;
++	uint32_t phys = g_watch_phys;
++	const char *name = g_watch_name;
++	uint64_t now = mach_absolute_time();
++	if (since != 0 && now > since) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - since, &ns);
++		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && g_watch_told_phys != phys) {
++			g_watch_told_phys = phys;
++			IOLog("SWEET GPU: [d14a] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
++			    name != NULL ? name : "?", phys, ns / NSEC_PER_MSEC);
++		}
++	}
++	watch_arm();
++}
++
++static void
++watch_start(void)
++{
++	g_watch_since = 0;
++	g_watch_told_phys = 0;
++	g_watch_active = true;
++	if (g_watch_call == NULL) {
++		g_watch_call = thread_call_allocate_with_options(watch_tick, NULL,
++		    THREAD_CALL_PRIORITY_KERNEL, 0);
++	}
++	watch_arm();
++}
++
++static void
++watch_stop(void)
++{
++	g_watch_active = false;
++	g_watch_since = 0;
++	if (g_watch_call != NULL) {
++		thread_call_cancel_wait(g_watch_call);
++		thread_call_free(g_watch_call);
++		g_watch_call = NULL;
++	}
++}
++
++static inline void
++watch_begin(const char *name, uint32_t phys)
++{
++	if (g_watch_active) {
++		g_watch_name = name;
++		g_watch_phys = phys;
++		__asm__ volatile ("dmb ishst" ::: "memory");
++		g_watch_since = mach_absolute_time();
++	}
++}
++
++static inline void
++watch_end(void)
++{
++	if (g_watch_active) {
++		g_watch_since = 0;
++	}
++}
++
++/* ---------------------------------------------------------------- MMIO helpers */
++
++static uint32_t
++mmio_rd(const char *tag, uint32_t base_pa, volatile uint8_t *base, uint32_t off)
++{
++	watch_begin(tag, base_pa + off);
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	watch_end();
++	return v;
++}
++
++static void
++mmio_wr(const char *tag, uint32_t base_pa, volatile uint8_t *base, uint32_t off, uint32_t val)
++{
++	watch_begin(tag, base_pa + off);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	watch_end();
++}
++
++static void
++mmio_rmw(const char *tag, uint32_t base_pa, volatile uint8_t *base, uint32_t off, uint32_t clr, uint32_t set)
++{
++	uint32_t v = mmio_rd(tag, base_pa, base, off);
++	mmio_wr(tag, base_pa, base, off, (v & ~clr) | set);
++}
++
++static bool
++mmio_poll(const char *tag, uint32_t base_pa, volatile uint8_t *base, uint32_t off,
++    uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t i = 0; i <= us; ++i) {
++		if ((mmio_rd(tag, base_pa, base, off) & mask) == want) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static inline uint32_t
++gpu_rd(uint32_t reg)
++{
++	return mmio_rd("gpu", GPU_PA, g_gpu, 4u * reg);
++}
++
++static inline void
++gpu_wr(uint32_t reg, uint32_t val)
++{
++	mmio_wr("gpu", GPU_PA, g_gpu, 4u * reg, val);
++}
++
++static inline void
++gpu_wr64(uint32_t reg, uint64_t val)
++{
++	gpu_wr(reg, (uint32_t)val);
++	gpu_wr(reg + 1u, (uint32_t)(val >> 32));
++}
++
++static inline void
++gpu_rmw(uint32_t reg, uint32_t clr, uint32_t set)
++{
++	mmio_rmw("gpu", GPU_PA, g_gpu, 4u * reg, clr, set);
++}
++
++static void
++step_pause(void)
++{
++	if (g_pause_ms > 0u) {
++		IOSleep(g_pause_ms);
++	}
++}
++
++/* ---------------------------------------------------------------- DMA buffers (< 4 GiB) */
++
++static bool
++kbuf_alloc(struct gpu_kbuf *b, uint64_t size)
++{
++	size = (size + PAGE_SIZE - 1u) & ~(uint64_t)(PAGE_SIZE - 1u);
++	b->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++	    size, LOW_4G_MASK);
++	if (b->md == NULL) {
++		return false;
++	}
++	b->va = (uint8_t *)b->md->getBytesNoCopy();
++	b->pa = b->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	b->size = size;
++	if (b->va == NULL || b->pa == 0 || (b->pa >> 32) != 0) {
++		OSSafeReleaseNULL(b->md);
++		b->va = NULL;
++		b->pa = 0;
++		b->size = 0;
++		return false;
++	}
++	bzero(b->va, size);
++	return true;
++}
++
++static void
++kbuf_free(struct gpu_kbuf *b)
++{
++	OSSafeReleaseNULL(b->md);
++	b->va = NULL;
++	b->pa = 0;
++	b->iova = 0;
++	b->size = 0;
++}
++
++/* ---------------------------------------------------------------- compact vendor ext4 reader */
++
++static inline uint16_t
++le16_rd(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static inline uint32_t
++le32_rd(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++struct ext4_ctx {
++	const char *part;
++	uint32_t bsize;
++	uint32_t inodes_count;
++	uint32_t inodes_per_group;
++	uint32_t inode_size;
++	uint32_t desc_size;
++	uint64_t gdt_off;
++	bool is_64bit;
++	uint8_t *blk_buf;
++	uint8_t *ind_buf;
++	uint8_t *ino_buf;
++};
++
++static bool
++ext4_open(const char *part, struct ext4_ctx *ctx)
++{
++	uint8_t sb[1024];
++	bzero(ctx, sizeof(*ctx));
++	if (sweet_ufs_read_part(part, 1024ull, sb, sizeof(sb)) != 0) {
++		return false;
++	}
++	if (le16_rd(sb + 0x38u) != 0xef53u) {
++		return false;
++	}
++	uint32_t log_bsize = le32_rd(sb + 0x18u);
++	if (log_bsize > 2u) {
++		return false;
++	}
++	uint32_t bsize = 1024u << log_bsize;
++	uint32_t first_data_blk = le32_rd(sb + 0x14u);
++	uint32_t inodes_count = le32_rd(sb + 0x00u);
++	uint32_t ipg = le32_rd(sb + 0x28u);
++	uint32_t rev = le32_rd(sb + 0x4cu);
++	uint32_t ino_sz = (rev >= 1u) ? (uint32_t)le16_rd(sb + 0x58u) : 128u;
++	uint32_t incompat = le32_rd(sb + 0x60u);
++	uint16_t raw_dsz = le16_rd(sb + 0xfeu);
++	bool is_64 = ((incompat & 0x80u) != 0u) && (raw_dsz >= 64u);
++	uint32_t dsz = is_64 ? (uint32_t)raw_dsz : 32u;
++
++	if (ipg == 0u || inodes_count < 2u || ino_sz < 128u || ino_sz > 1024u ||
++	    dsz < 32u || dsz > 1024u) {
++		return false;
++	}
++	ctx->blk_buf = (uint8_t *)IOMallocData(bsize);
++	ctx->ind_buf = (uint8_t *)IOMallocData(bsize);
++	ctx->ino_buf = (uint8_t *)IOMallocData(ino_sz);
++	if (ctx->blk_buf == NULL || ctx->ind_buf == NULL || ctx->ino_buf == NULL) {
++		if (ctx->blk_buf != NULL) IOFreeData(ctx->blk_buf, bsize);
++		if (ctx->ind_buf != NULL) IOFreeData(ctx->ind_buf, bsize);
++		if (ctx->ino_buf != NULL) IOFreeData(ctx->ino_buf, ino_sz);
++		bzero(ctx, sizeof(*ctx));
++		return false;
++	}
++	ctx->part = part;
++	ctx->bsize = bsize;
++	ctx->inodes_count = inodes_count;
++	ctx->inodes_per_group = ipg;
++	ctx->inode_size = ino_sz;
++	ctx->desc_size = dsz;
++	ctx->gdt_off = ((uint64_t)first_data_blk + 1ull) * (uint64_t)bsize;
++	ctx->is_64bit = is_64;
++	return true;
++}
++
++static void
++ext4_close(struct ext4_ctx *ctx)
++{
++	if (ctx->blk_buf != NULL) IOFreeData(ctx->blk_buf, ctx->bsize);
++	if (ctx->ind_buf != NULL) IOFreeData(ctx->ind_buf, ctx->bsize);
++	if (ctx->ino_buf != NULL) IOFreeData(ctx->ino_buf, ctx->inode_size);
++	bzero(ctx, sizeof(*ctx));
++}
++
++static bool
++ext4_load_inode(const struct ext4_ctx *ctx, uint32_t ino, uint8_t *out)
++{
++	if (ino == 0u || ino > ctx->inodes_count) {
++		return false;
++	}
++	uint32_t grp = (ino - 1u) / ctx->inodes_per_group;
++	uint32_t idx = (ino - 1u) % ctx->inodes_per_group;
++	uint8_t gd[64];
++	uint32_t gd_read = ctx->is_64bit ? 64u : 32u;
++	if (sweet_ufs_read_part(ctx->part,
++	    ctx->gdt_off + (uint64_t)grp * (uint64_t)ctx->desc_size, gd, gd_read) != 0) {
++		return false;
++	}
++	uint64_t it_blk = (uint64_t)le32_rd(gd + 0x08u);
++	if (ctx->is_64bit) {
++		it_blk |= ((uint64_t)le32_rd(gd + 0x28u) << 32);
++	}
++	if (it_blk == 0ull) {
++		return false;
++	}
++	uint64_t off = it_blk * (uint64_t)ctx->bsize + (uint64_t)idx * (uint64_t)ctx->inode_size;
++	return sweet_ufs_read_part(ctx->part, off, out, ctx->inode_size) == 0;
++}
++
++static uint64_t
++ext4_inode_size(const uint8_t *ino)
++{
++	uint16_t mode = le16_rd(ino + 0x00u);
++	uint64_t sz = (uint64_t)le32_rd(ino + 0x04u);
++	if ((mode & 0xf000u) == 0x8000u) {
++		sz |= ((uint64_t)le32_rd(ino + 0x6cu) << 32);
++	}
++	return sz;
++}
++
++static bool
++ext4_map_lblk(const struct ext4_ctx *ctx, const uint8_t *ino, uint32_t lblk,
++    uint64_t *pblk_out, bool *hole_out)
++{
++	uint32_t flags = le32_rd(ino + 0x20u);
++	*pblk_out = 0;
++	*hole_out = true;
++	if ((flags & 0x00080000u) != 0u) {
++		/* EXT4_EXTENTS_FL */
++		const uint8_t *node = ino + 0x28u;
++		uint32_t node_limit = 60u;
++		for (unsigned hop = 0; hop < 4u; ++hop) {
++			if (le16_rd(node + 0x00u) != 0xf30au) {
++				return false;
++			}
++			uint16_t entries = le16_rd(node + 0x02u);
++			uint16_t depth = le16_rd(node + 0x06u);
++			if (12u + (uint32_t)entries * 12u > node_limit) {
++				return false;
++			}
++			if (depth == 0u) {
++				for (uint16_t i = 0; i < entries; ++i) {
++					const uint8_t *ex = node + 12u + (uint32_t)i * 12u;
++					uint32_t ee_blk = le32_rd(ex + 0x00u);
++					uint16_t raw_len = le16_rd(ex + 0x04u);
++					uint32_t ee_len = (raw_len > 32768u) ? (uint32_t)(raw_len - 32768u) : (uint32_t)raw_len;
++					bool uninit = (raw_len > 32768u);
++					uint64_t ee_start = (uint64_t)le32_rd(ex + 0x08u) |
++					    ((uint64_t)le16_rd(ex + 0x06u) << 32);
++					if (lblk >= ee_blk && lblk < ee_blk + ee_len) {
++						if (uninit) {
++							*hole_out = true;
++							return true;
++						}
++						*pblk_out = ee_start + (uint64_t)(lblk - ee_blk);
++						*hole_out = false;
++						return true;
++					}
++				}
++				*hole_out = true;
++				return true;
++			}
++			/* Internal index node: pick last entry with ei_block <= lblk. */
++			bool found = false;
++			uint64_t child = 0;
++			for (uint16_t i = 0; i < entries; ++i) {
++				const uint8_t *ix = node + 12u + (uint32_t)i * 12u;
++				uint32_t ei_blk = le32_rd(ix + 0x00u);
++				if (ei_blk <= lblk) {
++					child = (uint64_t)le32_rd(ix + 0x04u) |
++					    ((uint64_t)le16_rd(ix + 0x08u) << 32);
++					found = true;
++				} else {
++					break;
++				}
++			}
++			if (!found || child == 0ull) {
++				*hole_out = true;
++				return true;
++			}
++			if (sweet_ufs_read_part(ctx->part, child * (uint64_t)ctx->bsize,
++			    ctx->ind_buf, ctx->bsize) != 0) {
++				return false;
++			}
++			node = ctx->ind_buf;
++			node_limit = ctx->bsize;
++		}
++		return false;
++	}
++	/* Classic direct / single-indirect blocks. */
++	if (lblk < 12u) {
++		uint32_t b = le32_rd(ino + 0x28u + lblk * 4u);
++		*pblk_out = b;
++		*hole_out = (b == 0u);
++		return true;
++	}
++	uint32_t ptrs = ctx->bsize / 4u;
++	if (lblk < 12u + ptrs) {
++		uint32_t ind = le32_rd(ino + 0x28u + 12u * 4u);
++		if (ind == 0u) {
++			*hole_out = true;
++			return true;
++		}
++		if (sweet_ufs_read_part(ctx->part, (uint64_t)ind * (uint64_t)ctx->bsize,
++		    ctx->ind_buf, ctx->bsize) != 0) {
++			return false;
++		}
++		uint32_t b = le32_rd(ctx->ind_buf + (lblk - 12u) * 4u);
++		*pblk_out = b;
++		*hole_out = (b == 0u);
++		return true;
++	}
++	return false;
++}
++
++static bool
++ext4_dir_lookup(const struct ext4_ctx *ctx, const uint8_t *dir_ino,
++    const char *comp, size_t clen, uint32_t *ino_out)
++{
++	uint64_t dsize = ext4_inode_size(dir_ino);
++	uint32_t nblks = (uint32_t)((dsize + ctx->bsize - 1u) / ctx->bsize);
++	for (uint32_t lblk = 0; lblk < nblks; ++lblk) {
++		uint64_t pblk = 0;
++		bool hole = true;
++		if (!ext4_map_lblk(ctx, dir_ino, lblk, &pblk, &hole)) {
++			return false;
++		}
++		if (hole) {
++			continue;
++		}
++		if (sweet_ufs_read_part(ctx->part, pblk * (uint64_t)ctx->bsize,
++		    ctx->blk_buf, ctx->bsize) != 0) {
++			return false;
++		}
++		uint32_t pos = 0;
++		while (pos + 8u <= ctx->bsize) {
++			uint32_t dino = le32_rd(ctx->blk_buf + pos);
++			uint16_t rlen = le16_rd(ctx->blk_buf + pos + 4u);
++			uint8_t nlen = ctx->blk_buf[pos + 6u];
++			if (rlen < 8u || pos + rlen > ctx->bsize) {
++				break;
++			}
++			if (dino != 0u && (size_t)nlen == clen && pos + 8u + nlen <= ctx->bsize &&
++			    memcmp(ctx->blk_buf + pos + 8u, comp, clen) == 0) {
++				*ino_out = dino;
++				return true;
++			}
++			pos += rlen;
++		}
++	}
++	return false;
++}
++
++static bool
++ext4_read_symlink(const struct ext4_ctx *ctx, const uint8_t *ino, char *out, size_t out_sz)
++{
++	uint64_t fsize = ext4_inode_size(ino);
++	if (fsize == 0ull || fsize >= (uint64_t)out_sz) {
++		return false;
++	}
++	uint32_t blocks = le32_rd(ino + 0x1cu);
++	if (blocks == 0u && fsize <= 60ull) {
++		memcpy(out, ino + 0x28u, (size_t)fsize);
++		out[fsize] = '\0';
++		return true;
++	}
++	uint64_t pblk = 0;
++	bool hole = true;
++	if (!ext4_map_lblk(ctx, ino, 0u, &pblk, &hole) || hole || fsize > ctx->bsize) {
++		return false;
++	}
++	if (sweet_ufs_read_part(ctx->part, pblk * (uint64_t)ctx->bsize, ctx->blk_buf, ctx->bsize) != 0) {
++		return false;
++	}
++	memcpy(out, ctx->blk_buf, (size_t)fsize);
++	out[fsize] = '\0';
++	return true;
++}
++
++static bool
++vendor_fw_read(const char *path, uint8_t **data_out, size_t *size_out, size_t max_bytes)
++{
++	struct ext4_ctx ctx;
++	char cur_path[256];
++	*data_out = NULL;
++	*size_out = 0;
++	size_t plen = strlen(path);
++	if (plen == 0u || plen >= sizeof(cur_path)) {
++		return false;
++	}
++	memcpy(cur_path, path, plen + 1u);
++	if (!ext4_open("vendor", &ctx)) {
++		return false;
++	}
++	uint32_t cur_ino = 2u;
++	unsigned symlinks = 0u;
++	size_t pos = 0u;
++	for (;;) {
++		while (cur_path[pos] == '/') {
++			++pos;
++		}
++		if (cur_path[pos] == '\0') {
++			break;
++		}
++		size_t cstart = pos;
++		while (cur_path[pos] != '\0' && cur_path[pos] != '/') {
++			++pos;
++		}
++		size_t clen = pos - cstart;
++		if (clen == 1u && cur_path[cstart] == '.') {
++			continue;
++		}
++		uint32_t next_ino = 0;
++		if (!ext4_load_inode(&ctx, cur_ino, ctx.ino_buf) ||
++		    !ext4_dir_lookup(&ctx, ctx.ino_buf, cur_path + cstart, clen, &next_ino) ||
++		    !ext4_load_inode(&ctx, next_ino, ctx.ino_buf)) {
++			ext4_close(&ctx);
++			return false;
++		}
++		uint16_t mode = le16_rd(ctx.ino_buf + 0x00u) & 0xf000u;
++		if (mode == 0xa000u) {
++			if (++symlinks > 4u) {
++				ext4_close(&ctx);
++				return false;
++			}
++			char target[192];
++			if (!ext4_read_symlink(&ctx, ctx.ino_buf, target, sizeof(target))) {
++				ext4_close(&ctx);
++				return false;
++			}
++			const char *t = target;
++			if (strncmp(t, "/vendor/", 8) == 0) {
++				t += 7;
++			}
++			char merged[256];
++			const char *rem = cur_path + pos;
++			int n = (t[0] == '/') ?
++			    snprintf(merged, sizeof(merged), "%s%s", t, rem) :
++			    snprintf(merged, sizeof(merged), "%.*s%s%s", (int)cstart, cur_path, t, rem);
++			if (n <= 0 || (size_t)n >= sizeof(merged)) {
++				ext4_close(&ctx);
++				return false;
++			}
++			memcpy(cur_path, merged, (size_t)n + 1u);
++			cur_ino = 2u;
++			pos = 0u;
++			continue;
++		}
++		cur_ino = next_ino;
++	}
++	if (!ext4_load_inode(&ctx, cur_ino, ctx.ino_buf)) {
++		ext4_close(&ctx);
++		return false;
++	}
++	if ((le16_rd(ctx.ino_buf + 0x00u) & 0xf000u) != 0x8000u) {
++		ext4_close(&ctx);
++		return false;
++	}
++	uint64_t fsize = ext4_inode_size(ctx.ino_buf);
++	if (fsize == 0ull || fsize > (uint64_t)max_bytes) {
++		ext4_close(&ctx);
++		return false;
++	}
++	uint8_t *buf = (uint8_t *)IOMallocData((size_t)fsize);
++	if (buf == NULL) {
++		ext4_close(&ctx);
++		return false;
++	}
++	size_t done = 0;
++	uint32_t lblk = 0;
++	while (done < (size_t)fsize) {
++		uint64_t pblk = 0;
++		bool hole = true;
++		if (!ext4_map_lblk(&ctx, ctx.ino_buf, lblk, &pblk, &hole)) {
++			IOFreeData(buf, (size_t)fsize);
++			ext4_close(&ctx);
++			return false;
++		}
++		size_t chunk = (size_t)fsize - done;
++		if (chunk > ctx.bsize) {
++			chunk = ctx.bsize;
++		}
++		if (hole) {
++			bzero(buf + done, chunk);
++		} else {
++			if (sweet_ufs_read_part(ctx.part, pblk * (uint64_t)ctx.bsize,
++			    ctx.blk_buf, ctx.bsize) != 0) {
++				IOFreeData(buf, (size_t)fsize);
++				ext4_close(&ctx);
++				return false;
++			}
++			memcpy(buf + done, ctx.blk_buf, chunk);
++		}
++		done += chunk;
++		++lblk;
++	}
++	ext4_close(&ctx);
++	*data_out = buf;
++	*size_out = (size_t)fsize;
++	return true;
++}
++
++/* ---------------------------------------------------------------- SCM (TrustZone) */
++
++static uint64_t
++poplar_smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0];
++	register uint64_t x1 __asm__("x1") = a[1];
++	register uint64_t x2 __asm__("x2") = a[2];
++	register uint64_t x3 __asm__("x3") = a[3];
++	register uint64_t x4 __asm__("x4") = a[4];
++	register uint64_t x5 __asm__("x5") = a[5];
++	register uint64_t x6 __asm__("x6") = a[6];
++	register uint64_t x7 __asm__("x7") = a[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3;
++	a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++	return x0;
++}
++
++static uint64_t
++poplar_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
++{
++	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
++	poplar_smc(args);
++	for (unsigned n = 0; args[0] == 1ull && n < 100000u; ++n) {
++		uint64_t session = args[6];
++		args[0] = 1ull; args[1] = arginfo; args[2] = a; args[3] = b;
++		args[4] = c; args[5] = 0; args[6] = session; args[7] = 0;
++		poplar_smc(args);
++	}
++	if (res1 != NULL) {
++		*res1 = args[1];
++	}
++	return args[0];
++}
++
++/* ---------------------------------------------------------------- SMMU Stage-1 4 KB tables */
++
++#define PTE_VALID               (1ull << 0)
++#define PTE_TABLE               (1ull << 1)
++#define PTE_AP_UNPRIV           (1ull << 6)
++#define PTE_AP_RO               (1ull << 7)
++#define PTE_SH_OUTER            (2ull << 8)
++#define PTE_AF                  (1ull << 10)
++#define PTE_PAGE                (PTE_VALID | PTE_TABLE | PTE_AP_UNPRIV | PTE_SH_OUTER | PTE_AF)
++
++struct pt_table {
++	uint64_t *va;
++	uint64_t pa;
++};
++
++static struct pt_table g_l1, g_l2[4];
++static struct pt_table *g_l3[2048];
++static struct gpu_kbuf g_pt_chunk;
++static uint32_t g_pt_chunk_used = 4u;
++static bool g_pt_dirty;
++
++static bool
++pt_alloc(struct pt_table *t)
++{
++	if (g_pt_chunk_used >= PAGE_SIZE / 4096u) {
++		struct gpu_kbuf b = {};
++		if (!kbuf_alloc(&b, PAGE_SIZE)) {
++			return false;
++		}
++		g_pt_chunk = b;
++		g_pt_chunk_used = 0;
++	}
++	t->va = (uint64_t *)(g_pt_chunk.va + 4096u * g_pt_chunk_used);
++	t->pa = g_pt_chunk.pa + 4096u * g_pt_chunk_used;
++	++g_pt_chunk_used;
++	return true;
++}
++
++static uint64_t *
++pt_l3_for(uint64_t va, bool create)
++{
++	uint32_t i1 = (uint32_t)(va >> 30);
++	uint32_t i2 = (uint32_t)((va >> 21) & 511u);
++	uint32_t i3 = (uint32_t)(va >> 21);
++	if (i1 >= 4u) {
++		return NULL;
++	}
++	if (g_l2[i1].va == NULL) {
++		if (!create || !pt_alloc(&g_l2[i1])) {
++			return NULL;
++		}
++		g_l1.va[i1] = g_l2[i1].pa | PTE_VALID | PTE_TABLE;
++	}
++	if (g_l3[i3] == NULL) {
++		struct pt_table *t = (struct pt_table *)IOMallocData(sizeof(*t));
++		if (!create || t == NULL || !pt_alloc(t)) {
++			if (t != NULL) {
++				IOFreeData(t, sizeof(*t));
++			}
++			return NULL;
++		}
++		g_l3[i3] = t;
++		g_l2[i1].va[i2] = t->pa | PTE_VALID | PTE_TABLE;
++	}
++	return g_l3[i3]->va;
++}
++
++static void
++smmu_tlb_flush(void)
++{
++	if (!g_smmu_on || g_smmu == NULL) {
++		return;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x618u, 0);
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x7f0u, 0);
++	(void)mmio_poll("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x7f4u, 1u, 0u, 1000u);
++}
++
++static bool
++mmu_map_page(uint64_t va, uint64_t pa, bool ro)
++{
++	uint64_t *t = pt_l3_for(va, true);
++	if (t == NULL || (pa >> 32) != 0) {
++		return false;
++	}
++	t[(va >> 12) & 511u] = pa | PTE_PAGE | (ro ? PTE_AP_RO : 0ull);
++	g_pt_dirty = true;
++	return true;
++}
++
++static bool
++kbuf_map_gpu(struct gpu_kbuf *b, bool ro)
++{
++	b->iova = g_kernel_va_next;
++	g_kernel_va_next += b->size + 4096u;
++	for (uint64_t off = 0; off < b->size; off += 4096u) {
++		if (!mmu_map_page(b->iova + off, b->pa + off, ro)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++smmu_log_fault(const char *tag)
++{
++	if (g_smmu == NULL) {
++		return;
++	}
++	uint32_t gfsr = mmio_rd("smmu", SMMU_PA, g_smmu, 0x48u);
++	uint32_t fsr = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x58u);
++	uint32_t far_lo = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x60u);
++	uint32_t far_hi = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x64u);
++	uint32_t fsynr0 = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x68u);
++	IOLog("SWEET GPU: [d14a] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
++	    tag, gfsr, fsr, far_hi, far_lo, fsynr0);
++}
++
++/* ---------------------------------------------------------------- GPU VA allocator (Stage 9B) */
++
++static struct {
++	uint64_t start;
++	uint64_t size;
++} g_va_free[1024];
++static unsigned g_va_free_count;
++
++uint64_t
++poplar_gpu_address(uint64_t size)
++{
++	size = (size + 0xffffull) & ~0xffffull;
++	for (unsigned i = 0; i < g_va_free_count; ++i) {
++		if (g_va_free[i].size >= size) {
++			uint64_t addr = g_va_free[i].start;
++			g_va_free[i].start += size;
++			g_va_free[i].size -= size;
++			if (g_va_free[i].size == 0) {
++				memmove(&g_va_free[i], &g_va_free[i + 1u],
++				    (--g_va_free_count - i) * sizeof(g_va_free[0]));
++			}
++			return addr;
++		}
++	}
++	return 0;
++}
++
++void
++poplar_gpu_address_free(uint64_t address, uint64_t size)
++{
++	unsigned at;
++	size = (size + 0xffffull) & ~0xffffull;
++	for (at = 0; at < g_va_free_count && g_va_free[at].start < address; ++at) {
++	}
++	if (at > 0 && g_va_free[at - 1u].start + g_va_free[at - 1u].size == address) {
++		g_va_free[at - 1u].size += size;
++		if (at < g_va_free_count && address + size == g_va_free[at].start) {
++			g_va_free[at - 1u].size += g_va_free[at].size;
++			memmove(&g_va_free[at], &g_va_free[at + 1u],
++			    (--g_va_free_count - at) * sizeof(g_va_free[0]));
++		}
++	} else if (at < g_va_free_count && address + size == g_va_free[at].start) {
++		g_va_free[at].start = address;
++		g_va_free[at].size += size;
++	} else if (g_va_free_count < sizeof(g_va_free) / sizeof(g_va_free[0])) {
++		memmove(&g_va_free[at + 1u], &g_va_free[at],
++		    (g_va_free_count++ - at) * sizeof(g_va_free[0]));
++		g_va_free[at].start = address;
++		g_va_free[at].size = size;
++	}
++}
++
++/* ---------------------------------------------------------------- PM4 Type-7 ring helpers */
++
++static uint32_t
++pm4_odd_parity(uint32_t v)
++{
++	return (0x9669u >> (0xfu & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^
++	    (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1u;
++}
++
++static uint32_t
++pkt7(uint32_t op, uint32_t cnt)
++{
++	return 0x70000000u | (cnt & 0x7fffu) | (pm4_odd_parity(cnt) << 15) |
++	    ((op & 0x7fu) << 16) | (pm4_odd_parity(op) << 23);
++}
++
++static void
++ring_emit(uint32_t v)
++{
++	((volatile uint32_t *)g_ring.va)[g_wptr % RB_DWORDS] = v;
++	++g_wptr;
++}
++
++static void
++ring_kick(void)
++{
++	sweet_dcache_clean((vm_offset_t)g_ring.va, (unsigned)g_ring.size);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	gpu_wr(0x807u, g_wptr % RB_DWORDS); /* A5XX_CP_RB_WPTR */
++}
++
++static uint32_t
++ring_free_dwords(void)
++{
++	uint32_t r = gpu_rd(0x806u);
++	uint32_t w = g_wptr % RB_DWORDS;
++	return (r + RB_DWORDS - w - 1u) % RB_DWORDS;
++}
++
++static bool
++ring_wait_idle(const char *tag, uint32_t ms)
++{
++	uint32_t want = g_wptr % RB_DWORDS;
++	for (uint32_t i = 0; i < ms * 100u; ++i) {
++		if (gpu_rd(0x806u) == want) {
++			return true;
++		}
++		IODelay(10);
++	}
++	uint32_t rptr = gpu_rd(0x806u);
++	uint32_t shadow = *(volatile uint32_t *)g_scratch.va;
++	IOLog("SWEET GPU: [d14a] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
++	    tag, rptr, shadow, want, gpu_rd(0x4f5u), gpu_rd(0xb1au), gpu_rd(0xb1bu),
++	    gpu_rd(0xb1cu), gpu_rd(0xf400u));
++	smmu_log_fault(tag);
++	return false;
++}
++
++/* ---------------------------------------------------------------- Step 1..5 implementation */
++
++struct fw_cache {
++	uint8_t *pm4;
++	size_t pm4_sz;
++	uint8_t *pfp;
++	size_t pfp_sz;
++	uint8_t *zap_mdt;
++	size_t zap_mdt_sz;
++	uint32_t zap_min_a;
++	uint32_t zap_max_a;
++	uint32_t zap_seg_cnt;
++};
++
++static void
++fw_cache_free(struct fw_cache *fw)
++{
++	if (fw->pm4 != NULL) IOFreeData(fw->pm4, fw->pm4_sz);
++	if (fw->pfp != NULL) IOFreeData(fw->pfp, fw->pfp_sz);
++	if (fw->zap_mdt != NULL) IOFreeData(fw->zap_mdt, fw->zap_mdt_sz);
++	bzero(fw, sizeof(*fw));
++}
++
++static bool
++parse_zap_mdt(const uint8_t *mdt, size_t mdt_sz, uint32_t *min_a_out,
++    uint32_t *max_a_out, uint32_t *seg_cnt_out)
++{
++	if (mdt_sz < 52u || mdt[0] != 0x7fu || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F') {
++		return false;
++	}
++	uint32_t phoff = le32_rd(mdt + 28u);
++	uint16_t phentsz = le16_rd(mdt + 42u);
++	uint16_t phnum = le16_rd(mdt + 44u);
++	if (phentsz < 32u || phnum == 0u || phnum > 16u ||
++	    phoff + (uint32_t)phentsz * (uint32_t)phnum > mdt_sz) {
++		return false;
++	}
++	uint32_t min_a = 0xffffffffu, max_a = 0u, cnt = 0u;
++	for (uint16_t i = 0; i < phnum; ++i) {
++		const uint8_t *ph = mdt + phoff + (uint32_t)i * (uint32_t)phentsz;
++		uint32_t p_type = le32_rd(ph + 0u);
++		uint32_t p_paddr = le32_rd(ph + 12u);
++		uint32_t p_memsz = le32_rd(ph + 20u);
++		uint32_t p_flags = le32_rd(ph + 24u);
++		if (p_type == 1u && p_memsz != 0u && ((p_flags >> 24) & 7u) != 2u) {
++			if (p_paddr < min_a) {
++				min_a = p_paddr;
++			}
++			uint32_t end = (p_paddr + p_memsz + 0xfffu) & ~0xfffu;
++			if (end > max_a) {
++				max_a = end;
++			}
++			++cnt;
++		}
++	}
++	if (cnt == 0u || max_a <= min_a || (max_a - min_a) > ZAP_REGION_MAX) {
++		return false;
++	}
++	*min_a_out = min_a;
++	*max_a_out = max_a;
++	*seg_cnt_out = cnt;
++	return true;
++}
++
++static bool
++step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out)
++{
++	IOLog("SWEET GPU: [d14a] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
++	(void)sweet_spmi_init();
++
++	uint16_t s1_apid = 0xffffu;
++	uint8_t s1_owner = 7u;
++	int slot_rc = sweet_spmi_slot_info(PM8005_SID, PM8005_S1_PERIPH, &s1_apid, &s1_owner);
++	*s1_apid_out = s1_apid;
++	*s1_owner_out = s1_owner;
++
++	uint8_t subtype = 0, st1 = 0, lo = 0, hi = 0, mode = 0, en = 0, step_ctl = 0;
++	uint16_t mv = 0;
++	if (slot_rc == 0) {
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x05u, &subtype);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x08u, &st1);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x40u, &lo);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x41u, &hi);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x45u, &mode);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x46u, &en);
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x61u, &step_ctl);
++		mv = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
++	}
++	IOLog("SWEET GPU: [d14a] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
++	    (unsigned)s1_apid, (unsigned)s1_owner, (unsigned)subtype, (unsigned)st1,
++	    (unsigned)mv, (unsigned)mode, (unsigned)en, (unsigned)step_ctl);
++
++	g_gcc46 = (volatile uint8_t *)ml_io_map(GCC_BIMC_GFX_PAGE_PA, 0x1000u);
++	g_gcc52 = (volatile uint8_t *)ml_io_map(GCC_VOTE1_PAGE_PA, 0x1000u);
++	g_gcc71 = (volatile uint8_t *)ml_io_map(GCC_GPU_PAGE_PA, 0x1000u);
++	g_gcc88 = (volatile uint8_t *)ml_io_map(GCC_IREF_PAGE_PA, 0x1000u);
++	g_gpucc = (volatile uint8_t *)ml_io_map(GPUCC_PA, GPUCC_SIZE);
++	if (g_gcc46 == NULL || g_gcc52 == NULL || g_gcc71 == NULL ||
++	    g_gcc88 == NULL || g_gpucc == NULL) {
++		IOLog("SWEET GPU: [d14a] GCC/GPUCC map failed\n");
++		return false;
++	}
++
++	uint32_t bimc = mmio_rd("gcc46", GCC_BIMC_GFX_PAGE_PA, g_gcc46, GCC_BIMC_GFX_OFF);
++	uint32_t vote1 = mmio_rd("gcc52", GCC_VOTE1_PAGE_PA, g_gcc52, GCC_VOTE1_OFF);
++	uint32_t cfg_ahb = mmio_rd("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_CFG_AHB_OFF);
++	uint32_t gpu_bimc = mmio_rd("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_BIMC_GFX_OFF);
++	uint32_t gpu_misc = mmio_rd("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_MISC_OFF);
++	uint32_t iref = mmio_rd("gcc88", GCC_IREF_PAGE_PA, g_gcc88, GCC_IREF_EN_OFF);
++
++	if ((cfg_ahb & CBCR_CLK_OFF) == 0u) {
++		uint32_t pll_m = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE);
++		uint32_t cx_g = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR);
++		uint32_t gx_g = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR);
++		uint32_t gfx_c = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR);
++		IOLog("SWEET GPU: [d14a] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
++		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref, pll_m, cx_g, gx_g, gfx_c);
++	} else {
++		IOLog("SWEET GPU: [d14a] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
++		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref);
++	}
++
++	bool pm4_ok = vendor_fw_read("/firmware/a530_pm4.fw", &fw->pm4, &fw->pm4_sz, 256u * 1024u);
++	bool pfp_ok = vendor_fw_read("/firmware/a530_pfp.fw", &fw->pfp, &fw->pfp_sz, 256u * 1024u);
++	bool zap_ok = vendor_fw_read("/firmware/a540_zap.mdt", &fw->zap_mdt, &fw->zap_mdt_sz, 64u * 1024u);
++	uint32_t pm4_ver = (pm4_ok && fw->pm4_sz >= 8u) ? le32_rd(fw->pm4 + 4u) : 0u;
++	uint32_t pfp_ver = (pfp_ok && fw->pfp_sz >= 8u) ? le32_rd(fw->pfp + 4u) : 0u;
++	bool mdt_ok = zap_ok && parse_zap_mdt(fw->zap_mdt, fw->zap_mdt_sz,
++	    &fw->zap_min_a, &fw->zap_max_a, &fw->zap_seg_cnt);
++
++	IOLog("SWEET GPU: [d14a] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
++	    fw->pm4_sz, pm4_ver, fw->pfp_sz, pfp_ver, fw->zap_mdt_sz,
++	    mdt_ok ? 1 : 0, fw->zap_seg_cnt, fw->zap_min_a, fw->zap_max_a);
++	return pm4_ok && fw->pm4_sz > 4u && pfp_ok && fw->pfp_sz > 4u && mdt_ok;
++}
++
++static bool
++step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
++{
++	IOLog("SWEET GPU: [d14a] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
++	    (unsigned)target_mv, opp->mhz, use_gpll0 ? ",gpll0" : "");
++	step_pause();
++
++	if (sweet_spmi_set_pm8005_s1(target_mv, true) != 0) {
++		IOLog("SWEET GPU: [d14a] PM8005 S1 enable failed\n");
++		return false;
++	}
++	IODelay(600);
++	uint8_t st1 = 0, lo = 0, hi = 0, en = 0;
++	bool vreg_ok = false;
++	for (unsigned i = 0; i < 200u; ++i) {
++		(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x08u, &st1);
++		if ((st1 & 0x80u) != 0u) {
++			vreg_ok = true;
++			break;
++		}
++		IODelay(10);
++	}
++	(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x40u, &lo);
++	(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x41u, &hi);
++	(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x46u, &en);
++	uint16_t actual_mv = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
++	g_active_mv = actual_mv;
++	if (!vreg_ok || en != 0x80u) {
++		IOLog("SWEET GPU: [d14a] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
++		    (unsigned)st1, (unsigned)actual_mv, (unsigned)en);
++		return false;
++	}
++
++	/* GCC GPU clocks (clock-gcc-8998.c; bimc/cfg_ahb/gpu_bimc use check_enable_bit). */
++	mmio_wr("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_MISC_OFF, 0x10003u);
++	mmio_rmw("gcc52", GCC_VOTE1_PAGE_PA, g_gcc52, GCC_VOTE1_OFF, 0, (1u << 4) | (1u << 3));
++	IODelay(5);
++	mmio_rmw("gcc88", GCC_IREF_PAGE_PA, g_gcc88, GCC_IREF_EN_OFF, 0, 1u);
++	mmio_rmw("gcc46", GCC_BIMC_GFX_PAGE_PA, g_gcc46, GCC_BIMC_GFX_OFF, 0, CBCR_EN);
++	mmio_rmw("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_CFG_AHB_OFF, 0, CBCR_EN);
++	(void)mmio_poll("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_CFG_AHB_OFF, CBCR_CLK_OFF, 0, 500u);
++	mmio_rmw("gcc71", GCC_GPU_PAGE_PA, g_gcc71, GCC_GPU_BIMC_GFX_OFF, 0, CBCR_EN);
++	IODelay(5);
++
++	/* GPU_CX GDSC + CXO + RBBMTIMER (19.2 MHz). */
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR, GDSC_SW_COLLAPSE, 0);
++	IODelay(10);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
++		IOLog("SWEET GPU: [d14a] GPU_CX GDSC timeout (0x%08x)\n",
++		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR));
++		return false;
++	}
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_DEBUG_CLK_CTL, (3u << 17), 0);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_CXO_CBCR, 0, CBCR_EN);
++	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_CXO_CBCR, CBCR_CLK_OFF, 0, 500u);
++
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_RBBMTIMER_CFG, 0x00000001u); /* CXO / 1 */
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_RBBMTIMER_CMD, 0, RCG_UPDATE);
++	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_RBBMTIMER_CMD, RCG_UPDATE, 0, 500u);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_RBBMTIMER_CBCR, 0, CBCR_EN);
++	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_RBBMTIMER_CBCR, CBCR_CLK_OFF, 0, 500u);
++
++	/* Configure GPU_PLL0 (Fabia Alpha PLL) or fallback to GPLL0/2 (300 MHz). */
++	bool pll_locked = false;
++	if (!use_gpll0) {
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 1u, (1u << 23)); /* OUTCTRL=0, BYPASS_HW=1 */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 0u);          /* STANDBY */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_L, opp->pll_l);
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_CAL_L, opp->pll_l);
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_FRAC, opp->pll_frac);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0x0fffu, 0x0101u);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, (1u << 2));  /* RESET_N=1 */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 1u);           /* RUN */
++		pll_locked = mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE,
++		    (1u << 31), (1u << 31), 1000u);
++		if (pll_locked) {
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0, 0x7u);
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, 1u); /* OUTCTRL=1 */
++		}
++	}
++	if (pll_locked) {
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (1u << 8) | 1u); /* gpu_pll0_out_even / 1 */
++		g_active_mhz = opp->mhz;
++	} else {
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (5u << 8) | 3u); /* GPLL0 / 2 = 300 MHz */
++		g_active_mhz = 300u;
++	}
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
++
++	/* GPU_GX GDSC + reset + CRC bypass + GFX3D CBCR (clock-gpu-8998.c enable_gfx_crc). */
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 1u);
++	IODelay(2);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 0u);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, 0, (1u << 4));
++	IODelay(2);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 4), 0);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 0), 0);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_SW_COLLAPSE, 0);
++	IODelay(10);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
++		IOLog("SWEET GPU: [d14a] GPU_GX GDSC timeout (0x%08x)\n",
++		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR));
++		return false;
++	}
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_RETAIN_PERIPH | CBCR_EN);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
++		IOLog("SWEET GPU: [d14a] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
++		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR));
++		return false;
++	}
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_MND_CFG, 0x00015010u);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_SID_FSM, 0x00800000u);
++	IODelay(2);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_DD_WRAP_CTRL, 0, 1u);
++
++	/* Map A540 core MMIO and check RBBM_STATUS, VBIF_VERSION, and ALWAYSON_COUNTER. */
++	g_gpu = (volatile uint8_t *)ml_io_map(GPU_PA, GPU_SIZE);
++	if (g_gpu == NULL) {
++		IOLog("SWEET GPU: [d14a] GPU MMIO map failed\n");
++		return false;
++	}
++	uint32_t rbbm_st = gpu_rd(0x4f5u);
++	uint32_t vbif_ver = gpu_rd(0x3000u);
++	uint64_t aon0 = (uint64_t)gpu_rd(0x4d2u) | ((uint64_t)gpu_rd(0x4d3u) << 32);
++	IODelay(100);
++	uint64_t aon1 = (uint64_t)gpu_rd(0x4d2u) | ((uint64_t)gpu_rd(0x4d3u) << 32);
++	uint64_t aon_dt = aon1 - aon0;
++
++	/* A540 internal RBCCU + SPTP GDSCs + HWCG (adreno_a5xx.c a5xx_regulator_enable). */
++	gpu_wr(0xa887u, 0x00778000u); /* A5XX_GPMU_RBCCU_POWER_CNTL */
++	IODelay(5);
++	bool rbccu_ok = mmio_poll("gpu", GPU_PA, g_gpu, 4u * 0xa88du, (1u << 20), (1u << 20), 1000u);
++	gpu_wr(0xa881u, 0x00778000u); /* A5XX_GPMU_SP_POWER_CNTL */
++	IODelay(5);
++	bool sptp_ok = mmio_poll("gpu", GPU_PA, g_gpu, 4u * 0xa88bu, (1u << 20), (1u << 20), 1000u);
++
++	gpu_rmw(0xa880u, 1u, 0u); /* CNTL_IP_CLK_ENABLE = 0 */
++	for (unsigned i = 0; i < sizeof(k_a540_hwcg) / sizeof(k_a540_hwcg[0]); ++i) {
++		gpu_wr(k_a540_hwcg[i].reg, k_a540_hwcg[i].val);
++	}
++	gpu_wr(0x067u, 0xaaa8aa00u); /* A5XX_RBBM_CLOCK_CNTL */
++	gpu_wr(0x533u, 0x00000182u); /* A5XX_RBBM_ISDB_CNT */
++	gpu_rmw(0xa880u, 0u, 1u);    /* CNTL_IP_CLK_ENABLE = 1 */
++
++	IOLog("SWEET GPU: [d14a] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
++	    g_active_mhz, pll_locked ? "pll0" : "gpll0", (unsigned)actual_mv, (unsigned)st1,
++	    rbbm_st, vbif_ver, aon_dt, rbccu_ok ? 1 : 0, sptp_ok ? 1 : 0);
++	return rbccu_ok && sptp_ok;
++}
++
++static bool
++step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
++{
++	IOLog("SWEET GPU: [d14a] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
++	    prog_impl ? 1 : 0);
++	step_pause();
++
++	g_smmu = (volatile uint8_t *)ml_io_map(SMMU_PA, SMMU_SIZE);
++	if (g_smmu == NULL) {
++		IOLog("SWEET GPU: [d14a] SMMU map failed\n");
++		return false;
++	}
++	uint32_t idr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x20u);
++	uint32_t idr1 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x24u);
++	uint32_t idr2 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x28u);
++	uint32_t scr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x00u);
++	uint32_t gfsr = mmio_rd("smmu", SMMU_PA, g_smmu, 0x48u);
++	uint32_t smr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x800u);
++	uint32_t s2cr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0xc00u);
++	uint32_t cbar0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x1000u);
++	uint32_t cba2r0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x1800u);
++	uint32_t cb0_sctlr = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0);
++	IOLog("SWEET GPU: [d14a] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr0=0x%08x s2cr0=0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
++	    idr0, idr1, idr2, scr0, gfsr, smr0, s2cr0, cbar0, cba2r0, cb0_sctlr);
++
++	/* Clear global FSR; respect qcom,skip-init (do not wipe SMR1..N / CB1..N). */
++	if (gfsr != 0u) {
++		mmio_wr("smmu", SMMU_PA, g_smmu, 0x48u, gfsr);
++	}
++	if (prog_impl) {
++		mmio_rmw("smmu", SMMU_PA, g_smmu, 0x6000u, 0, (1u << 2)); /* LOCAL_HALT_REQ */
++		(void)mmio_poll("smmu", SMMU_PA, g_smmu, 0x6000u, (1u << 3), (1u << 3), 30000u);
++		for (unsigned i = 0; i < sizeof(k_smmu_impl_defs) / sizeof(k_smmu_impl_defs[0]); ++i) {
++			uint32_t val = k_smmu_impl_defs[i].val;
++			if (k_smmu_impl_defs[i].off == 0x6000u) {
++				val |= (1u << 2); /* Keep LOCAL_HALT_REQ asserted until loop completes. */
++			}
++			mmio_wr("smmu", SMMU_PA, g_smmu, k_smmu_impl_defs[i].off, val);
++		}
++		mmio_rmw("smmu", SMMU_PA, g_smmu, 0x6000u, (1u << 2), 0);
++	}
++
++	if (g_l1.va == NULL && !pt_alloc(&g_l1)) {
++		IOLog("SWEET GPU: [d14a] SMMU L1 alloc failed\n");
++		return false;
++	}
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x000u, 0u);
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x058u, 0xffffffffu);
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x1800u, 1u);          /* CBA2R0: AArch64 */
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x1000u, 0x00010000u); /* CBAR0: S1 translate, S2 bypass */
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x020u, (uint32_t)g_l1.pa);
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x024u, (uint32_t)(g_l1.pa >> 32));
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x030u, 32u | (1u << 23)); /* T0SZ=32, 4 KB, EPD1=1 */
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x010u, 1u);               /* TCR2: 36-bit PA */
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x038u, 0x0004ff44u);      /* MAIR0: attr0 = Normal NC */
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x03cu, 0u);
++	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x000u, 0x67u);            /* CFIE|CFRE|AFE|TRE|M */
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x0c00u, 0u);                         /* S2CR0: TYPE_TRANS -> CB0 */
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x0800u, (1u << 31) | 0u);            /* SMR0: VALID | SID 0 mask 0 */
++
++	/* Global TLB invalidate + enable client translation (arm_smmu_device_reset). */
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x60u, 0u); /* TLBIALLH */
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x68u, 0u); /* TLBIALLNSNH */
++	uint32_t new_scr0 = (mmio_rd("smmu", SMMU_PA, g_smmu, 0x00u) &
++	    ~((3u << 14) | (1u << 3) | 1u)) |
++	    (1u << 12) | (1u << 11) | (1u << 10) | (1u << 5) | (1u << 4) | (1u << 2) | (1u << 1);
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x70u, 0u); /* TLBGSYNC */
++	(void)mmio_poll("smmu", SMMU_PA, g_smmu, 0x74u, 1u, 0u, 1000u);
++	mmio_wr("smmu", SMMU_PA, g_smmu, 0x00u, new_scr0);
++	g_smmu_on = true;
++
++	if (!kbuf_alloc(&g_ring, RB_BYTES) || !kbuf_map_gpu(&g_ring, false) ||
++	    !kbuf_alloc(&g_scratch, PAGE_SIZE) || !kbuf_map_gpu(&g_scratch, false) ||
++	    !kbuf_alloc(&g_pm4, fw->pm4_sz - 4u) || !kbuf_map_gpu(&g_pm4, true) ||
++	    !kbuf_alloc(&g_pfp, fw->pfp_sz - 4u) || !kbuf_map_gpu(&g_pfp, true)) {
++		IOLog("SWEET GPU: [d14a] CP buffer alloc/map failed\n");
++		return false;
++	}
++	memcpy(g_pm4.va, fw->pm4 + 4u, fw->pm4_sz - 4u);
++	memcpy(g_pfp.va, fw->pfp + 4u, fw->pfp_sz - 4u);
++	sweet_dcache_clean((vm_offset_t)g_pm4.va, (unsigned)g_pm4.size);
++	sweet_dcache_clean((vm_offset_t)g_pfp.va, (unsigned)g_pfp.size);
++	sweet_dcache_clean((vm_offset_t)g_ring.va, (unsigned)g_ring.size);
++	sweet_dcache_clean((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
++	g_pt_dirty = false;
++	smmu_tlb_flush();
++
++	IOLog("SWEET GPU: [d14a] SMMU CB0 ready ttbr0=0x%llx scr0=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
++	    g_l1.pa, mmio_rd("smmu", SMMU_PA, g_smmu, 0x00u),
++	    g_ring.iova, g_pm4.iova, g_pfp.iova, g_scratch.iova);
++	return true;
++}
++
++static bool
++step4_zap_auth(const struct fw_cache *fw, bool boot_resume)
++{
++	uint32_t span = fw->zap_max_a - fw->zap_min_a;
++	IOLog("SWEET GPU: [d14a] step 4: TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
++	    ZAP_REGION_PA, span);
++	step_pause();
++
++	struct gpu_kbuf meta = {};
++	if (!kbuf_alloc(&meta, fw->zap_mdt_sz)) {
++		IOLog("SWEET GPU: [d14a] zap meta alloc failed\n");
++		return false;
++	}
++	memcpy(meta.va, fw->zap_mdt, fw->zap_mdt_sz);
++	sweet_dcache_clean((vm_offset_t)meta.va, (unsigned)meta.size);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	uint64_t res = 0, st = 0;
++	(void)poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_SHUTDOWN), 1u, GPU_PAS_ID, 0, 0, &res);
++	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_INIT_IMAGE), 2u | (SCM_ARG_RW << 6),
++	    GPU_PAS_ID, meta.pa, 0, &res);
++	if (st != 0 || res != 0) {
++		IOLog("SWEET GPU: [d14a] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
++		kbuf_free(&meta);
++		return false;
++	}
++	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_MEM_SETUP), 3u,
++	    GPU_PAS_ID, ZAP_REGION_PA, span, &res);
++	if (st != 0 || res != 0) {
++		IOLog("SWEET GPU: [d14a] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
++		kbuf_free(&meta);
++		return false;
++	}
++
++	uint32_t map_sz = (span + 0x3fffu) & ~0x3fffu;
++	if (map_sz > ZAP_REGION_MAX) {
++		map_sz = ZAP_REGION_MAX;
++	}
++	volatile uint8_t *dst = (volatile uint8_t *)ml_io_map((vm_offset_t)ZAP_REGION_PA, map_sz);
++	if (dst == NULL) {
++		IOLog("SWEET GPU: [d14a] zap region map failed (size=0x%x)\n", map_sz);
++		kbuf_free(&meta);
++		return false;
++	}
++	for (uint32_t off = 0; off < span; off += 4u) {
++		*(volatile uint32_t *)(dst + off) = 0u;
++	}
++
++	const uint8_t *m = fw->zap_mdt;
++	uint32_t phoff = le32_rd(m + 28u);
++	uint16_t phentsz = le16_rd(m + 42u);
++	uint16_t phnum = le16_rd(m + 44u);
++	uint32_t loaded = 0u;
++	for (uint16_t i = 0; i < phnum; ++i) {
++		const uint8_t *ph = m + phoff + (uint32_t)i * (uint32_t)phentsz;
++		uint32_t p_type = le32_rd(ph + 0u);
++		uint32_t p_paddr = le32_rd(ph + 12u);
++		uint32_t p_filesz = le32_rd(ph + 16u);
++		uint32_t p_memsz = le32_rd(ph + 20u);
++		uint32_t p_flags = le32_rd(ph + 24u);
++		if (p_type != 1u || p_memsz == 0u || ((p_flags >> 24) & 7u) == 2u) {
++			continue;
++		}
++		if (p_filesz == 0u) {
++			continue;
++		}
++		char bpath[48];
++		snprintf(bpath, sizeof(bpath), "/firmware/a540_zap.b%02u", (unsigned)i);
++		uint8_t *seg = NULL;
++		size_t seg_sz = 0;
++		if (!vendor_fw_read(bpath, &seg, &seg_sz, span)) {
++			IOLog("SWEET GPU: [d14a] missing zap segment %s\n", bpath);
++			kbuf_free(&meta);
++			return false;
++		}
++		uint32_t at = p_paddr - fw->zap_min_a;
++		if (at > span || seg_sz > (size_t)(span - at)) {
++			IOLog("SWEET GPU: [d14a] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
++			    bpath, at, seg_sz, span);
++			IOFreeData(seg, seg_sz);
++			kbuf_free(&meta);
++			return false;
++		}
++		for (size_t j = 0; j < seg_sz; ++j) {
++			dst[at + j] = seg[j];
++		}
++		IOFreeData(seg, seg_sz);
++		++loaded;
++	}
++	sweet_dcache_clean((vm_offset_t)dst, span);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1u, GPU_PAS_ID, 0, 0, &res);
++	kbuf_free(&meta);
++	if (st != 0 || res != 0) {
++		IOLog("SWEET GPU: [d14a] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
++		    st, res, loaded);
++		return false;
++	}
++	if (boot_resume) {
++		uint64_t bres = 0;
++		uint64_t bst = poplar_scm(SCM_FN(SCM_SVC_BOOT, 0x0au), 2u, 0, GPU_PAS_ID, 0, &bres);
++		IOLog("SWEET GPU: [d14a] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
++		    loaded, bst, bres);
++	} else {
++		IOLog("SWEET GPU: [d14a] zap auth OK (segs=%u)\n", loaded);
++	}
++	return true;
++}
++
++static bool
++step5_cp_start_and_smoke(void)
++{
++	static const uint32_t k_addr_mode_regs[] = {
++		0x860u, 0xbc1u, 0xc81u, 0xcc5u, 0xd01u, 0xe05u,
++		0xe41u, 0xe61u, 0xe80u, 0xec1u, 0xf01u, 0xf810u,
++	};
++	IOLog("SWEET GPU: [d14a] step 5: A540 regs, CP_ME_INIT, CP_SET_SECURE_MODE(0), fence smoke test\n");
++	step_pause();
++
++	/* _set_secvid + a5xx_enable_64bit + a5xx_start (adreno_a5xx.c). */
++	gpu_wr(0xf803u, 0u); /* SECVID_TSB_CNTL */
++	gpu_wr64(0xf800u, 0ull);
++	gpu_wr(0xf802u, 0u);
++	for (unsigned i = 0; i < sizeof(k_addr_mode_regs) / sizeof(k_addr_mode_regs[0]); ++i) {
++		gpu_wr(k_addr_mode_regs[i], 1u);
++	}
++
++	/* a540_vbif[] */
++	gpu_wr(0x3049u, 0x00000003u); /* A5XX_VBIF_ROUND_ROBIN_QOS_ARB */
++	gpu_wr(0x302au, 0x00000009u); /* A5XX_VBIF_GATE_OFF_WRREQ_EN */
++
++	gpu_wr(0x046fu, 0xffffffffu); /* A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED */
++	gpu_wr(0x0093u, 0x00000001u); /* A5XX_RBBM_AHB_CNTL0 */
++	gpu_wr(0x002fu, (1u << 30) | 0x3ffffu); /* A5XX_RBBM_INTERFACE_HANG_INT_CNTL */
++	gpu_wr(0x0464u, 0x00000001u); /* A5XX_RBBM_PERFCTR_CNTL */
++
++	/* UCHE trap, write-thru, GMEM 0x100000..0x1fffff */
++	gpu_wr(0x0e96u, 0x00000002u); /* A5XX_UCHE_CACHE_WAYS */
++	gpu_wr(0x0e89u, 0xffff0000u); /* A5XX_UCHE_TRAP_BASE_LO */
++	gpu_wr(0x0e8au, 0x0001ffffu); /* A5XX_UCHE_TRAP_BASE_HI */
++	gpu_wr(0x0e87u, 0xffff0000u); /* A5XX_UCHE_WRITE_THRU_BASE_LO */
++	gpu_wr(0x0e88u, 0x0001ffffu); /* A5XX_UCHE_WRITE_THRU_BASE_HI */
++	gpu_wr64(0x0e8bu, (uint64_t)POPLAR_GMEM_BASE);
++	gpu_wr64(0x0e8du, (uint64_t)(POPLAR_GMEM_BASE + POPLAR_GMEM_SIZE - 1u));
++
++	/* A540 CP & PC thresholds */
++	gpu_wr(0x0825u, 0x00000040u); /* A5XX_CP_MEQ_THRESHOLDS */
++	gpu_wr(0x0826u, 0x00000400u); /* A5XX_CP_MERCIU_SIZE */
++	gpu_wr(0x0820u, 0x80000060u); /* A5XX_CP_ROQ_THRESHOLDS_2 */
++	gpu_wr(0x081fu, 0x40201b16u); /* A5XX_CP_ROQ_THRESHOLDS_1 */
++	gpu_wr(0x0d00u, (0x400u << 11) | (0x300u << 22)); /* A5XX_PC_DBG_ECO_CNTL */
++	gpu_wr(0x0e81u, (1u << 29));  /* A5XX_UCHE_MODE_CNTL */
++	gpu_wr(0x0833u, 0x02000000u); /* A5XX_CP_CHICKEN_DBG */
++	gpu_wr(0x0094u, 0xa6ffffffu); /* A5XX_RBBM_AHB_CNTL1 */
++	gpu_wr(0x0095u, 0x0000003fu); /* A5XX_RBBM_AHB_CNTL2 */
++
++	/* highest_bank_bit = 15 -> bit = (15 - 13) = 2 */
++	uint32_t bank_bit = (POPLAR_HIGHEST_BANK_BIT - 13u) & 3u;
++	gpu_wr(0x0f02u, bank_bit << 7); /* A5XX_TPL1_MODE_CNTL */
++	gpu_wr(0x0cc6u, bank_bit << 1); /* A5XX_RB_MODE_CNTL */
++	gpu_wr(0x0e8fu, bank_bit);      /* A5XX_UCHE_DBG_ECO_CNTL_2 */
++
++	/* qcom,gpu-quirk-lmloadkill-disable + flat shading disable (dtb/live.dtb) */
++	gpu_rmw(0x0e60u, 0u, (1u << 10) | (1u << 23)); /* A5XX_VPC_DBG_ECO_CNTL */
++	gpu_rmw(0x0e04u, (1u << 18), 0u);              /* A5XX_HLSQ_DBG_ECO_CNTL */
++
++	/* Ringbuffer & PM4/PFP microcode setup (a5xx_rb_start). */
++	gpu_wr64(0x0804u, g_scratch.iova);        /* A5XX_CP_RB_RPTR_ADDR */
++	gpu_wr(0x0802u, (2u << 8) | 12u);         /* A5XX_CP_RB_CNTL: log2(4)<<8 | log2(8192/2) */
++	gpu_wr64(0x0800u, g_ring.iova);           /* A5XX_CP_RB_BASE */
++	g_wptr = 0u;
++	gpu_wr(0x0807u, 0u);                      /* A5XX_CP_RB_WPTR */
++	gpu_wr64(0x0838u, g_pm4.iova);            /* A5XX_CP_PM4_INSTR_BASE */
++	gpu_wr64(0x0835u, g_pfp.iova);            /* A5XX_CP_PFP_INSTR_BASE */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	gpu_wr(0x0832u, 0u);                      /* A5XX_CP_ME_CNTL: unhalt ME & PFP */
++
++	/* CP_ME_INIT (8 ordinals for A540 v2 patchid=1: workarounds = 0). */
++	ring_emit(pkt7(CP_ME_INIT, 8u));
++	ring_emit(0x0000002fu);
++	ring_emit(0x00000003u);
++	ring_emit(0x20000000u);
++	ring_emit(0u);
++	ring_emit(0u);
++	ring_emit(0u);
++	ring_emit(0u);
++	ring_emit(0u);
++	ring_kick();
++	if (!ring_wait_idle("me_init", 250u)) {
++		return false;
++	}
++
++	/* CP_SET_SECURE_MODE(0): switch from secured mode to unsecured mode via zap shader. */
++	ring_emit(pkt7(CP_SET_SECURE_MODE, 1u));
++	ring_emit(0u);
++	ring_kick();
++	if (!ring_wait_idle("unsecure", 250u)) {
++		return false;
++	}
++
++	/* Hardware DMA writeback smoke test: CP_MEM_WRITE + CACHE_FLUSH_TS. */
++	volatile uint32_t *magic_p = (volatile uint32_t *)(g_scratch.va + SCRATCH_MAGIC_OFF);
++	volatile uint32_t *fence_p = (volatile uint32_t *)(g_scratch.va + SCRATCH_FENCE_OFF);
++	*magic_p = 0u;
++	*fence_p = 0u;
++	sweet_dcache_flush((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
++
++	uint64_t magic_iova = g_scratch.iova + SCRATCH_MAGIC_OFF;
++	uint64_t fence_iova = g_scratch.iova + SCRATCH_FENCE_OFF;
++	g_seqno = 1u;
++
++	ring_emit(pkt7(CP_MEM_WRITE, 3u));
++	ring_emit((uint32_t)magic_iova);
++	ring_emit((uint32_t)(magic_iova >> 32));
++	ring_emit(SMOKE_MAGIC_VAL);
++
++	ring_emit(pkt7(CP_EVENT_WRITE, 4u));
++	ring_emit(CACHE_FLUSH_TS);
++	ring_emit((uint32_t)fence_iova);
++	ring_emit((uint32_t)(fence_iova >> 32));
++	ring_emit(g_seqno);
++	ring_kick();
++
++	if (!ring_wait_idle("smoke", 250u)) {
++		return false;
++	}
++	sweet_dcache_flush((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
++	uint32_t got_magic = *magic_p;
++	uint32_t got_fence = *fence_p;
++	uint32_t secvid = gpu_rd(0xf400u);
++	uint32_t rptr = gpu_rd(0x0806u);
++	uint32_t rbbm_st = gpu_rd(0x04f5u);
++
++	if (got_magic != SMOKE_MAGIC_VAL || got_fence != g_seqno) {
++		IOLog("SWEET GPU: [d14a] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x\n",
++		    got_magic, SMOKE_MAGIC_VAL, got_fence, g_seqno, secvid, rbbm_st);
++		smmu_log_fault("smoke_bad");
++		return false;
++	}
++	IOLog("SWEET GPU: [d14a] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
++	    g_active_mhz, (unsigned)g_active_mv, secvid, got_magic, got_fence,
++	    rptr, g_wptr % RB_DWORDS, rbbm_st);
++	return true;
++}
++
++static const struct gpu_opp *
++select_opp(uint32_t want_mhz)
++{
++	const struct gpu_opp *best = &k_gpu_opps[2]; /* 342 MHz default */
++	for (unsigned i = 0; i < sizeof(k_gpu_opps) / sizeof(k_gpu_opps[0]); ++i) {
++		if (k_gpu_opps[i].mhz == want_mhz) {
++			return &k_gpu_opps[i];
++		}
++		if (k_gpu_opps[i].mhz <= want_mhz) {
++			best = &k_gpu_opps[i];
++		}
++	}
++	return best;
++}
++
++static void
++poplar_adreno_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t max_step = 5u;
++	uint32_t delay_ms = 8000u;
++	uint32_t want_mhz = 342u;
++	uint32_t want_mv = 0u;
++	uint32_t use_gpll0 = 0u;
++	uint32_t smmu_impl = 1u;
++	uint32_t boot_resume = 1u;
++
++	(void)PE_parse_boot_argn("adreno_step", &max_step, sizeof(max_step));
++	(void)PE_parse_boot_argn("adreno_delay_ms", &delay_ms, sizeof(delay_ms));
++	(void)PE_parse_boot_argn("adreno_pause_ms", &g_pause_ms, sizeof(g_pause_ms));
++	(void)PE_parse_boot_argn("adreno_mhz", &want_mhz, sizeof(want_mhz));
++	(void)PE_parse_boot_argn("adreno_mv", &want_mv, sizeof(want_mv));
++	(void)PE_parse_boot_argn("adreno_gpll0", &use_gpll0, sizeof(use_gpll0));
++	(void)PE_parse_boot_argn("adreno_smmu_impl", &smmu_impl, sizeof(smmu_impl));
++	(void)PE_parse_boot_argn("adreno_boot_resume", &boot_resume, sizeof(boot_resume));
++	if (max_step > 5u) {
++		max_step = 5u;
++	}
++	if (delay_ms > 60000u) {
++		delay_ms = 60000u;
++	}
++	if (g_pause_ms > 10000u) {
++		g_pause_ms = 10000u;
++	}
++
++	if (delay_ms > 0u) {
++		IOSleep(delay_ms);
++	}
++
++	const struct gpu_opp *opp = select_opp(want_mhz);
++	uint16_t target_mv = opp->mv;
++	if (want_mv >= 516u && want_mv <= 1056u) {
++		target_mv = (uint16_t)((want_mv + 3u) & ~3u);
++		if (target_mv > 1056u) {
++			target_mv = 1056u;
++		}
++	}
++
++	g_hw_lock = IOLockAlloc();
++	g_va_free_count = 0u;
++	poplar_gpu_address_free(VA_USER_START, VA_KERNEL_START - VA_USER_START);
++
++	watch_start();
++	struct fw_cache fw = {};
++	uint16_t s1_apid = 0xffffu;
++	uint8_t s1_owner = 7u;
++
++	bool ok = step1_audit(&fw, &s1_apid, &s1_owner);
++	if (!ok || max_step < 2u) {
++		IOLog("SWEET GPU: [d14a] stopped after step 1 (ok=%d max_step=%u)\n",
++		    ok ? 1 : 0, max_step);
++		goto done;
++	}
++	if (s1_apid == 0xffffu || s1_owner != 0u) {
++		IOLog("SWEET GPU: [d14a] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
++		    (unsigned)s1_apid, (unsigned)s1_owner);
++		goto done;
++	}
++	if (!step2_power_and_clocks(opp, target_mv, use_gpll0 != 0u) || max_step < 3u) {
++		if (max_step < 3u) {
++			IOLog("SWEET GPU: [d14a] stopped after step 2\n");
++		}
++		goto done;
++	}
++	if (!step3_smmu_and_buffers(&fw, smmu_impl != 0u) || max_step < 4u) {
++		if (max_step < 4u) {
++			IOLog("SWEET GPU: [d14a] stopped after step 3\n");
++		}
++		goto done;
++	}
++	if (!step4_zap_auth(&fw, boot_resume != 0u) || max_step < 5u) {
++		if (max_step < 5u) {
++			IOLog("SWEET GPU: [d14a] stopped after step 4\n");
++		}
++		goto done;
++	}
++	if (step5_cp_start_and_smoke()) {
++		g_ready = true;
++	}
++
++done:
++	watch_stop();
++	fw_cache_free(&fw);
++}
++
++/* ---------------------------------------------------------------- public C API (Stage 9A/9B) */
++
++void
++poplar_adreno_init(void)
++{
++	if (g_started) {
++		return;
++	}
++	g_started = true;
++	uint32_t on = 1u;
++	(void)PE_parse_boot_argn("poplargpu", &on, sizeof(on));
++	if (on == 0u) {
++		IOLog("SWEET GPU: [d14a] disabled by poplargpu=0\n");
++		return;
++	}
++	thread_t th = NULL;
++	if (kernel_thread_start(poplar_adreno_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++bool
++poplar_gpu_ready(void)
++{
++	return g_ready;
++}
++
++bool
++poplar_gpu_parameter(uint32_t which, uint64_t *value)
++{
++	if (value == NULL) {
++		return false;
++	}
++	switch (which) {
++	case 0x01u: *value = POPLAR_GPU_ID; return true;                    /* MSM_PARAM_GPU_ID */
++	case 0x02u: *value = POPLAR_GMEM_SIZE; return true;                 /* MSM_PARAM_GMEM_SIZE */
++	case 0x03u: *value = POPLAR_CHIP_ID; return true;                   /* MSM_PARAM_CHIP_ID */
++	case 0x04u: *value = (uint64_t)g_active_mhz * 1000000ull; return true; /* MSM_PARAM_MAX_FREQ */
++	case 0x05u:                                                         /* MSM_PARAM_TIMESTAMP */
++		*value = (g_ready && g_gpu != NULL) ?
++		    ((uint64_t)gpu_rd(0x4d3u) << 32 | (uint64_t)gpu_rd(0x4d2u)) : 0ull;
++		return true;
++	case 0x06u: *value = POPLAR_GMEM_BASE; return true;                 /* MSM_PARAM_GMEM_BASE */
++	case 0x07u: *value = 1u; return true;                               /* MSM_PARAM_PRIORITIES */
++	case 0x08u: case 0x09u: case 0x0au: case 0x11u:
++		*value = 0u;
++		return true;
++	case 0x10u: *value = POPLAR_HIGHEST_BANK_BIT; return true;          /* MSM_PARAM_HIGHEST_BANK_BIT */
++	default:
++		return false;
++	}
++}
++
++bool
++poplar_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++{
++	return mmu_map_page(address, phys, read_only);
++}
++
++void
++poplar_gpu_mapped(void)
++{
++	if (g_pt_dirty) {
++		g_pt_dirty = false;
++		smmu_tlb_flush();
++	}
++}
++
++void
++poplar_gpu_unmap(uint64_t address, uint64_t size)
++{
++	for (uint64_t off = 0; off < size; off += 4096u) {
++		uint64_t *t = pt_l3_for(address + off, false);
++		if (t != NULL) {
++			t[((address + off) >> 12) & 511u] = 0ull;
++		}
++	}
++	smmu_tlb_flush();
++}
++
++void
++poplar_gpu_to_memory(void *start, uint64_t size)
++{
++	if (start != NULL && size != 0u) {
++		sweet_dcache_clean((vm_offset_t)start, (unsigned)size);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++bool
++poplar_gpu_done(uint32_t fence)
++{
++	if (g_scratch.va == NULL) {
++		return false;
++	}
++	volatile uint32_t *fence_p = (volatile uint32_t *)(g_scratch.va + SCRATCH_FENCE_OFF);
++	return (int32_t)(*fence_p - fence) >= 0;
++}
++
++uint32_t
++poplar_gpu_last(void)
++{
++	return g_seqno;
++}
++
++uint32_t
++poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
++{
++	if (!g_ready || g_hw_lock == NULL) {
++		return 0u;
++	}
++	uint32_t need = 4u * count + 5u;
++	IOLockLock(g_hw_lock);
++	if (ring_free_dwords() < need) {
++		IOLockUnlock(g_hw_lock);
++		return 0u;
++	}
++	for (uint32_t i = 0; i < count; ++i) {
++		ring_emit(pkt7(CP_INDIRECT_BUFFER_PFE, 3u));
++		ring_emit((uint32_t)addresses[i]);
++		ring_emit((uint32_t)(addresses[i] >> 32));
++		ring_emit(words[i]);
++	}
++	uint32_t seq = ++g_seqno;
++	if (seq == 0u) {
++		seq = ++g_seqno;
++	}
++	uint64_t fence_iova = g_scratch.iova + SCRATCH_FENCE_OFF;
++	ring_emit(pkt7(CP_EVENT_WRITE, 4u));
++	ring_emit(CACHE_FLUSH_TS);
++	ring_emit((uint32_t)fence_iova);
++	ring_emit((uint32_t)(fence_iova >> 32));
++	ring_emit(seq);
++	ring_kick();
++	IOLockUnlock(g_hw_lock);
++	return seq;
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0b969dd..19aba02 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -125,6 +125,16 @@ public:
+ 	void present(const uint8_t *rec);
+ };
+ 
++/*
++ * Empty IOAcceleratorES stops QuartzCore CAMetalContextCreate from polling
++ * IOServiceMatching("IOAcceleratorES") 300 x 100 ms (30 s) at backboardd start.
++ * Without MetalPluginName/MetalPluginClassName, MTLRegisterDevices skips it.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+@@ -204,6 +214,17 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	uint32_t accelOn = 1;
++	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
++	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
++	if (accel != NULL && accel->init()) {
++		accel->setName("sgx");
++		if (accel->attach(this)) {
++			accel->registerService();
++			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++		}
++	}
++	OSSafeReleaseNULL(accel);
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (scale=%d)\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fScale);
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index e8f0ecd..dd8ab6c 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitc
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/PoplarAdreno.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PoplarWLAN.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..655b9cc 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -382,6 +382,57 @@ platform_cache_flush_wimg(
+ 
+ #else   /* __ARM_COHERENT_IO__ */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * poplar/sweet: Apple SoCs keep DMA coherent with CPU caches so these are
++ * no-ops upstream. Qualcomm MDP, UFS, and Adreno GPU/SMMU read DRAM behind
++ * CPU caches: clean (dc cvac) or clean+invalidate (dc civac) to PoC.
++ */
++static void
++sweet_dcache_op(vm_offset_t addr, unsigned length, boolean_t phys, bool invalidate)
++{
++	uint64_t ctr;
++	vm_offset_t line, end;
++
++	if (length == 0) {
++		__builtin_arm_dsb(DSB_SY);
++		return;
++	}
++	if (phys) {
++		addr = phystokv((pmap_paddr_t)addr);
++	}
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++	line = 4UL << ((ctr >> 16) & 0xf);
++	end = addr + length;
++	__builtin_arm_dsb(DSB_SY);
++	for (vm_offset_t va = addr & ~(line - 1); va < end; va += line) {
++		if (invalidate) {
++			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
++		} else {
++			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++flush_dcache(
++	vm_offset_t addr,
++	unsigned length,
++	boolean_t phys)
++{
++	sweet_dcache_op(addr, length, phys, true);
++}
++
++void
++clean_dcache(
++	vm_offset_t addr,
++	unsigned length,
++	boolean_t phys)
++{
++	sweet_dcache_op(addr, length, phys, false);
++}
++#else
+ void
+ flush_dcache(
+ 	__unused vm_offset_t addr,
+@@ -399,6 +450,7 @@ clean_dcache(
+ {
+ 	__builtin_arm_dsb(DSB_SY);
+ }
++#endif
+ 
+ void
+ flush_dcache_syscall(
+@@ -491,3 +543,20 @@ platform_cache_flush_wimg(
+ }
+ 
+ #endif  /* __ARM_COHERENT_IO__ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++
++void
++sweet_dcache_clean(vm_offset_t addr, unsigned length)
++{
++	clean_dcache(addr, length, FALSE);
++}
++
++void
++sweet_dcache_flush(vm_offset_t addr, unsigned length)
++{
++	flush_dcache(addr, length, FALSE);
++}
++#endif

@@ -61,6 +61,48 @@
  }
  
  /* For internal use only, does not check FD_BO_NOMAP: */
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -311,16 +311,26 @@
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
++#ifdef __APPLE__
++   if (fd_submit->nr_bos > 96)
++      return false;
++
++   /* Keep merged nr_cmds strictly within PoplarGPU's GPU_SUBMIT_CMDS (128): */
++   if (submit->pipe->dev->deferred_cmds +
++       fd_ringbuffer_cmd_count(submit->primary) > 64)
++      return false;
++#else
+    if (fd_submit->nr_bos > 30)
+       return false;
+ 
+    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
+     * cmds before we exceed the size of the ringbuffer, which results in
+     * deadlock writing into the RB (ie. kernel doesn't finish writing into
+     * the RB so it doesn't kick the GPU to start consuming from the RB)
+     */
+    if (submit->pipe->dev->deferred_cmds > 128)
+       return false;
++#endif
+ 
+    return true;
+ }
+@@ -366,8 +376,12 @@
+    /* The rule about skipping submit merging with shared buffers is only
+     * needed for implicit-sync.
+     */
+    if (pipe->no_implicit_sync)
+       has_shared = false;
++#ifdef __APPLE__
++   /* Darwin/Poplar uses explicit frame_end() sync flush, not Linux dma_resv: */
++   has_shared = false;
++#endif
+ 
+    assert(fd_fence_before(pipe->last_enqueue_fence, submit->fence));
+    pipe->last_enqueue_fence = submit->fence;
 --- a/src/freedreno/drm/meson.build
 +++ b/src/freedreno/drm/meson.build
 @@ -45,6 +45,9 @@
@@ -160,23 +202,27 @@
  
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -138,9 +138,17 @@
+@@ -138,9 +138,20 @@
  fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 +   unsigned gmem_reason = batch->gmem_reason;
++   unsigned max_draws = 5;
 +
 +   /* Darwin on poplar (a5xx+): CCU handles blending in sysmem/bypass mode;
-+    * avoid full-FBO mem2gmem + gmem2mem passes on <=5-draw uncleared 2D
-+    * blended batches (CoreAnimation glCopyTexSubImage2D icon label shadows).
++    * avoid full-FBO mem2gmem + gmem2mem passes on uncleared <=64-draw 2D
++    * sub-batches between CoreAnimation glCopyTexSubImage2D splits.
 +    */
-+   if (batch->ctx->screen->gen >= 5)
++   if (batch->ctx->screen->gen >= 5) {
 +      gmem_reason &= ~FD_GMEM_BLEND_ENABLED;
++      max_draws = 64;
++   }
  
     /* Fallback logic if we have no historical data about the rendertarget: */
 -   if (batch->cleared || batch->gmem_reason ||
+-       (batch->num_draws > 5) || (pfb->samples > 1)) {
 +   if (batch->cleared || gmem_reason ||
-        (batch->num_draws > 5) || (pfb->samples > 1)) {
++       (batch->num_draws > max_draws) || (pfb->samples > 1)) {
        return false;
     }
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h

@@ -343,6 +343,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  * Boot-arg glblit=0: the surface's memory, as before.
  */
 static int blit_targets = 1;
+static int target_rgba = 1;             /* boot-arg gltarget_bgra=1: 0 (keep GL_RGBA so a5xx 2D BLIT2D handles glCopyTexSubImage2D) */
 /*
  * A frame that is handed to the display must have been drawn. The display's driver waits for
  * the GPU itself before it puts a surface on the panel, on a thread of its own, and says so in
@@ -823,7 +824,8 @@ static void
 mirror_to_target(struct eagl *e, struct image *image)
 {
 	GLint had_width = 0, had_height = 0, had_format = 0;
-	GLint want_format = (GLint)internal_format(image->internal, image->format);
+	GLenum tex_format = target_rgba ? GL_RGBA : image->format;
+	GLint want_format = (GLint)(target_rgba ? GL_RGBA : internal_format(image->internal, image->format));
 	GLint read = 0, draw = 0;
 	GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
 
@@ -832,7 +834,7 @@ mirror_to_target(struct eagl *e, struct image *image)
 	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &had_format);
 	if (had_width != image->width || had_height != image->height || had_format != want_format) {
 		glTexImage2D(image->to, 0, want_format, image->width, image->height, 0,
-		    image->format, image->type, NULL);
+		    tex_format, image->type, NULL);
 	}
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -892,6 +894,8 @@ target_to_surface(struct eagl *e, struct image *image)
 		}
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		if (scissored) {
 			glEnable(GL_SCISSOR_TEST);
 		}
@@ -3800,6 +3804,7 @@ install(void)
 		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
+		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;

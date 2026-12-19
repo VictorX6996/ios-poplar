@@ -161,6 +161,8 @@ jobs:
           grep -q 'int resume_endpoint = 0;' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           test -f xnu/bsd/dev/sweet_cpufreq.c
           grep -q '\[d13c\]' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q 'sweet_cpufreq_frame_boost' xnu/bsd/dev/sweet_cpufreq.c
+          grep -q 'CPUFREQ_TARGET_BUSY_PCT' xnu/bsd/dev/sweet_cpufreq.c
           grep -q '0x17816000' xnu/bsd/dev/sweet_cpufreq.c
           grep -q '0x179d0000' xnu/bsd/dev/sweet_cpufreq.c
           grep -q '0x010ab000' xnu/bsd/dev/sweet_cpufreq.c
@@ -172,8 +174,10 @@ jobs:
           grep -q 'sweet_cpufreq_touch_boost' xnu/bsd/dev/sweet_poplar_touch.c
           grep -q 'sweet_dcache_clean' xnu/osfmk/arm/caches.c
           grep -q 'IOAcceleratorES' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'AppleMobileFileIntegrity' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'wakeAtTime' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14d\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14e\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'want_mhz = 596u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x01fcf000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'delay_ms = 1500u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
@@ -184,7 +188,8 @@ jobs:
           grep -q '0x00038011u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'PoplarGPUStart' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           test -f xnu/iokit/Kernel/arm/PoplarGPU.cpp
-          grep -q '\[d14d\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[d14e\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q 'MSM_SUBMIT_BO_WRITE) != 0u' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q 'poplar_gpu_last(), patience' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'PoplarGPUUserClient' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q 'ml_io_map(' xnu/iokit/Kernel/arm/PoplarGPU.cpp
@@ -196,12 +201,19 @@ jobs:
           grep -q 'presenterMain' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'hz = 60' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'SWEET_AMFI_CHECK_DYLD_POLICY' xnu/bsd/kern/sweet_amfi.c
+          grep -q 'developer_mode_status' xnu/bsd/kern/sweet_amfi.c
+          grep -q 'SWEET_AMFI_QUERY_BOOTARG_STATE' xnu/bsd/kern/sweet_amfi.c
+          grep -q 'SANDBOX_SYSCALL_CONTAINER_PATH' xnu/bsd/kern/sweet_amfi.c
+          grep -q 'SANDBOX_SYSCALL_EXTENSION_ISSUE' xnu/bsd/kern/sweet_amfi.c
           test -f xnu/bsd/kern/sweet_stage.c
           grep -q 'PoplarStage' xnu/bsd/kern/sweet_stage.c
           grep -q 'vnode_vfsisrdonly(rootvnode)' xnu/bsd/kern/sweet_stage.c
+          grep -q 'poplar_stage_apps' xnu/bsd/kern/sweet_stage.c
           grep -q 'sweet_stage_unpack' xnu/bsd/vfs/vfs_syscalls.c
+          grep -q 'sweet_kern_rename' xnu/bsd/vfs/vfs_syscalls.c
           ! grep -q 'exec_inject_name_matches' xnu/bsd/kern/kern_exec.c
           grep -q 'containermanager,containermanagerd,gl_test' xnu/bsd/dev/mem.c
+          grep -q 'PosterBoard' xnu/bsd/dev/mem.c
           grep -q 'poplar_inject' xnu/bsd/kern/kern_exec.c
           grep -q 'accelOn = 0' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'glOn' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp

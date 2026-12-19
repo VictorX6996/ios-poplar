@@ -1,8 +1,10 @@
 /*
- * libpoplar-inject.dylib: injected into backboardd and containermanagerd on
+ * libpoplar-inject.dylib: injected into backboardd, containermanagerd, and PosterBoard on
  * Sony Xperia XZ1 (poplar / MSM8998 / Adreno 540, iOS 16.7.16 20H392 arm64).
  *
  * - containermanagerd: disables persona checks (+[MCMUserIdentityCache personasAreSupported]).
+ * - PosterBoard: redirects Metal-only MercuryPoster hero wallpaper to CollectionsPoster
+ *   with the device default wallpaper when matching selectors are present.
  * - backboardd: waits for PoplarGPU (or RedwoodGPU), optionally launches /poplar/bin/gl_test
  *   once per boot when poplar_gltest=1 is in kern.bootargs, keeps AppleSoftwareRenderer when
  *   gl=0 is in kern.bootargs, and otherwise loads /poplar/lib/libpoplar-gl.dylib and hooks
@@ -15,6 +17,7 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
@@ -237,6 +240,203 @@ container_manager_fixes(void)
 	fprintf(stderr, "poplar-inject: containermanagerd: personas disabled\n");
 }
 
+/*
+ * PosterBoard MercuryPoster -> CollectionsPoster safeguard (pure ObjC runtime,
+ * zero hardcoded shared-cache addresses; safe no-op if selectors differ).
+ */
+#define POSTER_MERCURY      CFSTR("com.apple.MercuryPoster")
+#define POSTER_COLLECTIONS  CFSTR("com.apple.WallpaperKit.CollectionsPoster")
+
+typedef id (*poster_initial_fn)(id, SEL, id, id);
+typedef id (*poster_incoming_fn)(id, SEL, id, id, id);
+typedef id (*poster_coord_fn)(id, SEL, id, id *);
+typedef id (*poster_desc_fn)(id, SEL, id);
+typedef id (*poster_create_desc_fn)(id, SEL, id, id, id *);
+
+static poster_initial_fn poster_orig_initial;
+static poster_incoming_fn poster_orig_incoming;
+static poster_coord_fn poster_orig_coord;
+static poster_desc_fn poster_orig_static_desc;
+static poster_desc_fn poster_orig_dynamic_desc;
+static poster_create_desc_fn poster_orig_create_desc;
+
+static bool poster_setting_up;
+static bool poster_replacing;
+static id poster_mercury_desc;
+static id poster_default_wp;
+
+static bool
+poster_same(id object, CFTypeRef value)
+{
+	return object != nil && value != NULL && CFEqual((CFTypeRef)object, value);
+}
+
+static id
+poster_send0(id receiver, const char *selector)
+{
+	SEL sel = sel_registerName(selector);
+
+	if (receiver == nil || !class_respondsToSelector(object_getClass(receiver), sel)) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(receiver, sel);
+}
+
+static id
+poster_initial_hook(id self, SEL selector, id provider, id role)
+{
+	id result;
+
+	poster_setting_up = true;
+	result = poster_orig_initial(self, selector, provider, role);
+	poster_setting_up = false;
+	poster_replacing = false;
+	return result;
+}
+
+static id
+poster_coord_hook(id self, SEL selector, id extension, id *error)
+{
+	if (poster_setting_up && poster_same(extension, POSTER_MERCURY)) {
+		id bridge = poster_send0((id)objc_getClass("PBFWallpaperKitBridge"), "defaultBridge");
+		id wallpaper = bridge != nil ? poster_send0(bridge, "defaultWallpaperIdentifier") : nil;
+
+		if (wallpaper != nil) {
+			if (poster_default_wp == nil) {
+				poster_default_wp = (id)CFRetain((CFTypeRef)wallpaper);
+			}
+			poster_replacing = true;
+			extension = (id)POSTER_COLLECTIONS;
+			fprintf(stderr, "poplar-inject: PosterBoard: switching MercuryPoster to CollectionsPoster\n");
+		} else {
+			fprintf(stderr, "poplar-inject: PosterBoard: no default wallpaper identifier; leaving MercuryPoster\n");
+		}
+	}
+	return poster_orig_coord(self, selector, extension, error);
+}
+
+static id
+poster_replace_desc(id descriptor)
+{
+	if (!poster_replacing || descriptor == nil || poster_same(descriptor, (CFTypeRef)poster_default_wp)) {
+		return descriptor;
+	}
+	if (poster_mercury_desc == nil) {
+		poster_mercury_desc = (id)CFRetain((CFTypeRef)descriptor);
+	}
+	return poster_same(descriptor, (CFTypeRef)poster_mercury_desc) ? poster_default_wp : descriptor;
+}
+
+static id
+poster_static_desc_hook(id self, SEL selector, id descriptor)
+{
+	return poster_orig_static_desc(self, selector, poster_replace_desc(descriptor));
+}
+
+static id
+poster_dynamic_desc_hook(id self, SEL selector, id descriptor)
+{
+	return poster_orig_dynamic_desc(self, selector, poster_replace_desc(descriptor));
+}
+
+static id
+poster_create_desc_hook(id self, SEL selector, id descriptor, id role, id *error)
+{
+	return poster_orig_create_desc(self, selector, poster_replace_desc(descriptor), role, error);
+}
+
+static id
+poster_incoming_hook(id self, SEL selector, id role, id template_path, id user_info)
+{
+	CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT,
+	    "PBFWallpaperKitBridgeWallpaperRepresentingIdentifierUserInfoKey");
+
+	if (poster_mercury_desc != nil && poster_default_wp != nil &&
+	    key != NULL && *key != NULL && user_info != nil &&
+	    CFGetTypeID((CFTypeRef)user_info) == CFDictionaryGetTypeID() &&
+	    poster_same((id)CFDictionaryGetValue((CFDictionaryRef)user_info, *key),
+	        (CFTypeRef)poster_mercury_desc)) {
+		CFMutableDictionaryRef info = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)user_info);
+		id result;
+
+		CFDictionarySetValue(info, *key, (CFTypeRef)poster_default_wp);
+		result = poster_orig_incoming(self, selector, role, template_path, (id)info);
+		CFRelease(info);
+		return result;
+	}
+	return poster_orig_incoming(self, selector, role, template_path, user_info);
+}
+
+static bool
+poster_types_of(Method m, char *out, size_t size)
+{
+	const char *t = m != NULL ? method_getTypeEncoding(m) : NULL;
+	size_t n = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (; *t != '\0' && n + 1 < size; t++) {
+		if ((*t < '0' || *t > '9') && strchr("rnNoORV", *t) == NULL) {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static Method
+poster_method_of(const char *class_name, bool class_method, const char *selector, const char *types)
+{
+	Class cls = objc_getClass(class_name);
+	SEL sel = sel_registerName(selector);
+	Method m = cls == NULL ? NULL :
+	    (class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel));
+	char found[48] = "?";
+
+	if (!poster_types_of(m, found, sizeof(found)) || strcmp(found, types) != 0) {
+		fprintf(stderr, "poplar-inject: PosterBoard: %c[%s %s] is %s, not %s\n",
+		    class_method ? '+' : '-', class_name, selector, found, types);
+		return NULL;
+	}
+	return m;
+}
+
+static void
+posterboard_fixes(const char *args)
+{
+	if (bootarg_has(args, "metal=1") && !bootarg_has(args, "poster_collections=1")) {
+		fprintf(stderr, "poplar-inject: PosterBoard: metal=1 set, leaving initial poster alone\n");
+		return;
+	}
+
+	Method initial = poster_method_of("PBFInitialPosterHelper", true,
+	    "initialPosterConfigurationsWithModelCoordinatorProvider:role:", "@@:@@");
+	Method incoming = poster_method_of("PBFInitialPosterHelper", true,
+	    "incomingPosterConfigurationForRole:templatePath:userInfo:", "@@:@@@");
+	Method coord = poster_method_of("PBFPosterExtensionDataStore", false,
+	    "pbf_posterExtensionStoreCoordinatorForProviderIdentifier:error:", "@@:@^@");
+	Method static_d = poster_method_of("PBFPosterExtensionStoreCoordinator", false,
+	    "staticDescriptorStoreCoordinatorForIdentifier:", "@@:@");
+	Method dynamic_d = poster_method_of("PBFPosterExtensionStoreCoordinator", false,
+	    "dynamicDescriptorStoreCoordinatorForIdentifier:", "@@:@");
+	Method create_d = poster_method_of("PBFPosterExtensionStoreCoordinator", false,
+	    "createDynamicDescriptorStoreCoordinatorForIdentifier:role:error:", "@@:@@^@");
+
+	if (initial == NULL || incoming == NULL || coord == NULL ||
+	    static_d == NULL || dynamic_d == NULL || create_d == NULL) {
+		fprintf(stderr, "poplar-inject: PosterBoard: selectors differ on this iOS build, left alone\n");
+		return;
+	}
+	poster_orig_initial = (poster_initial_fn)method_setImplementation(initial, (IMP)poster_initial_hook);
+	poster_orig_incoming = (poster_incoming_fn)method_setImplementation(incoming, (IMP)poster_incoming_hook);
+	poster_orig_coord = (poster_coord_fn)method_setImplementation(coord, (IMP)poster_coord_hook);
+	poster_orig_static_desc = (poster_desc_fn)method_setImplementation(static_d, (IMP)poster_static_desc_hook);
+	poster_orig_dynamic_desc = (poster_desc_fn)method_setImplementation(dynamic_d, (IMP)poster_dynamic_desc_hook);
+	poster_orig_create_desc = (poster_create_desc_fn)method_setImplementation(create_d, (IMP)poster_create_desc_hook);
+	fprintf(stderr, "poplar-inject: PosterBoard: [d14e] MercuryPoster -> CollectionsPoster hook armed\n");
+}
+
 static void *
 gltest_thread(void *arg)
 {
@@ -314,8 +514,15 @@ poplar_inject_init(void)
 	io_service_t gpu;
 	void *lib;
 
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+		args[size] = '\0';
+	}
 	if (name != NULL && strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "PosterBoard") == 0) {
+		posterboard_fixes(args);
 		return;
 	}
 	if (name == NULL || strcmp(name, "backboardd") != 0) {
@@ -330,9 +537,6 @@ poplar_inject_init(void)
 	}
 	IOObjectRelease(gpu);
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
-		args[size] = '\0';
-	}
 	if (bootarg_has(args, "poplar_gltest=1")) {
 		maybe_run_gltest();
 	}
@@ -353,6 +557,6 @@ poplar_inject_init(void)
 		return;
 	}
 	quartz_core_gles_fixes(lib);
-	fprintf(stderr, "poplar-inject: [d14c] handlers set, %s loaded\n", POPLAR_GL);
-	syslog(LOG_NOTICE, "poplar-inject: [d14c] %s loaded", POPLAR_GL);
+	fprintf(stderr, "poplar-inject: [d14e] handlers set, %s loaded\n", POPLAR_GL);
+	syslog(LOG_NOTICE, "poplar-inject: [d14e] %s loaded", POPLAR_GL);
 }

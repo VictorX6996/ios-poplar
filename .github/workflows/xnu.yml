@@ -173,20 +173,26 @@ jobs:
           grep -q 'sweet_dcache_clean' xnu/osfmk/arm/caches.c
           grep -q 'IOAcceleratorES' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14b\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14c\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q 'delay_ms = 1500u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q 'spin < 20000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x0800020cu' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0xfffffffeu' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'exact_mmio_wr32' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x00038011u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'PoplarGPUStart' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           test -f xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[d14c\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'PoplarGPUUserClient' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q 'ml_io_map(' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q '0x00100000' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'kSweetSurfaceSetBulkAttachments' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'SWEET_AMFI_CHECK_DYLD_POLICY' xnu/bsd/kern/sweet_amfi.c
+          test -f xnu/bsd/kern/sweet_stage.c
+          grep -q 'PoplarStage' xnu/bsd/kern/sweet_stage.c
           grep -q 'poplar_inject' xnu/bsd/kern/kern_exec.c
           grep -q 'accelOn = 0' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'glOn' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'poplar_rpm_ldoa_hpm' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           grep -q '0x100u' xnu/bsd/dev/poplar_gic.c
           grep -q 'ml_io_map_unmappable' xnu/iokit/Kernel/arm/PoplarAdreno.cpp

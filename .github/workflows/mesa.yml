@@ -1,0 +1,79 @@
+name: mesa
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub hosted runner label (macos-15 or macos-15-intel)"
+        default: "macos-15"
+  push:
+    branches: [main]
+    paths:
+      - "userland/**"
+      - ".github/workflows/mesa.yml"
+
+concurrency:
+  group: mesa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MESA_CACHE_DIR: ${{ github.workspace }}/.mesa-cache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache-mesa
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew install ninja bison flex pkg-config xz ccache
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Restore Mesa source tarball cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.mesa-cache
+          key: mesa-tarball-25.0.7
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache-mesa
+          key: ccache-mesa-25.0.7-${{ hashFiles('userland/**', '.github/workflows/mesa.yml') }}
+          restore-keys: |
+            ccache-mesa-25.0.7-
+
+      - name: Build Stage 9C Mesa freedreno userland
+        run: |
+          ccache -z || true
+          bash userland/build.sh
+          ccache -s || true
+          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libOSMesa.8.dylib'
+          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libpoplar-gl.dylib'
+          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libpoplar-inject.dylib'
+          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/bin/gl_test'
+
+      - name: Upload poplar-mesa-ios artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poplar-mesa-ios
+          path: |
+            userland/.dist/poplar-stage9c.tar
+            userland/.dist/exported-gl.txt
+            userland/.dist/libOSMesa.8.dylib
+            userland/.dist/libpoplar-gl.dylib
+            userland/.dist/libpoplar-inject.dylib
+            userland/.dist/gl_test
+          retention-days: 30

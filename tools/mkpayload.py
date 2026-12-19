@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack an xnu kernel Mach-O + ADT into the payload the sweet shim boots.
 
-  mkpayload.py KERNEL ADT OUT [--cmdline "..."] [--ramdisk IMAGE]
+  mkpayload.py KERNEL ADT OUT [--cmdline "..."] [--ramdisk IMAGE] [--stage FILE.tar]
 
 The kernel is linked as a PIE with LC_DYLD_CHAINED_FIXUPS. Nobody else
 (no kmutil, no iBoot) resolves those for us, and xnu only rebases static
@@ -122,14 +122,19 @@ def decode(raw, fmt, image_base):
     raise ValueError(f'unsupported chained pointer format {fmt}')
 
 
-def add_ramdisk_to_adt(adt_blob, phys, size):
-    """Return the ADT with /chosen/memory-map RAMDisk = <phys, size> (two uintptr_t)."""
+def add_mmap_entry_to_adt(adt_blob, prop_name, phys, size):
+    """Return the ADT with /chosen/memory-map <prop_name> = <phys, size> (two uintptr_t)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     mmap = next(c for c in chosen.children if c.name == 'memory-map')
-    assert mmap.prop('RAMDisk') is None, 'ADT already has a RAMDisk'
-    mmap.props.append(('RAMDisk', 0, struct.pack('<2Q', phys, size)))
+    assert mmap.prop(prop_name) is None, f'ADT already has {prop_name}'
+    mmap.props.append((prop_name, 0, struct.pack('<2Q', phys, size)))
     return adt.serialize(root)
+
+
+def add_ramdisk_to_adt(adt_blob, phys, size):
+    """Return the ADT with /chosen/memory-map RAMDisk = <phys, size> (two uintptr_t)."""
+    return add_mmap_entry_to_adt(adt_blob, 'RAMDisk', phys, size)
 
 
 def adt_dram(adt_blob):
@@ -140,7 +145,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, stage_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -167,6 +172,16 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
         pieces.append((rd_va, rd_size, image))
         adt_blob = add_ramdisk_to_adt(adt_blob, rd_pa, rd_size)
         ramdisk = (hex(rd_pa), hex(rd_size))
+    stage = None
+    if stage_path:
+        image = open(stage_path, 'rb').read()
+        st_size = (len(image) + PAGE - 1) & ~(PAGE - 1)
+        st_va = kernel_end
+        kernel_end = st_va + st_size
+        st_pa = st_va - virt_base + PHYS_BASE
+        pieces.append((st_va, st_size, image))
+        adt_blob = add_mmap_entry_to_adt(adt_blob, 'PoplarStage', st_pa, len(image))
+        stage = (hex(st_pa), hex(len(image)))
 
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
@@ -188,7 +203,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, stage=stage, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -198,9 +213,12 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--stage', help='ustar archive staged via /chosen/memory-map/PoplarStage')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.stage)
     open(a.out, 'wb').write(blob)
+    if a.stage and info['stage']:
+        print(f"stage:    {info['stage'][0]} .. +{info['stage'][1]} ({a.stage})")
     for k, v in info.items():
         if k != 'segs':
             print(f'{k}: {v}')

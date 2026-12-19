@@ -1,0 +1,1255 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 45d88f9..827518b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -398,6 +398,7 @@ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
+ bsd/kern/sweet_amfi.c			standard
++bsd/kern/sweet_stage.c			standard
+ 
+ # Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
+ bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..cb38d9c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1002,6 +1002,13 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern void sweet_stage_unpack(void);
++		sweet_stage_unpack();
++	}
++#endif
++
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+ 	if (bsdmgroot_bootable()) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a5c3afc..22d2826 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2631,24 +2631,22 @@ done:
+ static TUNABLE(uint32_t, exec_applog, "applog", 0);
+ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+ 
++static bool exec_inject_name_matches(const char *name, size_t namelen);
++
+ static bool
+-exec_applog_oslog(struct image_params *imgp)
++exec_applog_name_matches(const char *name, size_t namelen)
+ {
+-	const char *name, *p = exec_applog_name;
++	const char *p = exec_applog_name;
+ 
+-	if (exec_applog >= 2) {
+-		return true;
+-	}
+-	if (*p == 0 || imgp->ip_ndp == NULL) {
++	if (*p == 0 || name == NULL || namelen == 0) {
+ 		return false;
+ 	}
+-	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+ 	while (*p != 0) {
+ 		const char *word = p;
+ 		while (*p != 0 && *p != ',') {
+ 			p++;
+ 		}
+-		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen &&
++		if (p != word && (size_t)(p - word) <= namelen &&
+ 		    strncmp(word, name, (size_t)(p - word)) == 0) {
+ 			return true;
+ 		}
+@@ -2659,11 +2657,44 @@ exec_applog_oslog(struct image_params *imgp)
+ 	return false;
+ }
+ 
++static bool
++exec_applog_oslog(struct image_params *imgp)
++{
++	if (exec_applog >= 2) {
++		return true;
++	}
++	if (imgp->ip_ndp == NULL) {
++		return false;
++	}
++	return exec_applog_name_matches(imgp->ip_ndp->ni_cnd.cn_nameptr,
++	    (size_t)imgp->ip_ndp->ni_cnd.cn_namelen);
++}
++
+ static const char *
+-exec_applog_path(int fd, const char *path)
++exec_applog_path(struct image_params *imgp, int fd, const char *path)
+ {
+-	if (exec_applog && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
+-		return "/dev/console";
++	if ((fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
++		if (exec_applog) {
++			return "/dev/console";
++		}
++		if (imgp != NULL && imgp->ip_user_fname != USER_ADDR_NULL &&
++		    UIO_SEG_IS_USER_SPACE(imgp->ip_seg)) {
++			char fname[256];
++			size_t done = 0;
++			if (copyinstr(imgp->ip_user_fname, fname, sizeof(fname), &done) == 0 && done > 1) {
++				const char *base = fname;
++				for (const char *c = fname; *c != 0; c++) {
++					if (*c == '/') {
++						base = c + 1;
++					}
++				}
++				size_t blen = strlen(base);
++				if (exec_applog_name_matches(base, blen) ||
++				    exec_inject_name_matches(base, blen)) {
++					return "/dev/console";
++				}
++			}
++		}
+ 	}
+ 	return path;
+ }
+@@ -2739,7 +2770,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
+-			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
++			    CAST_USER_ADDR_T(exec_applog_path(imgp, psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
+ 			    imgp->ip_vfs_context);
+ #else
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
+@@ -5634,13 +5665,9 @@ static int exec_inject_loaded;
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
+     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+ 
+-static bool
+-exec_inject_env(struct image_params *imgp, char *env, size_t size)
++static void
++exec_inject_init(void)
+ {
+-	const char *name, *p;
+-	size_t namelen, used;
+-	bool any = false;
+-
+ 	if (!exec_inject_loaded) {
+ 		char arg[sizeof(exec_inject_conf)];
+ 		if (exec_inject_conf[0] == 0 &&
+@@ -5655,6 +5682,52 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}
++}
++
++static bool
++exec_inject_name_matches(const char *name, size_t namelen)
++{
++	const char *p;
++
++	exec_inject_init();
++	p = exec_inject_conf;
++	if (*p == 0 || name == NULL || namelen == 0) {
++		return false;
++	}
++	while (*p != 0) {
++		const char *library;
++		size_t liblen;
++
++		while (*p == ' ' || *p == ';') {
++			p++;
++		}
++		library = p;
++		while (*p != 0 && *p != ' ' && *p != ';') {
++			p++;
++		}
++		liblen = (size_t)(p - library);
++		while (*p == ' ') {
++			const char *word = ++p;
++			while (*p != 0 && *p != ' ' && *p != ';') {
++				p++;
++			}
++			if (liblen != 0 && (size_t)(p - word) == namelen &&
++			    strncmp(word, name, namelen) == 0) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static bool
++exec_inject_env(struct image_params *imgp, char *env, size_t size)
++{
++	const char *name, *p;
++	size_t namelen, used;
++	bool any = false;
++
++	exec_inject_init();
+ 	p = exec_inject_conf;
+ 	if (*p == 0 || imgp->ip_ndp == NULL) {
+ 		return false;
+diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
+new file mode 100644
+index 0000000..ffc2d25
+--- /dev/null
++++ b/bsd/kern/sweet_stage.c
+@@ -0,0 +1,472 @@
++/*
++ * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
++ *
++ * Unpacks an optional ustar archive passed via /chosen/memory-map/PoplarStage
++ * (packed by tools/mkpayload.py --stage poplar-stage9c.tar) onto the mounted
++ * R/W HFS+ root filesystem right after vfs_mountroot() and before launchd starts.
++ * Skips files already on disk with identical size and FNV-1a 64-bit hash unless
++ * poplar_stage_force=1 is in boot-args; poplar_stage=0 disables staging.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/fcntl.h>
++#include <sys/namei.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++
++void sweet_stage_unpack(void);
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#define STAGE_MAX_BYTES         (64ULL << 20)
++#define STAGE_READ_CHUNK        (64u * 1024u)
++#define STAGE_WRITE_CHUNK       (1024u * 1024u)
++#define STAGE_TAR_BLOCK         512u
++#define STAGE_FNV_OFFSET        0xcbf29ce484222325ULL
++#define STAGE_FNV_PRIME         0x100000001b3ULL
++
++struct ustar_hdr {
++	char name[100];
++	char mode[8];
++	char uid[8];
++	char gid[8];
++	char size[12];
++	char mtime[12];
++	char chksum[8];
++	char typeflag;
++	char linkname[100];
++	char magic[6];
++	char version[2];
++	char uname[32];
++	char gname[32];
++	char devmajor[8];
++	char devminor[8];
++	char prefix[155];
++	char pad[12];
++};
++
++static uint64_t
++fnv1a_update(uint64_t h, const uint8_t *buf, size_t len)
++{
++	for (size_t i = 0; i < len; i++) {
++		h ^= (uint64_t)buf[i];
++		h *= STAGE_FNV_PRIME;
++	}
++	return h;
++}
++
++static bool
++tar_block_zero(const uint8_t *blk)
++{
++	for (size_t i = 0; i < STAGE_TAR_BLOCK; i++) {
++		if (blk[i] != 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++tar_parse_octal(const char *s, size_t n, uint64_t *out)
++{
++	uint64_t v = 0;
++	size_t i = 0;
++	bool any = false;
++
++	while (i < n && (s[i] == ' ' || s[i] == '\0')) {
++		i++;
++	}
++	while (i < n && s[i] != '\0' && s[i] != ' ') {
++		if (s[i] < '0' || s[i] > '7') {
++			return false;
++		}
++		v = (v << 3) | (uint64_t)(s[i] - '0');
++		any = true;
++		i++;
++	}
++	*out = v;
++	return any || n > 0;
++}
++
++static bool
++tar_verify_chksum(const uint8_t *blk, const struct ustar_hdr *h)
++{
++	uint64_t want = 0;
++	uint64_t sum = 0;
++
++	if (!tar_parse_octal(h->chksum, sizeof(h->chksum), &want)) {
++		return false;
++	}
++	for (size_t i = 0; i < STAGE_TAR_BLOCK; i++) {
++		if (i >= 148u && i < 156u) {
++			sum += (uint64_t)' ';
++		} else {
++			sum += (uint64_t)blk[i];
++		}
++	}
++	return sum == want;
++}
++
++static bool
++tar_build_poplar_path(const struct ustar_hdr *h, char *out, size_t out_sz)
++{
++	char raw[260];
++	size_t rlen = 0;
++	size_t plen = 0;
++	size_t nlen = 0;
++
++	while (plen < sizeof(h->prefix) && h->prefix[plen] != '\0') {
++		plen++;
++	}
++	while (nlen < sizeof(h->name) && h->name[nlen] != '\0') {
++		nlen++;
++	}
++	if (plen > 0) {
++		if (plen + 1u + nlen >= sizeof(raw)) {
++			return false;
++		}
++		memcpy(raw, h->prefix, plen);
++		raw[plen] = '/';
++		memcpy(raw + plen + 1u, h->name, nlen);
++		rlen = plen + 1u + nlen;
++	} else {
++		if (nlen == 0 || nlen >= sizeof(raw)) {
++			return false;
++		}
++		memcpy(raw, h->name, nlen);
++		rlen = nlen;
++	}
++	raw[rlen] = '\0';
++
++	const char *p = raw;
++	while (p[0] == '.' && p[1] == '/') {
++		p += 2;
++	}
++	while (*p == '/') {
++		return false;
++	}
++	size_t len = strlen(p);
++	while (len > 0 && p[len - 1] == '/') {
++		len--;
++	}
++	if (len == 0 || len + 2u >= out_sz) {
++		return false;
++	}
++	if (!(len == 6u && memcmp(p, "poplar", 6u) == 0) &&
++	    !(len > 7u && memcmp(p, "poplar/", 7u) == 0)) {
++		return false;
++	}
++
++	/* Reject any ".." or empty component. */
++	size_t i = 0;
++	while (i < len) {
++		size_t start = i;
++		while (i < len && p[i] != '/') {
++			i++;
++		}
++		size_t clen = i - start;
++		if (clen == 0 || (clen == 2u && p[start] == '.' && p[start + 1] == '.')) {
++			return false;
++		}
++		if (i < len && p[i] == '/') {
++			i++;
++		}
++	}
++
++	out[0] = '/';
++	memcpy(out + 1, p, len);
++	out[len + 1] = '\0';
++	return true;
++}
++
++static int
++stage_mkdir_one(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err == 0) {
++		bool isdir = vnode_isdir(vp);
++		vnode_put(vp);
++		return isdir ? 0 : ENOTDIR;
++	}
++	if (err != ENOENT) {
++		return err;
++	}
++
++	struct nameidata nd;
++	struct vnode_attr va;
++	bzero(&nd, sizeof(nd));
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, 0755);
++
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	err = namei(&nd);
++	if (err != 0) {
++		return err;
++	}
++	vnode_t dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++	if (vp != NULLVP) {
++		err = vnode_isdir(vp) ? 0 : EEXIST;
++	} else {
++		err = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++	}
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	return err;
++}
++
++static int
++stage_ensure_parents(const char *fullpath, vfs_context_t ctx)
++{
++	char tmp[256];
++	size_t len = strlcpy(tmp, fullpath, sizeof(tmp));
++	if (len >= sizeof(tmp)) {
++		return ENAMETOOLONG;
++	}
++	for (size_t i = 1; i < len; i++) {
++		if (tmp[i] == '/') {
++			tmp[i] = '\0';
++			int err = stage_mkdir_one(tmp, ctx);
++			tmp[i] = '/';
++			if (err != 0) {
++				return err;
++			}
++		}
++	}
++	return 0;
++}
++
++static bool
++stage_file_matches(const char *fullpath, uint64_t fsize, uint64_t want_hash, uint8_t *rbuf, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_open(fullpath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return false;
++	}
++	bool match = false;
++	off_t cur_sz = 0;
++	if (vnode_isreg(vp) && vnode_size(vp, &cur_sz, ctx) == 0 && (uint64_t)cur_sz == fsize) {
++		uint64_t h = STAGE_FNV_OFFSET;
++		uint64_t off = 0;
++		bool ok = true;
++		while (off < fsize) {
++			uint32_t chunk = (fsize - off) > STAGE_READ_CHUNK ? STAGE_READ_CHUNK : (uint32_t)(fsize - off);
++			int resid = 0;
++			int err = vn_rdwr(UIO_READ, vp, (caddr_t)rbuf, (int)chunk, (off_t)off,
++			    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (err != 0 || resid != 0) {
++				ok = false;
++				break;
++			}
++			h = fnv1a_update(h, rbuf, chunk);
++			off += chunk;
++		}
++		match = ok && (h == want_hash);
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return match;
++}
++
++static int
++stage_write_file(const char *fullpath, const uint8_t *data, uint64_t fsize, mode_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_open(fullpath, O_CREAT | FWRITE | O_NOFOLLOW, (int)mode, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	err = vnode_setsize(vp, (off_t)0, 0, ctx);
++	if (err == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode);
++		(void)vnode_setattr(vp, &va, ctx);
++
++		uint64_t off = 0;
++		while (off < fsize) {
++			uint32_t chunk = (fsize - off) > STAGE_WRITE_CHUNK ? STAGE_WRITE_CHUNK : (uint32_t)(fsize - off);
++			int resid = 0;
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)(data + off), (int)chunk, (off_t)off,
++			    UIO_SYSSPACE, IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (err != 0 || resid != 0) {
++				if (err == 0) {
++					err = EIO;
++				}
++				break;
++			}
++			off += chunk;
++		}
++	}
++	if (err == 0) {
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	(void)vnode_close(vp, FWRITE | FWASWRITTEN, ctx);
++	return err;
++}
++
++void
++sweet_stage_unpack(void)
++{
++	uint32_t enable = 1u;
++	uint32_t force = 0u;
++	(void)PE_parse_boot_argn("poplar_stage", &enable, sizeof(enable));
++	(void)PE_parse_boot_argn("poplar_stage_force", &force, sizeof(force));
++	if (enable == 0u) {
++		return;
++	}
++
++	DTEntry mm = NULL;
++	const uint64_t *range = NULL;
++	unsigned int rsize = 0;
++	if (SecureDTLookupEntry(NULL, "chosen/memory-map", &mm) != kSuccess ||
++	    SecureDTGetProperty(mm, "PoplarStage", (void const **)&range, &rsize) != kSuccess ||
++	    range == NULL || rsize != 2u * sizeof(uint64_t)) {
++		return;
++	}
++
++	uint64_t paddr = range[0];
++	uint64_t total_len = range[1];
++	if (paddr == 0 || total_len < STAGE_TAR_BLOCK || total_len > STAGE_MAX_BYTES) {
++		printf("SWEET STAGE: [d14c] invalid PoplarStage range pa=0x%llx len=%llu\n",
++		    (unsigned long long)paddr, (unsigned long long)total_len);
++		return;
++	}
++
++	const uint8_t *base = (const uint8_t *)phystokv((pmap_paddr_t)paddr);
++	if (base == NULL) {
++		printf("SWEET STAGE: [d14c] phystokv(0x%llx) failed\n", (unsigned long long)paddr);
++		return;
++	}
++
++	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
++	if (rbuf == NULL) {
++		printf("SWEET STAGE: [d14c] kalloc_data(%u) failed\n", STAGE_READ_CHUNK);
++		return;
++	}
++
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t wrote = 0;
++	uint32_t skipped = 0;
++	uint32_t errors = 0;
++	uint64_t wrote_bytes = 0;
++	uint64_t pos = 0;
++	int zero_blocks = 0;
++
++	while (pos + STAGE_TAR_BLOCK <= total_len) {
++		const uint8_t *blk = base + pos;
++		if (tar_block_zero(blk)) {
++			zero_blocks++;
++			pos += STAGE_TAR_BLOCK;
++			if (zero_blocks >= 2) {
++				break;
++			}
++			continue;
++		}
++		zero_blocks = 0;
++
++		const struct ustar_hdr *h = (const struct ustar_hdr *)blk;
++		if (!tar_verify_chksum(blk, h)) {
++			printf("SWEET STAGE: [d14c] bad tar checksum at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++
++		uint64_t fsize = 0;
++		uint64_t fmode = 0755u;
++		if (!tar_parse_octal(h->size, sizeof(h->size), &fsize)) {
++			printf("SWEET STAGE: [d14c] bad tar size at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++		(void)tar_parse_octal(h->mode, sizeof(h->mode), &fmode);
++
++		uint64_t data_off = pos + STAGE_TAR_BLOCK;
++		uint64_t padded = (fsize + STAGE_TAR_BLOCK - 1u) & ~((uint64_t)STAGE_TAR_BLOCK - 1u);
++		if (data_off + padded > total_len) {
++			printf("SWEET STAGE: [d14c] truncated tar entry at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++		pos = data_off + padded;
++
++		/* Skip PAX extended headers safely if present. */
++		if (h->typeflag == 'x' || h->typeflag == 'g') {
++			continue;
++		}
++		if (h->typeflag != '5' && h->typeflag != '0' && h->typeflag != '\0') {
++			continue;
++		}
++
++		char fullpath[256];
++		if (!tar_build_poplar_path(h, fullpath, sizeof(fullpath))) {
++			printf("SWEET STAGE: [d14c] rejected unsafe tar path\n");
++			errors++;
++			continue;
++		}
++
++		if (h->typeflag == '5') {
++			int derr = stage_ensure_parents(fullpath, ctx);
++			if (derr == 0) {
++				derr = stage_mkdir_one(fullpath, ctx);
++			}
++			if (derr != 0) {
++				printf("SWEET STAGE: [d14c] mkdir %s failed (%d)\n", fullpath, derr);
++				errors++;
++			}
++			continue;
++		}
++
++		int perr = stage_ensure_parents(fullpath, ctx);
++		if (perr != 0) {
++			printf("SWEET STAGE: [d14c] parent dirs for %s failed (%d)\n", fullpath, perr);
++			errors++;
++			continue;
++		}
++
++		const uint8_t *payload = base + data_off;
++		uint64_t want_hash = fnv1a_update(STAGE_FNV_OFFSET, payload, (size_t)fsize);
++		if (force == 0u && stage_file_matches(fullpath, fsize, want_hash, rbuf, ctx)) {
++			skipped++;
++			continue;
++		}
++
++		mode_t mode = (mode_t)((fmode & 0777u) | 0755u);
++		int werr = stage_write_file(fullpath, payload, fsize, mode, ctx);
++		if (werr != 0) {
++			printf("SWEET STAGE: [d14c] write %s (%llu B) failed (%d)\n",
++			    fullpath, (unsigned long long)fsize, werr);
++			errors++;
++		} else {
++			wrote++;
++			wrote_bytes += fsize;
++		}
++	}
++
++	kfree_data(rbuf, STAGE_READ_CHUNK);
++	printf("SWEET STAGE: [d14c] /poplar ready (wrote=%u skipped=%u errors=%u bytes=%llu)\n",
++	    wrote, skipped, errors, (unsigned long long)wrote_bytes);
++}
++
++#else
++
++void
++sweet_stage_unpack(void)
++{
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+index aa0ce39..0cc7bcb 100644
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -287,7 +287,7 @@ watch_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 		absolutetime_to_nanoseconds(now - since, &ns);
+ 		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && g_watch_told_phys != phys) {
+ 			g_watch_told_phys = phys;
+-			IOLog("SWEET GPU: [d14b] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
++			IOLog("SWEET GPU: [d14c] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
+ 			    name != NULL ? name : "?", phys, ns / NSEC_PER_MSEC);
+ 		}
+ 	}
+@@ -1030,7 +1030,7 @@ smmu_log_fault(const char *tag)
+ 	uint32_t far_lo = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x60u);
+ 	uint32_t far_hi = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x64u);
+ 	uint32_t fsynr0 = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x68u);
+-	IOLog("SWEET GPU: [d14b] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
++	IOLog("SWEET GPU: [d14c] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
+ 	    tag, gfsr, fsr, far_hi, far_lo, fsynr0);
+ }
+ 
+@@ -1142,7 +1142,7 @@ ring_wait_idle(const char *tag, uint32_t ms)
+ 	}
+ 	uint32_t rptr = gpu_rd(0x0806u);
+ 	uint32_t shadow = *(volatile uint32_t *)g_scratch.va;
+-	IOLog("SWEET GPU: [d14b] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
++	IOLog("SWEET GPU: [d14c] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
+ 	    tag, rptr, shadow, want, gpu_rd(0x04f5u), gpu_rd(0x04e1u),
+ 	    gpu_rd(0x0b1au), gpu_rd(0x0b1bu), gpu_rd(0x0b1cu), gpu_rd(0xf400u));
+ 	smmu_log_fault(tag);
+@@ -1217,7 +1217,7 @@ static bool
+ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+     uint16_t *s1_boot_mv_out)
+ {
+-	IOLog("SWEET GPU: [d14b] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
++	IOLog("SWEET GPU: [d14c] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
+ 	(void)sweet_spmi_init();
+ 
+ 	uint16_t s1_apid = 0xffffu;
+@@ -1239,7 +1239,7 @@ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+ 		mv = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+ 	}
+ 	*s1_boot_mv_out = mv;
+-	IOLog("SWEET GPU: [d14b] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
++	IOLog("SWEET GPU: [d14c] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
+ 	    (unsigned)s1_apid, (unsigned)s1_owner, (unsigned)subtype, (unsigned)st1,
+ 	    (unsigned)mv, (unsigned)mode, (unsigned)en, (unsigned)step_ctl);
+ 
+@@ -1250,7 +1250,7 @@ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+ 	g_gpucc = (volatile uint8_t *)ml_io_map_unmappable(GPUCC_PA, GPUCC_SIZE, VM_WIMG_IO);
+ 	if (g_gcc46 == NULL || g_gcc52 == NULL || g_gcc71 == NULL ||
+ 	    g_gcc88 == NULL || g_gpucc == NULL) {
+-		IOLog("SWEET GPU: [d14b] GCC/GPUCC map failed\n");
++		IOLog("SWEET GPU: [d14c] GCC/GPUCC map failed\n");
+ 		return false;
+ 	}
+ 
+@@ -1266,10 +1266,10 @@ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+ 		uint32_t cx_g = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR);
+ 		uint32_t gx_g = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR);
+ 		uint32_t gfx_c = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR);
+-		IOLog("SWEET GPU: [d14b] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
++		IOLog("SWEET GPU: [d14c] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
+ 		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref, pll_m, cx_g, gx_g, gfx_c);
+ 	} else {
+-		IOLog("SWEET GPU: [d14b] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
++		IOLog("SWEET GPU: [d14c] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
+ 		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref);
+ 	}
+ 
+@@ -1281,7 +1281,7 @@ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+ 	bool mdt_ok = zap_ok && parse_zap_mdt(fw->zap_mdt, fw->zap_mdt_sz,
+ 	    &fw->zap_min_a, &fw->zap_max_a, &fw->zap_seg_cnt);
+ 
+-	IOLog("SWEET GPU: [d14b] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
++	IOLog("SWEET GPU: [d14c] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
+ 	    fw->pm4_sz, pm4_ver, fw->pfp_sz, pfp_ver, fw->zap_mdt_sz,
+ 	    mdt_ok ? 1 : 0, fw->zap_seg_cnt, fw->zap_min_a, fw->zap_max_a);
+ 	return pm4_ok && fw->pm4_sz > 4u && pfp_ok && fw->pfp_sz > 4u && mdt_ok;
+@@ -1290,12 +1290,12 @@ step1_audit(struct fw_cache *fw, uint16_t *s1_apid_out, uint8_t *s1_owner_out,
+ static bool
+ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
+ {
+-	IOLog("SWEET GPU: [d14b] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
++	IOLog("SWEET GPU: [d14c] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
+ 	    (unsigned)target_mv, opp->mhz, use_gpll0 ? ",gpll0" : "");
+ 	step_pause();
+ 
+ 	if (sweet_spmi_set_pm8005_s1(target_mv, true) != 0) {
+-		IOLog("SWEET GPU: [d14b] PM8005 S1 enable failed\n");
++		IOLog("SWEET GPU: [d14c] PM8005 S1 enable failed\n");
+ 		return false;
+ 	}
+ 	IODelay(600);
+@@ -1315,7 +1315,7 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	uint16_t actual_mv = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+ 	g_active_mv = actual_mv;
+ 	if (!vreg_ok || en != 0x80u) {
+-		IOLog("SWEET GPU: [d14b] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
++		IOLog("SWEET GPU: [d14c] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
+ 		    (unsigned)st1, (unsigned)actual_mv, (unsigned)en);
+ 		return false;
+ 	}
+@@ -1336,7 +1336,7 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR, GDSC_SW_COLLAPSE, 0);
+ 	IODelay(10);
+ 	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
+-		IOLog("SWEET GPU: [d14b] GPU_CX GDSC timeout (0x%08x)\n",
++		IOLog("SWEET GPU: [d14c] GPU_CX GDSC timeout (0x%08x)\n",
+ 		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR));
+ 		return false;
+ 	}
+@@ -1390,14 +1390,14 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_SW_COLLAPSE, 0);
+ 	IODelay(10);
+ 	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
+-		IOLog("SWEET GPU: [d14b] GPU_GX GDSC timeout (0x%08x)\n",
++		IOLog("SWEET GPU: [d14c] GPU_GX GDSC timeout (0x%08x)\n",
+ 		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR));
+ 		return false;
+ 	}
+ 	g_gx_on = true;
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_RETAIN_PERIPH | CBCR_EN);
+ 	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
+-		IOLog("SWEET GPU: [d14b] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
++		IOLog("SWEET GPU: [d14c] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
+ 		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR));
+ 		return false;
+ 	}
+@@ -1409,7 +1409,7 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	/* Map A540 core MMIO and check RBBM_STATUS, VBIF_VERSION, and ALWAYSON_COUNTER. */
+ 	g_gpu = (volatile uint8_t *)ml_io_map_unmappable(GPU_PA, GPU_SIZE, VM_WIMG_IO);
+ 	if (g_gpu == NULL) {
+-		IOLog("SWEET GPU: [d14b] GPU MMIO map failed\n");
++		IOLog("SWEET GPU: [d14c] GPU MMIO map failed\n");
+ 		return false;
+ 	}
+ 	uint32_t rbbm_st = gpu_rd(0x4f5u);
+@@ -1435,7 +1435,7 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	gpu_wr(0x533u, 0x00000182u); /* A5XX_RBBM_ISDB_CNT */
+ 	gpu_rmw(0xa880u, 0u, 1u);    /* CNTL_IP_CLK_ENABLE = 1 */
+ 
+-	IOLog("SWEET GPU: [d14b] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
++	IOLog("SWEET GPU: [d14c] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
+ 	    g_active_mhz, pll_locked ? "pll0" : "gpll0", (unsigned)actual_mv, (unsigned)st1,
+ 	    rbbm_st, vbif_ver, aon_dt, rbccu_ok ? 1 : 0, sptp_ok ? 1 : 0);
+ 	return rbccu_ok && sptp_ok;
+@@ -1475,19 +1475,19 @@ gpu_power_down_on_stop(uint16_t park_mv)
+ 		(void)sweet_spmi_set_pm8005_s1(park_mv >= 516u ? park_mv : 668u, false);
+ 		g_vdd_on = false;
+ 	}
+-	IOLog("SWEET GPU: [d14b] powered down unused GPU rails/clocks\n");
++	IOLog("SWEET GPU: [d14c] powered down unused GPU rails/clocks\n");
+ }
+ 
+ static bool
+ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ {
+-	IOLog("SWEET GPU: [d14b] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
++	IOLog("SWEET GPU: [d14c] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
+ 	    prog_impl ? 1 : 0);
+ 	step_pause();
+ 
+ 	g_smmu = (volatile uint8_t *)ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
+ 	if (g_smmu == NULL) {
+-		IOLog("SWEET GPU: [d14b] SMMU map failed\n");
++		IOLog("SWEET GPU: [d14c] SMMU map failed\n");
+ 		return false;
+ 	}
+ 	uint32_t idr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x20u);
+@@ -1504,7 +1504,7 @@ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ 	uint32_t cbar0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x1000u);
+ 	uint32_t cba2r0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x1800u);
+ 	uint32_t cb0_sctlr = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0);
+-	IOLog("SWEET GPU: [d14b] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr=0x%08x/0x%08x/0x%08x s2cr=0x%08x/0x%08x/0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
++	IOLog("SWEET GPU: [d14c] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr=0x%08x/0x%08x/0x%08x s2cr=0x%08x/0x%08x/0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
+ 	    idr0, idr1, idr2, scr0, gfsr, smr0, smr1, smr2, s2cr0, s2cr1, s2cr2, cbar0, cba2r0, cb0_sctlr);
+ 
+ 	/* Pick an existing valid SMR matching SID 0 if XBL left one active, else first free SMR. */
+@@ -1551,7 +1551,7 @@ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ 	}
+ 
+ 	if (g_l1.va == NULL && !pt_alloc(&g_l1)) {
+-		IOLog("SWEET GPU: [d14b] SMMU L1 alloc failed\n");
++		IOLog("SWEET GPU: [d14c] SMMU L1 alloc failed\n");
+ 		return false;
+ 	}
+ 	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x000u, 0u);          /* CB0_SCTLR = off */
+@@ -1586,7 +1586,7 @@ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ 	if (rb_smr != (1u << 31) || (rb_s2cr & 0x300ffu) != 0u ||
+ 	    (rb_cbar & 0x30000u) != 0x10000u || (rb_sctlr & 1u) != 1u ||
+ 	    rb_ttbr_lo != (uint32_t)g_l1.pa) {
+-		IOLog("SWEET GPU: [d14b] SMMU verify failed match=%u smr=0x%08x s2cr=0x%08x cbar=0x%08x sctlr=0x%08x ttbr_lo=0x%08x(want 0x%08x)\n",
++		IOLog("SWEET GPU: [d14c] SMMU verify failed match=%u smr=0x%08x s2cr=0x%08x cbar=0x%08x sctlr=0x%08x ttbr_lo=0x%08x(want 0x%08x)\n",
+ 		    match, rb_smr, rb_s2cr, rb_cbar, rb_sctlr, rb_ttbr_lo, (uint32_t)g_l1.pa);
+ 		return false;
+ 	}
+@@ -1596,7 +1596,7 @@ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ 	    !kbuf_alloc(&g_scratch, PAGE_SIZE) || !kbuf_map_gpu(&g_scratch, false) ||
+ 	    !kbuf_alloc(&g_pm4, fw->pm4_sz - 4u) || !kbuf_map_gpu(&g_pm4, true) ||
+ 	    !kbuf_alloc(&g_pfp, fw->pfp_sz - 4u) || !kbuf_map_gpu(&g_pfp, true)) {
+-		IOLog("SWEET GPU: [d14b] CP buffer alloc/map failed\n");
++		IOLog("SWEET GPU: [d14c] CP buffer alloc/map failed\n");
+ 		return false;
+ 	}
+ 	memcpy(g_pm4.va, fw->pm4 + 4u, fw->pm4_sz - 4u);
+@@ -1608,7 +1608,7 @@ step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
+ 	g_pt_dirty = false;
+ 	smmu_tlb_flush();
+ 
+-	IOLog("SWEET GPU: [d14b] SMMU CB0 ready match=%u ttbr0=0x%llx scr0=0x%08x sctlr=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
++	IOLog("SWEET GPU: [d14c] SMMU CB0 ready match=%u ttbr0=0x%llx scr0=0x%08x sctlr=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
+ 	    match, g_l1.pa, mmio_rd("smmu", SMMU_PA, g_smmu, 0x00u), rb_sctlr,
+ 	    g_ring.iova, g_pm4.iova, g_pfp.iova, g_scratch.iova);
+ 	return true;
+@@ -1631,7 +1631,7 @@ step4_cp_me_init(void)
+ 		{ 0x0cc0u, 0u }, { 0x0cf0u, 1u }, { 0x0e68u, 3u }, { 0x0e70u, 4u },
+ 		{ 0x0e80u, 4u }, { 0x10000u, 15u },
+ 	};
+-	IOLog("SWEET GPU: [d14b] step 4: A540 regs, CP_PROTECT, unhalt CP, CP_ME_INIT\n");
++	IOLog("SWEET GPU: [d14c] step 4: A540 regs, CP_PROTECT, unhalt CP, CP_ME_INIT\n");
+ 	step_pause();
+ 
+ 	/* a540_vbif[] */
+@@ -1714,7 +1714,7 @@ step4_cp_me_init(void)
+ 	if (!ring_wait_idle("me_init", 2000u)) {
+ 		return false;
+ 	}
+-	IOLog("SWEET GPU: [d14b] CP_ME_INIT OK (rptr=%u/%u status=0x%08x secvid=0x%x)\n",
++	IOLog("SWEET GPU: [d14c] CP_ME_INIT OK (rptr=%u/%u status=0x%08x secvid=0x%x)\n",
+ 	    gpu_rd(0x0806u), g_wptr % RB_DWORDS, gpu_rd(0x04f5u), gpu_rd(0xf400u));
+ 	return true;
+ }
+@@ -1724,15 +1724,15 @@ zap_load_and_auth(const struct fw_cache *fw, bool boot_resume)
+ {
+ 	static struct gpu_kbuf g_zap_meta;
+ 	uint32_t span = fw->zap_max_a - fw->zap_min_a;
+-	IOLog("SWEET GPU: [d14b] TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
++	IOLog("SWEET GPU: [d14c] TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
+ 	    ZAP_REGION_PA, span);
+ 
+ 	if (g_zap_meta.va == NULL && !kbuf_alloc(&g_zap_meta, round_page(fw->zap_mdt_sz))) {
+-		IOLog("SWEET GPU: [d14b] zap meta alloc failed\n");
++		IOLog("SWEET GPU: [d14c] zap meta alloc failed\n");
+ 		return false;
+ 	}
+ 	if (fw->zap_mdt_sz > g_zap_meta.size) {
+-		IOLog("SWEET GPU: [d14b] zap meta size %zu exceeds buffer %llu\n",
++		IOLog("SWEET GPU: [d14c] zap meta size %zu exceeds buffer %llu\n",
+ 		    fw->zap_mdt_sz, g_zap_meta.size);
+ 		return false;
+ 	}
+@@ -1749,13 +1749,13 @@ zap_load_and_auth(const struct fw_cache *fw, bool boot_resume)
+ 		    GPU_PAS_ID, g_zap_meta.pa, 0, &res);
+ 	}
+ 	if (st != 0 || res != 0) {
+-		IOLog("SWEET GPU: [d14b] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
++		IOLog("SWEET GPU: [d14c] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
+ 		return false;
+ 	}
+ 	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_MEM_SETUP), 3u,
+ 	    GPU_PAS_ID, ZAP_REGION_PA, span, &res);
+ 	if (st != 0 || res != 0) {
+-		IOLog("SWEET GPU: [d14b] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
++		IOLog("SWEET GPU: [d14c] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
+ 		return false;
+ 	}
+ 
+@@ -1765,7 +1765,7 @@ zap_load_and_auth(const struct fw_cache *fw, bool boot_resume)
+ 	}
+ 	vm_offset_t dst_va = ml_io_map_unmappable((vm_offset_t)ZAP_REGION_PA, map_sz, VM_WIMG_WCOMB);
+ 	if (dst_va == 0) {
+-		IOLog("SWEET GPU: [d14b] zap region map failed (size=0x%lx)\n", (unsigned long)map_sz);
++		IOLog("SWEET GPU: [d14c] zap region map failed (size=0x%lx)\n", (unsigned long)map_sz);
+ 		return false;
+ 	}
+ 	volatile uint8_t *dst = (volatile uint8_t *)dst_va;
+@@ -1796,13 +1796,13 @@ zap_load_and_auth(const struct fw_cache *fw, bool boot_resume)
+ 		uint8_t *seg = NULL;
+ 		size_t seg_sz = 0;
+ 		if (!vendor_fw_read(bpath, &seg, &seg_sz, span)) {
+-			IOLog("SWEET GPU: [d14b] missing zap segment %s\n", bpath);
++			IOLog("SWEET GPU: [d14c] missing zap segment %s\n", bpath);
+ 			ml_io_unmap(dst_va, map_sz);
+ 			return false;
+ 		}
+ 		uint32_t at = p_paddr - fw->zap_min_a;
+ 		if (at > span || seg_sz > (size_t)(span - at)) {
+-			IOLog("SWEET GPU: [d14b] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
++			IOLog("SWEET GPU: [d14c] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
+ 			    bpath, at, seg_sz, span);
+ 			IOFreeData(seg, seg_sz);
+ 			ml_io_unmap(dst_va, map_sz);
+@@ -1822,17 +1822,17 @@ zap_load_and_auth(const struct fw_cache *fw, bool boot_resume)
+ 
+ 	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1u, GPU_PAS_ID, 0, 0, &res);
+ 	if (st != 0 || res != 0) {
+-		IOLog("SWEET GPU: [d14b] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
++		IOLog("SWEET GPU: [d14c] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
+ 		    st, res, loaded);
+ 		return false;
+ 	}
+ 	if (boot_resume) {
+ 		uint64_t bres = 0;
+ 		uint64_t bst = poplar_scm(SCM_FN(SCM_SVC_BOOT, 0x0au), 2u, 0, GPU_PAS_ID, 0, &bres);
+-		IOLog("SWEET GPU: [d14b] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
++		IOLog("SWEET GPU: [d14c] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
+ 		    loaded, bst, bres);
+ 	} else {
+-		IOLog("SWEET GPU: [d14b] zap auth OK (segs=%u)\n", loaded);
++		IOLog("SWEET GPU: [d14c] zap auth OK (segs=%u)\n", loaded);
+ 	}
+ 	return true;
+ }
+@@ -1841,7 +1841,7 @@ static bool
+ step5_zap_unsecure_and_smoke(const struct fw_cache *fw, bool boot_resume,
+     const struct gpu_opp *opp, bool settle_opp_mv)
+ {
+-	IOLog("SWEET GPU: [d14b] step 5: TZ a540_zap PAS 13, CP_SET_SECURE_MODE(0), fence smoke test\n");
++	IOLog("SWEET GPU: [d14c] step 5: TZ a540_zap PAS 13, CP_SET_SECURE_MODE(0), fence smoke test\n");
+ 	step_pause();
+ 
+ 	if (!zap_load_and_auth(fw, boot_resume)) {
+@@ -1890,7 +1890,7 @@ step5_zap_unsecure_and_smoke(const struct fw_cache *fw, bool boot_resume,
+ 	uint32_t rbbm_st = gpu_rd(0x04f5u);
+ 
+ 	if (got_magic != SMOKE_MAGIC_VAL || got_fence != g_seqno || secvid != 0u) {
+-		IOLog("SWEET GPU: [d14b] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x irq=0x%08x hw_flt=0x%08x prot=0x%08x\n",
++		IOLog("SWEET GPU: [d14c] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x irq=0x%08x hw_flt=0x%08x prot=0x%08x\n",
+ 		    got_magic, SMOKE_MAGIC_VAL, got_fence, g_seqno, secvid, rbbm_st,
+ 		    gpu_rd(0x04e1u), gpu_rd(0x0b1au), gpu_rd(0x0b1cu));
+ 		smmu_log_fault("smoke_bad");
+@@ -1909,7 +1909,7 @@ step5_zap_unsecure_and_smoke(const struct fw_cache *fw, bool boot_resume,
+ 		}
+ 	}
+ 	rbbm_st = gpu_rd(0x04f5u);
+-	IOLog("SWEET GPU: [d14b] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
++	IOLog("SWEET GPU: [d14c] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
+ 	    g_active_mhz, (unsigned)g_active_mv, secvid, got_magic, got_fence,
+ 	    rptr, g_wptr % RB_DWORDS, rbbm_st);
+ 	return true;
+@@ -1934,7 +1934,7 @@ static void
+ poplar_adreno_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t max_step = 5u;
+-	uint32_t delay_ms = 8000u;
++	uint32_t delay_ms = 1500u;
+ 	uint32_t want_mhz = 342u;
+ 	uint32_t want_mv = 0u;
+ 	uint32_t use_gpll0 = 0u;
+@@ -1984,12 +1984,12 @@ poplar_adreno_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	bool ok = step1_audit(&fw, &s1_apid, &s1_owner, &s1_boot_mv);
+ 	if (!ok || max_step < 2u) {
+-		IOLog("SWEET GPU: [d14b] stopped after step 1 (ok=%d max_step=%u)\n",
++		IOLog("SWEET GPU: [d14c] stopped after step 1 (ok=%d max_step=%u)\n",
+ 		    ok ? 1 : 0, max_step);
+ 		goto done;
+ 	}
+ 	if (s1_apid == 0xffffu || s1_owner != 0u) {
+-		IOLog("SWEET GPU: [d14b] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
++		IOLog("SWEET GPU: [d14c] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
+ 		    (unsigned)s1_apid, (unsigned)s1_owner);
+ 		goto done;
+ 	}
+@@ -1999,19 +1999,19 @@ poplar_adreno_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 	if (!step2_power_and_clocks(opp, target_mv, use_gpll0 != 0u) || max_step < 3u) {
+ 		if (max_step < 3u) {
+-			IOLog("SWEET GPU: [d14b] stopped after step 2\n");
++			IOLog("SWEET GPU: [d14c] stopped after step 2\n");
+ 		}
+ 		goto done;
+ 	}
+ 	if (!step3_smmu_and_buffers(&fw, smmu_impl != 0u) || max_step < 4u) {
+ 		if (max_step < 4u) {
+-			IOLog("SWEET GPU: [d14b] stopped after step 3\n");
++			IOLog("SWEET GPU: [d14c] stopped after step 3\n");
+ 		}
+ 		goto done;
+ 	}
+ 	if (!step4_cp_me_init() || max_step < 5u) {
+ 		if (max_step < 5u) {
+-			IOLog("SWEET GPU: [d14b] stopped after step 4\n");
++			IOLog("SWEET GPU: [d14c] stopped after step 4\n");
+ 		}
+ 		goto done;
+ 	}
+@@ -2040,7 +2040,7 @@ poplar_adreno_init(void)
+ 	uint32_t on = 1u;
+ 	(void)PE_parse_boot_argn("poplargpu", &on, sizeof(on));
+ 	if (on == 0u) {
+-		IOLog("SWEET GPU: [d14b] disabled by poplargpu=0\n");
++		IOLog("SWEET GPU: [d14c] disabled by poplargpu=0\n");
+ 		return;
+ 	}
+ 	thread_t th = NULL;
+@@ -2148,11 +2148,11 @@ poplar_gpu_report(const char *why)
+ 		done_fence = *(volatile uint32_t *)(g_scratch.va + SCRATCH_FENCE_OFF);
+ 	}
+ 	if (g_gpu == NULL) {
+-		IOLog("SWEET GPU: [d14b] report[%s] unmapped done=%u/%u\n",
++		IOLog("SWEET GPU: [d14c] report[%s] unmapped done=%u/%u\n",
+ 		    why ? why : "?", done_fence, g_seqno);
+ 		return;
+ 	}
+-	IOLog("SWEET GPU: [d14b] report[%s] done=%u/%u rptr=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
++	IOLog("SWEET GPU: [d14c] report[%s] done=%u/%u rptr=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
+ 	    why ? why : "?", done_fence, g_seqno, gpu_rd(0x0806u), g_wptr % RB_DWORDS,
+ 	    gpu_rd(0x04f5u), gpu_rd(0x04e1u), gpu_rd(0x0b1au), gpu_rd(0x0b1bu),
+ 	    gpu_rd(0x0b1cu), gpu_rd(0xf400u));
+@@ -2167,6 +2167,9 @@ poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
+ 	}
+ 	uint32_t need = 4u * count + 5u;
+ 	IOLockLock(g_hw_lock);
++	for (int spin = 0; ring_free_dwords() < need && spin < 20000; ++spin) {
++		IODelay(100);
++	}
+ 	if (ring_free_dwords() < need) {
+ 		IOLockUnlock(g_hw_lock);
+ 		return 0u;
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+index 3575253..3534b3f 100644
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -250,7 +250,7 @@ waitOver(const struct msm_timespec *when, uint32_t fence)
+ 	if (told < 4u) {
+ 		told++;
+ 		absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+-		IOLog("SWEET GPU: [d14b] wait for fence %u until %lld.%09lld s asked at %llu.%09llu s: already past\n",
++		IOLog("SWEET GPU: [d14c] wait for fence %u until %lld.%09lld s asked at %llu.%09llu s: already past\n",
+ 		    fence, when->seconds, when->nanoseconds, now / NSEC_PER_SEC, now % NSEC_PER_SEC);
+ 	}
+ }
+@@ -283,7 +283,7 @@ PoplarGPU::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "PoplarGPUUserClient");
+ 	setName("PoplarGPU");
+ 	registerService();
+-	IOLog("SWEET GPU: [d14b] PoplarGPU service registered (msm DRM 1.7, cached=%d)\n",
++	IOLog("SWEET GPU: [d14c] PoplarGPU service registered (msm DRM 1.7, cached=%d)\n",
+ 	    gGPUCached ? 1 : 0);
+ 	return true;
+ }
+@@ -308,12 +308,12 @@ PoplarGPUStart(void)
+ 	if (gpu == NULL || provider == NULL || gGPULock == NULL ||
+ 	    !gpu->init() || !gpu->attach(provider)) {
+ 		OSSafeReleaseNULL(gpu);
+-		IOLog("SWEET GPU: [d14b] PoplarGPU service creation failed\n");
++		IOLog("SWEET GPU: [d14c] PoplarGPU service creation failed\n");
+ 		return;
+ 	}
+ 	if (!gpu->start(provider)) {
+ 		gpu->detach(provider);
+-		IOLog("SWEET GPU: [d14b] PoplarGPU service start failed\n");
++		IOLog("SWEET GPU: [d14c] PoplarGPU service start failed\n");
+ 	}
+ 	gpu->release();
+ }
+@@ -418,7 +418,7 @@ PoplarGPUUserClient::start(IOService *provider)
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		if (opens++ < 32u) {
+-			IOLog("SWEET GPU: [d14b] client %s (open %u)\n", name, opens);
++			IOLog("SWEET GPU: [d14c] client %s (open %u)\n", name, opens);
+ 		}
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+@@ -452,7 +452,7 @@ PoplarGPUUserClient::freeBuffer(struct gpu_buffer *b)
+ 				b->surface->memory->retain();
+ 			}
+ 			if (said++ < 8u) {
+-				IOLog("SWEET GPU: [d14b] GPU still busy with freed buffer (%llu B): keeping mapped\n",
++				IOLog("SWEET GPU: [d14c] GPU still busy with freed buffer (%llu B): keeping mapped\n",
+ 				    b->size);
+ 			}
+ 		} else if (b->surface == NULL && poplar_gpu_ready() &&
+@@ -520,7 +520,7 @@ PoplarGPUUserClient::clientClose(void)
+ 			dropKept(&fKept[i]);
+ 		}
+ 		if (fLeftCount != 0u) {
+-			IOLog("SWEET GPU: [d14b] %u busy buffers left on client close\n", fLeftCount);
++			IOLog("SWEET GPU: [d14c] %u busy buffers left on client close\n", fLeftCount);
+ 		}
+ 		IOLockUnlock(gGPULock);
+ 	}
+@@ -545,7 +545,7 @@ PoplarGPUUserClient::buffer(uint32_t handle)
+ {
+ 	if (handle == 0u || handle > GPU_BUFFERS || fBuffers[handle - 1u].memory == NULL) {
+ 		if (handle != 0u && fStrangers++ < 16u) {
+-			IOLog("SWEET GPU: [d14b] unknown buffer handle %u\n", handle);
++			IOLog("SWEET GPU: [d14c] unknown buffer handle %u\n", handle);
+ 		}
+ 		return NULL;
+ 	}
+@@ -570,7 +570,7 @@ PoplarGPUUserClient::newBuffer(IOMemoryDescriptor *memory, uint64_t from, uint64
+ 		}
+ 	}
+ 	if (b == NULL || (b->address = poplar_gpu_address(size)) == 0) {
+-		IOLog("SWEET GPU: [d14b] out of %s for %llu B buffer\n",
++		IOLog("SWEET GPU: [d14c] out of %s for %llu B buffer\n",
+ 		    b ? "GPU VA" : "handles", size);
+ 		return NULL;
+ 	}
+@@ -584,7 +584,7 @@ PoplarGPUUserClient::newBuffer(IOMemoryDescriptor *memory, uint64_t from, uint64
+ 	if (!mapped) {
+ 		poplar_gpu_unmap(b->address, size);
+ 		poplar_gpu_address_free(b->address, size);
+-		IOLog("SWEET GPU: [d14b] SMMU map failed for %llu B buffer\n", size);
++		IOLog("SWEET GPU: [d14c] SMMU map failed for %llu B buffer\n", size);
+ 		return NULL;
+ 	}
+ 	b->size = size;
+@@ -713,7 +713,7 @@ PoplarGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared |
+ 	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t)size, page_size);
+ 	if (memory == NULL) {
+-		IOLog("SWEET GPU: [d14b] gemNew %llu B OOM (%u buffers, %llu MB)\n",
++		IOLog("SWEET GPU: [d14c] gemNew %llu B OOM (%u buffers, %llu MB)\n",
+ 		    size, fBufferCount, fBufferBytes >> 20);
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -846,7 +846,7 @@ PoplarGPUUserClient::submit(struct msm_gem_submit *request)
+ 
+ 	if (request->nr_cmds == 0u || request->nr_cmds > GPU_SUBMIT_CMDS ||
+ 	    request->nr_bos == 0u || request->nr_bos > GPU_SUBMIT_BOS) {
+-		IOLog("SWEET GPU: [d14b] submit rejected: cmds=%u bos=%u\n",
++		IOLog("SWEET GPU: [d14c] submit rejected: cmds=%u bos=%u\n",
+ 		    request->nr_cmds, request->nr_bos);
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -963,7 +963,7 @@ PoplarGPUUserClient::submit(struct msm_gem_submit *request)
+ 		    buffer(bos[cmds[i].submit_idx].handle) : NULL;
+ 		if (b == NULL || (cmds[i].size & 3u) != 0u || (cmds[i].submit_offset & 3u) != 0u ||
+ 		    (uint64_t)cmds[i].submit_offset + cmds[i].size > b->size) {
+-			IOLog("SWEET GPU: [d14b] cmd[%u] invalid bo=%u off=%u sz=%u\n",
++			IOLog("SWEET GPU: [d14c] cmd[%u] invalid bo=%u off=%u sz=%u\n",
+ 			    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size);
+ 			IOLockUnlock(gGPULock);
+ 			goto out;
+@@ -999,7 +999,7 @@ PoplarGPUUserClient::submit(struct msm_gem_submit *request)
+ 		poplar_gpu_report("ring full");
+ 	}
+ 	if (fSubmits++ < 4u) {
+-		IOLog("SWEET GPU: [d14b] submit fence=%u cmds=%u ib0=0x%llx words=%u\n",
++		IOLog("SWEET GPU: [d14c] submit fence=%u cmds=%u ib0=0x%llx words=%u\n",
+ 		    request->fence, count, addresses[0], words[0]);
+ 	}
+ 	gGPUStat.submissions++;
+@@ -1015,7 +1015,7 @@ PoplarGPUUserClient::submit(struct msm_gem_submit *request)
+ 		absolutetime_to_nanoseconds(gGPUStat.waiting, &waiting);
+ 		absolutetime_to_nanoseconds(gGPUStat.taking, &taking);
+ 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
+-		IOLog("SWEET GPU: [d14b] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
++		IOLog("SWEET GPU: [d14c] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
+ 		    gGPUStat.submissions, nanos / NSEC_PER_MSEC, gGPUStat.commands, gGPUStat.buffers,
+ 		    (gGPUStat.flushed >> 10) / gGPUStat.submissions,
+ 		    flushing / NSEC_PER_USEC / gGPUStat.submissions,
+@@ -1188,7 +1188,7 @@ PoplarGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		ret = show(&r.show);
+ 		break;
+ 	default:
+-		IOLog("SWEET GPU: [d14b] unknown DRM selector 0x%x (%zu B)\n", selector, size);
++		IOLog("SWEET GPU: [d14c] unknown DRM selector 0x%x (%zu B)\n", selector, size);
+ 		ret = kIOReturnUnsupported;
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cd6ce75..d7fef60 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -237,9 +237,12 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("PoplarWaitsForGPU", true);
+ 	gSweetFB = this;
+ 	uint32_t accelOn = 0;
++	uint32_t glOn = 1;
+ 	char injectArg[16];
+-	if ((PE_parse_boot_argn("poplar_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0) ||
+-	    (PE_parse_boot_argn("topaz_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0)) {
++	(void)PE_parse_boot_argn("gl", &glOn, sizeof(glOn));
++	if (glOn != 0 &&
++	    ((PE_parse_boot_argn("poplar_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0) ||
++	    (PE_parse_boot_argn("topaz_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0))) {
+ 		accelOn = 1;
+ 	}
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));

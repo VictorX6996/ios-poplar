@@ -10,6 +10,21 @@ index 45d88f9..827518b 100644
  
  # Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
  bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..6f28f1a 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -170,7 +170,9 @@ sweet_null_tee(char *name, size_t len)
+ {
+ 	if (!sweet_null_parsed) {
+ 		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++			strlcpy(sweet_null_names,
++			    "backboardd,SpringBoard,containermanager,containermanagerd,gl_test",
++			    sizeof(sweet_null_names));
+ 		}
+ 		sweet_null_parsed = 1;
+ 	}
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..cb38d9c 100644
 --- a/bsd/kern/bsd_init.c
@@ -29,178 +44,46 @@ index bb2a2bf..cb38d9c 100644
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index a5c3afc..22d2826 100644
+index a5c3afc..b0169c7 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2631,24 +2631,22 @@ done:
- static TUNABLE(uint32_t, exec_applog, "applog", 0);
- static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
- 
-+static bool exec_inject_name_matches(const char *name, size_t namelen);
-+
- static bool
--exec_applog_oslog(struct image_params *imgp)
-+exec_applog_name_matches(const char *name, size_t namelen)
- {
--	const char *name, *p = exec_applog_name;
-+	const char *p = exec_applog_name;
- 
--	if (exec_applog >= 2) {
--		return true;
--	}
--	if (*p == 0 || imgp->ip_ndp == NULL) {
-+	if (*p == 0 || name == NULL || namelen == 0) {
- 		return false;
- 	}
--	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
- 	while (*p != 0) {
- 		const char *word = p;
- 		while (*p != 0 && *p != ',') {
- 			p++;
+@@ -5690,6 +5690,23 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 			}
  		}
--		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen &&
-+		if (p != word && (size_t)(p - word) <= namelen &&
- 		    strncmp(word, name, (size_t)(p - word)) == 0) {
- 			return true;
- 		}
-@@ -2659,11 +2657,44 @@ exec_applog_oslog(struct image_params *imgp)
- 	return false;
- }
- 
-+static bool
-+exec_applog_oslog(struct image_params *imgp)
-+{
-+	if (exec_applog >= 2) {
-+		return true;
-+	}
-+	if (imgp->ip_ndp == NULL) {
-+		return false;
-+	}
-+	return exec_applog_name_matches(imgp->ip_ndp->ni_cnd.cn_nameptr,
-+	    (size_t)imgp->ip_ndp->ni_cnd.cn_namelen);
-+}
-+
- static const char *
--exec_applog_path(int fd, const char *path)
-+exec_applog_path(struct image_params *imgp, int fd, const char *path)
- {
--	if (exec_applog && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
--		return "/dev/console";
-+	if ((fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
-+		if (exec_applog) {
-+			return "/dev/console";
-+		}
-+		if (imgp != NULL && imgp->ip_user_fname != USER_ADDR_NULL &&
-+		    UIO_SEG_IS_USER_SPACE(imgp->ip_seg)) {
-+			char fname[256];
-+			size_t done = 0;
-+			if (copyinstr(imgp->ip_user_fname, fname, sizeof(fname), &done) == 0 && done > 1) {
-+				const char *base = fname;
-+				for (const char *c = fname; *c != 0; c++) {
-+					if (*c == '/') {
-+						base = c + 1;
-+					}
+ 		if (matched && liblen != 0 && used + 1 + liblen < size) {
++			char libpath[MAXPATHLEN];
++			vnode_t lvp = NULLVP;
++			if (liblen >= sizeof(libpath)) {
++				continue;
++			}
++			memcpy(libpath, library, liblen);
++			libpath[liblen] = 0;
++			if (vnode_lookup(libpath, 0, &lvp, vfs_context_kernel()) != 0) {
++				static int missing_logged;
++				if (missing_logged < 8) {
++					missing_logged++;
++					printf("SWEET EXEC: inject library %s missing; starting %.*s without it\n",
++					    libpath, (int)namelen, name);
 +				}
-+				size_t blen = strlen(base);
-+				if (exec_applog_name_matches(base, blen) ||
-+				    exec_inject_name_matches(base, blen)) {
-+					return "/dev/console";
-+				}
++				continue;
 +			}
-+		}
- 	}
- 	return path;
- }
-@@ -2739,7 +2770,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
- 
- #if defined(ARM64_BOARD_CONFIG_SWEET)
- 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
--			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
-+			    CAST_USER_ADDR_T(exec_applog_path(imgp, psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
- 			    imgp->ip_vfs_context);
- #else
- 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
-@@ -5634,13 +5665,9 @@ static int exec_inject_loaded;
- SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
-     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
- 
--static bool
--exec_inject_env(struct image_params *imgp, char *env, size_t size)
-+static void
-+exec_inject_init(void)
- {
--	const char *name, *p;
--	size_t namelen, used;
--	bool any = false;
--
- 	if (!exec_inject_loaded) {
- 		char arg[sizeof(exec_inject_conf)];
- 		if (exec_inject_conf[0] == 0 &&
-@@ -5655,6 +5682,52 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
- 		}
- 		exec_inject_loaded = 1;
- 	}
-+}
-+
-+static bool
-+exec_inject_name_matches(const char *name, size_t namelen)
-+{
-+	const char *p;
-+
-+	exec_inject_init();
-+	p = exec_inject_conf;
-+	if (*p == 0 || name == NULL || namelen == 0) {
-+		return false;
-+	}
-+	while (*p != 0) {
-+		const char *library;
-+		size_t liblen;
-+
-+		while (*p == ' ' || *p == ';') {
-+			p++;
-+		}
-+		library = p;
-+		while (*p != 0 && *p != ' ' && *p != ';') {
-+			p++;
-+		}
-+		liblen = (size_t)(p - library);
-+		while (*p == ' ') {
-+			const char *word = ++p;
-+			while (*p != 0 && *p != ' ' && *p != ';') {
-+				p++;
-+			}
-+			if (liblen != 0 && (size_t)(p - word) == namelen &&
-+			    strncmp(word, name, namelen) == 0) {
-+				return true;
-+			}
-+		}
-+	}
-+	return false;
-+}
-+
-+static bool
-+exec_inject_env(struct image_params *imgp, char *env, size_t size)
-+{
-+	const char *name, *p;
-+	size_t namelen, used;
-+	bool any = false;
-+
-+	exec_inject_init();
- 	p = exec_inject_conf;
- 	if (*p == 0 || imgp->ip_ndp == NULL) {
- 		return false;
++			vnode_put(lvp);
+ 			if (any) {
+ 				env[used++] = ':';
+ 			}
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..e7e7cef
+index 0000000..1739bc2
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,502 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
 + * Unpacks an optional ustar archive passed via /chosen/memory-map/PoplarStage
 + * (packed by tools/mkpayload.py --stage poplar-stage9c.tar) onto the mounted
-+ * R/W HFS+ root filesystem right after vfs_mountroot() and before launchd starts.
++ * R/W HFS+ root filesystem as soon as "/" becomes Read-Write (mount-phase-1),
++ * strictly before launchd spawns userland daemons.
 + * Skips files already on disk with identical size and FNV-1a 64-bit hash unless
 + * poplar_stage_force=1 is in boot-args; poplar_stage=0 disables staging.
 + */
@@ -382,6 +265,17 @@ index 0000000..e7e7cef
 +	return true;
 +}
 +
++static void
++stage_fix_dir_perms(vnode_t vp, vfs_context_t ctx)
++{
++	struct vnode_attr dva;
++	VATTR_INIT(&dva);
++	VATTR_SET(&dva, va_uid, 0);
++	VATTR_SET(&dva, va_gid, 0);
++	VATTR_SET(&dva, va_mode, 0755);
++	(void)vnode_setattr(vp, &dva, ctx);
++}
++
 +static int
 +stage_mkdir_one(const char *path, vfs_context_t ctx)
 +{
@@ -389,6 +283,9 @@ index 0000000..e7e7cef
 +	int err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
 +	if (err == 0) {
 +		bool isdir = vnode_isdir(vp);
++		if (isdir) {
++			stage_fix_dir_perms(vp, ctx);
++		}
 +		vnode_put(vp);
 +		return isdir ? 0 : ENOTDIR;
 +	}
@@ -415,6 +312,9 @@ index 0000000..e7e7cef
 +		err = vnode_isdir(vp) ? 0 : EEXIST;
 +	} else {
 +		err = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++		if (err == 0 && vp != NULLVP) {
++			stage_fix_dir_perms(vp, ctx);
++		}
 +	}
 +	nameidone(&nd);
 +	if (vp != NULLVP) {
@@ -490,6 +390,8 @@ index 0000000..e7e7cef
 +	if (err == 0) {
 +		struct vnode_attr va;
 +		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
 +		VATTR_SET(&va, va_mode, mode);
 +		(void)vnode_setattr(vp, &va, ctx);
 +
@@ -518,6 +420,17 @@ index 0000000..e7e7cef
 +void
 +sweet_stage_unpack(void)
 +{
++	static int stage_done;
++	if (__atomic_load_n(&stage_done, __ATOMIC_ACQUIRE) != 0) {
++		return;
++	}
++	if (rootvnode == NULLVP || vnode_vfsisrdonly(rootvnode)) {
++		return;
++	}
++	if (__atomic_exchange_n(&stage_done, 1, __ATOMIC_ACQ_REL) != 0) {
++		return;
++	}
++
 +	uint32_t enable = 1u;
 +	uint32_t force = 0u;
 +	(void)PE_parse_boot_argn("poplar_stage", &enable, sizeof(enable));
@@ -666,6 +579,34 @@ index 0000000..e7e7cef
 +}
 +
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 90e68bb..3115dee 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -824,6 +824,10 @@ vfs_notify_mount(vnode_t pdvp)
+  * Returns:        0                       Success
+  *                !0                       Not success
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_stage_unpack(void);
++#endif
++
+ boolean_t root_fs_upgrade_try = FALSE;
+ 
+ int
+@@ -984,6 +988,12 @@ out:
+ 		nameidone(&nd);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (error == 0 && rootvnode != NULLVP && !vnode_vfsisrdonly(rootvnode)) {
++		sweet_stage_unpack();
++	}
++#endif
++
+ 	return error;
+ }
+ 
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
 index aa0ce39..0cc7bcb 100644
 --- a/iokit/Kernel/arm/PoplarAdreno.cpp

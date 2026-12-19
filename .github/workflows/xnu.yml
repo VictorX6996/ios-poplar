@@ -190,6 +190,10 @@ jobs:
           grep -q 'SWEET_AMFI_CHECK_DYLD_POLICY' xnu/bsd/kern/sweet_amfi.c
           test -f xnu/bsd/kern/sweet_stage.c
           grep -q 'PoplarStage' xnu/bsd/kern/sweet_stage.c
+          grep -q 'vnode_vfsisrdonly(rootvnode)' xnu/bsd/kern/sweet_stage.c
+          grep -q 'sweet_stage_unpack' xnu/bsd/vfs/vfs_syscalls.c
+          ! grep -q 'exec_inject_name_matches' xnu/bsd/kern/kern_exec.c
+          grep -q 'containermanager,containermanagerd,gl_test' xnu/bsd/dev/mem.c
           grep -q 'poplar_inject' xnu/bsd/kern/kern_exec.c
           grep -q 'accelOn = 0' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'glOn' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp

@@ -191,6 +191,7 @@ install_name_tool -id /poplar/lib/libOSMesa.8.dylib "${OUT_LIB}"
 /usr/bin/codesign -f -s - "${OUT_LIB}"
 
 nm -gU "${OUT_LIB}" > "${WORK}/osmesa-syms.txt"
+nm "${RAW_LIB}" > "${WORK}/osmesa-raw-syms.txt"
 awk '$3 ~ /^_gl/ { print substr($3, 2) }' "${WORK}/osmesa-syms.txt" | sort -u > "${OUT}/exported-gl.txt"
 cp "${SRC}/src/mapi/glapi/registry/gl.xml" "${OUT}/gl.xml"
 
@@ -198,5 +199,8 @@ GL_COUNT="$(wc -l < "${OUT}/exported-gl.txt" | tr -d ' ')"
 echo "mk-mesa.sh: exported ${GL_COUNT} gl* symbols"
 test "${GL_COUNT}" -gt 300
 grep -q ' _OSMesaCreateContextAttribs$' "${WORK}/osmesa-syms.txt"
-grep -q ' _osmesa_surface_resource$' "${WORK}/osmesa-syms.txt"
+grep -q ' _OSMesaMakeCurrent$' "${WORK}/osmesa-syms.txt"
+grep -q ' _OSMesaGetProcAddress$' "${WORK}/osmesa-syms.txt"
+grep -q ' _osmesa_surface_resource$' "${WORK}/osmesa-raw-syms.txt"
+grep -q ' _poplar_drm_surface$' "${WORK}/osmesa-raw-syms.txt"
 ls -lh "${OUT_LIB}"

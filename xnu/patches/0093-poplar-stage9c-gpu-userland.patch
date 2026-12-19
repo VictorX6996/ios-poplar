@@ -144,7 +144,7 @@ index 06e95df..8f33fba 100644
  			(void)cpufreq_apply_opp_locked(eff_top);
  			down_ticks = 0u;
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index c870a74..430b96e 100644
+index c870a74..19ccf38 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
 @@ -10,18 +10,22 @@
@@ -260,7 +260,7 @@ index c870a74..430b96e 100644
 +		uint32_t status = sp_rd(slot->chn, 0x08u);
 +		if (status & 1u) {
 +			if (status & 0x0eu) {
-+				printf("SWEET WLED: [d14g3] SPMI write err=%#x reg=0x%02x APID=%u\n",
++				printf("SWEET WLED: [d14g4] SPMI write err=%#x reg=0x%02x APID=%u\n",
 +				    status, (unsigned)reg_off, slot->apid);
 +				sweet_spmi_obs_unlock();
 +				return -1;
@@ -271,7 +271,7 @@ index c870a74..430b96e 100644
 +		delay(1);
 +	}
 +	slot->poisoned = true;
-+	printf("SWEET WLED: [d14g3] SPMI write timeout reg=0x%02x APID=%u disabled\n",
++	printf("SWEET WLED: [d14g4] SPMI write timeout reg=0x%02x APID=%u disabled\n",
 +	    (unsigned)reg_off, slot->apid);
 +	sweet_spmi_obs_unlock();
 +	return -1;
@@ -298,7 +298,7 @@ index c870a74..430b96e 100644
 +		if (boot_level_out != NULL) {
 +			*boot_level_out = sp_wled_level;
 +		}
-+		printf("SWEET WLED: [d14g3] disabled by sweetwled=0\n");
++		printf("SWEET WLED: [d14g4] disabled by sweetwled=0\n");
 +		lck_mtx_unlock(&sweet_wled_mtx);
 +		return 0;
 +	}
@@ -311,7 +311,7 @@ index c870a74..430b96e 100644
 +	if (!s_ctrl || !s_sink || s_ctrl->apid == SP_NO_APID || s_sink->apid == SP_NO_APID ||
 +	    s_ctrl->owner != 0u || s_sink->owner != 0u ||
 +	    !s_ctrl->obs || !s_ctrl->chn || !s_sink->obs || !s_sink->chn) {
-+		printf("SWEET WLED: [d14g3] unavailable ctrl=%u/%u sink=%u/%u\n",
++		printf("SWEET WLED: [d14g4] unavailable ctrl=%u/%u sink=%u/%u\n",
 +		    s_ctrl ? s_ctrl->apid : SP_NO_APID, s_ctrl ? s_ctrl->owner : 7u,
 +		    s_sink ? s_sink->apid : SP_NO_APID, s_sink ? s_sink->owner : 7u);
 +		lck_mtx_unlock(&sweet_wled_mtx);
@@ -343,7 +343,7 @@ index c870a74..430b96e 100644
 +	if (boot_level_out != NULL) {
 +		*boot_level_out = boot_lvl;
 +	}
-+	printf("SWEET WLED: [d14g3] PMI8998 SID=3 ctrl=%u/%u(en=0x%02x) sink=%u/%u(sink=0x%02x strings=0x%x boot_lvl=%u/4095)\n",
++	printf("SWEET WLED: [d14g4] PMI8998 SID=3 ctrl=%u/%u(en=0x%02x) sink=%u/%u(sink=0x%02x strings=0x%x boot_lvl=%u/4095)\n",
 +	    s_ctrl->apid, s_ctrl->owner, (unsigned)mod_en,
 +	    s_sink->apid, s_sink->owner, (unsigned)curr_sink,
 +	    (unsigned)mask, (unsigned)boot_lvl);
@@ -409,7 +409,7 @@ index c870a74..430b96e 100644
 +			sp_wled_enabled = enable;
 +			static uint32_t logged;
 +			if (logged++ < 16u) {
-+				printf("SWEET WLED: [d14g3] module %s (level=%u/4095 reg46=0x%02x)\n",
++				printf("SWEET WLED: [d14g4] module %s (level=%u/4095 reg46=0x%02x)\n",
 +				    enable ? "on" : "off", (unsigned)level_12b, (unsigned)new_en);
 +			}
 +		}
@@ -1153,7 +1153,7 @@ index f862ef1..3812bb5 100644
  	for (int i = 0; i < sweet_priv_logged_count; i++) {
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..f2781f0
+index 0000000..e15bb68
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
 @@ -0,0 +1,985 @@
@@ -1794,20 +1794,20 @@ index 0000000..f2781f0
 +	uint64_t paddr = range[0];
 +	uint64_t total_len = range[1];
 +	if (paddr == 0 || total_len < STAGE_TAR_BLOCK || total_len > STAGE_MAX_BYTES) {
-+		printf("SWEET STAGE: [d14g3] invalid PoplarStage range pa=0x%llx len=%llu\n",
++		printf("SWEET STAGE: [d14g4] invalid PoplarStage range pa=0x%llx len=%llu\n",
 +		    (unsigned long long)paddr, (unsigned long long)total_len);
 +		return;
 +	}
 +
 +	const uint8_t *base = (const uint8_t *)ml_static_ptovirt((vm_offset_t)paddr);
 +	if (base == NULL) {
-+		printf("SWEET STAGE: [d14g3] ml_static_ptovirt(0x%llx) failed\n", (unsigned long long)paddr);
++		printf("SWEET STAGE: [d14g4] ml_static_ptovirt(0x%llx) failed\n", (unsigned long long)paddr);
 +		return;
 +	}
 +
 +	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
 +	if (rbuf == NULL) {
-+		printf("SWEET STAGE: [d14g3] kalloc_data(%u) failed\n", STAGE_READ_CHUNK);
++		printf("SWEET STAGE: [d14g4] kalloc_data(%u) failed\n", STAGE_READ_CHUNK);
 +		return;
 +	}
 +
@@ -1832,7 +1832,7 @@ index 0000000..f2781f0
 +
 +		const struct ustar_hdr *h = (const struct ustar_hdr *)blk;
 +		if (!tar_verify_chksum(blk, h)) {
-+			printf("SWEET STAGE: [d14g3] bad tar checksum at offset %llu\n", (unsigned long long)pos);
++			printf("SWEET STAGE: [d14g4] bad tar checksum at offset %llu\n", (unsigned long long)pos);
 +			errors++;
 +			break;
 +		}
@@ -1840,7 +1840,7 @@ index 0000000..f2781f0
 +		uint64_t fsize = 0;
 +		uint64_t fmode = 0755u;
 +		if (!tar_parse_octal(h->size, sizeof(h->size), &fsize)) {
-+			printf("SWEET STAGE: [d14g3] bad tar size at offset %llu\n", (unsigned long long)pos);
++			printf("SWEET STAGE: [d14g4] bad tar size at offset %llu\n", (unsigned long long)pos);
 +			errors++;
 +			break;
 +		}
@@ -1849,7 +1849,7 @@ index 0000000..f2781f0
 +		uint64_t data_off = pos + STAGE_TAR_BLOCK;
 +		uint64_t padded = (fsize + STAGE_TAR_BLOCK - 1u) & ~((uint64_t)STAGE_TAR_BLOCK - 1u);
 +		if (data_off + padded > total_len) {
-+			printf("SWEET STAGE: [d14g3] truncated tar entry at offset %llu\n", (unsigned long long)pos);
++			printf("SWEET STAGE: [d14g4] truncated tar entry at offset %llu\n", (unsigned long long)pos);
 +			errors++;
 +			break;
 +		}
@@ -1865,7 +1865,7 @@ index 0000000..f2781f0
 +
 +		char fullpath[256];
 +		if (!tar_build_poplar_path(h, fullpath, sizeof(fullpath))) {
-+			printf("SWEET STAGE: [d14g3] rejected unsafe tar path\n");
++			printf("SWEET STAGE: [d14g4] rejected unsafe tar path\n");
 +			errors++;
 +			continue;
 +		}
@@ -1876,7 +1876,7 @@ index 0000000..f2781f0
 +				derr = stage_mkdir_one(fullpath, ctx);
 +			}
 +			if (derr != 0) {
-+				printf("SWEET STAGE: [d14g3] mkdir %s failed (%d)\n", fullpath, derr);
++				printf("SWEET STAGE: [d14g4] mkdir %s failed (%d)\n", fullpath, derr);
 +				errors++;
 +			}
 +			continue;
@@ -1884,7 +1884,7 @@ index 0000000..f2781f0
 +
 +		int perr = stage_ensure_parents(fullpath, ctx);
 +		if (perr != 0) {
-+			printf("SWEET STAGE: [d14g3] parent dirs for %s failed (%d)\n", fullpath, perr);
++			printf("SWEET STAGE: [d14g4] parent dirs for %s failed (%d)\n", fullpath, perr);
 +			errors++;
 +			continue;
 +		}
@@ -1899,7 +1899,7 @@ index 0000000..f2781f0
 +		mode_t mode = (mode_t)((fmode & 0777u) != 0u ? (fmode & 0777u) : 0755u);
 +		int werr = stage_write_file(fullpath, payload, fsize, mode, ctx);
 +		if (werr != 0) {
-+			printf("SWEET STAGE: [d14g3] write %s (%llu B) failed (%d)\n",
++			printf("SWEET STAGE: [d14g4] write %s (%llu B) failed (%d)\n",
 +			    fullpath, (unsigned long long)fsize, werr);
 +			errors++;
 +		} else {
@@ -1909,7 +1909,7 @@ index 0000000..f2781f0
 +	}
 +
 +	kfree_data(rbuf, STAGE_READ_CHUNK);
-+	printf("SWEET STAGE: [d14g3] /poplar ready (wrote=%u skipped=%u errors=%u bytes=%llu)\n",
++	printf("SWEET STAGE: [d14g4] /poplar ready (wrote=%u skipped=%u errors=%u bytes=%llu)\n",
 +	    wrote, skipped, errors, (unsigned long long)wrote_bytes);
 +}
 +
@@ -1945,7 +1945,7 @@ index 0000000..f2781f0
 +			if (rerr == 0) {
 +				moved++;
 +			} else {
-+				printf("SWEET STAGE: [d14g3] rename %s -> %s failed (%d)\n", src, dst, rerr);
++				printf("SWEET STAGE: [d14g4] rename %s -> %s failed (%d)\n", src, dst, rerr);
 +				app_errs++;
 +			}
 +		}
@@ -2007,7 +2007,7 @@ index 0000000..f2781f0
 +		}
 +	}
 +
-+	printf("SWEET STAGE: [d14g3] stock apps moved=%u already=%u err=%u ls_cleared=%u sb_cleared=%u chrono_cleared=%u\n",
++	printf("SWEET STAGE: [d14g4] stock apps moved=%u already=%u err=%u ls_cleared=%u sb_cleared=%u chrono_cleared=%u\n",
 +	    moved, already, app_errs, ls_cleared, sb_cleared, chrono_cleared);
 +}
 +
@@ -2110,7 +2110,7 @@ index 0000000..f2781f0
 +	if (names != NULL) {
 +		kfree_data(names, list_bytes);
 +	}
-+	printf("SWEET STAGE: [d14g3] tmp+audio mobile_tmp=%d hal_moved=%u poplar_audio=%d virtual_audio=%d\n",
++	printf("SWEET STAGE: [d14g4] tmp+audio mobile_tmp=%d hal_moved=%u poplar_audio=%d virtual_audio=%d\n",
 +	    mobile_tmp_ok, hal_moved, poplar_audio_ok, virtual_audio_ok);
 +}
 +
@@ -2225,7 +2225,7 @@ index 163fce1..08d79ab 100644
  		sweet_iolog_parsed = 1;
  	}
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
-index aa0ce39..9764feb 100644
+index aa0ce39..8e1ee04 100644
 --- a/iokit/Kernel/arm/PoplarAdreno.cpp
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
 @@ -89,6 +89,8 @@ void PoplarGPUStart(void);
@@ -2268,7 +2268,7 @@ index aa0ce39..9764feb 100644
  		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && g_watch_told_phys != phys) {
  			g_watch_told_phys = phys;
 -			IOLog("SWEET GPU: [d14b] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
-+			IOLog("SWEET GPU: [d14g3] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
++			IOLog("SWEET GPU: [d14g4] BUS HUNG accessing %s at 0x%08x (%llu ms)\n",
  			    name != NULL ? name : "?", phys, ns / NSEC_PER_MSEC);
  		}
  	}
@@ -2295,7 +2295,7 @@ index aa0ce39..9764feb 100644
  	uint32_t far_hi = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x64u);
  	uint32_t fsynr0 = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x68u);
 -	IOLog("SWEET GPU: [d14b] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
-+	IOLog("SWEET GPU: [d14g3] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
++	IOLog("SWEET GPU: [d14g4] SMMU[%s] gfsr=0x%08x cb0_fsr=0x%08x far=0x%08x%08x fsynr0=0x%08x\n",
  	    tag, gfsr, fsr, far_hi, far_lo, fsynr0);
  }
  
@@ -2304,7 +2304,7 @@ index aa0ce39..9764feb 100644
  	uint32_t rptr = gpu_rd(0x0806u);
  	uint32_t shadow = *(volatile uint32_t *)g_scratch.va;
 -	IOLog("SWEET GPU: [d14b] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
-+	IOLog("SWEET GPU: [d14g3] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
++	IOLog("SWEET GPU: [d14g4] ring[%s] timeout rptr=%u shadow=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
  	    tag, rptr, shadow, want, gpu_rd(0x04f5u), gpu_rd(0x04e1u),
  	    gpu_rd(0x0b1au), gpu_rd(0x0b1bu), gpu_rd(0x0b1cu), gpu_rd(0xf400u));
  	smmu_log_fault(tag);
@@ -2313,7 +2313,7 @@ index aa0ce39..9764feb 100644
      uint16_t *s1_boot_mv_out)
  {
 -	IOLog("SWEET GPU: [d14b] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
-+	IOLog("SWEET GPU: [d14g3] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
++	IOLog("SWEET GPU: [d14g4] step 1: read-only audit (PM8005 S1, GCC GPU, vendor fw)\n");
  	(void)sweet_spmi_init();
  
  	uint16_t s1_apid = 0xffffu;
@@ -2322,7 +2322,7 @@ index aa0ce39..9764feb 100644
  	}
  	*s1_boot_mv_out = mv;
 -	IOLog("SWEET GPU: [d14b] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
-+	IOLog("SWEET GPU: [d14g3] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
++	IOLog("SWEET GPU: [d14g4] PM8005 S1 apid=%u owner=%u sub=0x%02x st1=0x%02x mv=%u mode=0x%02x en=0x%02x step=0x%02x\n",
  	    (unsigned)s1_apid, (unsigned)s1_owner, (unsigned)subtype, (unsigned)st1,
  	    (unsigned)mv, (unsigned)mode, (unsigned)en, (unsigned)step_ctl);
  
@@ -2334,7 +2334,7 @@ index aa0ce39..9764feb 100644
  	if (g_gcc46 == NULL || g_gcc52 == NULL || g_gcc71 == NULL ||
  	    g_gcc88 == NULL || g_gpucc == NULL) {
 -		IOLog("SWEET GPU: [d14b] GCC/GPUCC map failed\n");
-+		IOLog("SWEET GPU: [d14g3] GCC/GPUCC map failed\n");
++		IOLog("SWEET GPU: [d14g4] GCC/GPUCC map failed\n");
  		return false;
  	}
  
@@ -2343,11 +2343,11 @@ index aa0ce39..9764feb 100644
  		uint32_t gx_g = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR);
  		uint32_t gfx_c = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR);
 -		IOLog("SWEET GPU: [d14b] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
-+		IOLog("SWEET GPU: [d14g3] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
++		IOLog("SWEET GPU: [d14g4] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x gbimc=0x%08x misc=0x%08x iref=0x%08x GPUCC pll=0x%08x cx=0x%08x gx=0x%08x gfx=0x%08x\n",
  		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref, pll_m, cx_g, gx_g, gfx_c);
  	} else {
 -		IOLog("SWEET GPU: [d14b] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
-+		IOLog("SWEET GPU: [d14g3] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
++		IOLog("SWEET GPU: [d14g4] GCC bimc=0x%08x vote1=0x%08x ahb=0x%08x(off,skip_gpucc) gbimc=0x%08x misc=0x%08x iref=0x%08x\n",
  		    bimc, vote1, cfg_ahb, gpu_bimc, gpu_misc, iref);
  	}
  
@@ -2356,7 +2356,7 @@ index aa0ce39..9764feb 100644
  	    &fw->zap_min_a, &fw->zap_max_a, &fw->zap_seg_cnt);
  
 -	IOLog("SWEET GPU: [d14b] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
-+	IOLog("SWEET GPU: [d14g3] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
++	IOLog("SWEET GPU: [d14g4] vendor fw pm4=%zuB(v0x%x) pfp=%zuB(v0x%x) zap_mdt=%zuB(ok=%d segs=%u span=0x%x..0x%x)\n",
  	    fw->pm4_sz, pm4_ver, fw->pfp_sz, pfp_ver, fw->zap_mdt_sz,
  	    mdt_ok ? 1 : 0, fw->zap_seg_cnt, fw->zap_min_a, fw->zap_max_a);
  	return pm4_ok && fw->pm4_sz > 4u && pfp_ok && fw->pfp_sz > 4u && mdt_ok;
@@ -2365,13 +2365,13 @@ index aa0ce39..9764feb 100644
  step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
  {
 -	IOLog("SWEET GPU: [d14b] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
-+	IOLog("SWEET GPU: [d14g3] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
++	IOLog("SWEET GPU: [d14g4] step 2: power PM8005 S1 (%umV), GCC/GPUCC (%uMHz%s), CX/GX GDSCs, A540 RBCCU/SPTP\n",
  	    (unsigned)target_mv, opp->mhz, use_gpll0 ? ",gpll0" : "");
  	step_pause();
  
  	if (sweet_spmi_set_pm8005_s1(target_mv, true) != 0) {
 -		IOLog("SWEET GPU: [d14b] PM8005 S1 enable failed\n");
-+		IOLog("SWEET GPU: [d14g3] PM8005 S1 enable failed\n");
++		IOLog("SWEET GPU: [d14g4] PM8005 S1 enable failed\n");
  		return false;
  	}
  	IODelay(600);
@@ -2380,7 +2380,7 @@ index aa0ce39..9764feb 100644
  	g_active_mv = actual_mv;
  	if (!vreg_ok || en != 0x80u) {
 -		IOLog("SWEET GPU: [d14b] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
-+		IOLog("SWEET GPU: [d14g3] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
++		IOLog("SWEET GPU: [d14g4] PM8005 S1 not ready st1=0x%02x mv=%u en=0x%02x\n",
  		    (unsigned)st1, (unsigned)actual_mv, (unsigned)en);
  		return false;
  	}
@@ -2397,7 +2397,7 @@ index aa0ce39..9764feb 100644
  	IODelay(10);
  	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
 -		IOLog("SWEET GPU: [d14b] GPU_CX GDSC timeout (0x%08x)\n",
-+		IOLog("SWEET GPU: [d14g3] GPU_CX GDSC timeout (0x%08x)\n",
++		IOLog("SWEET GPU: [d14g4] GPU_CX GDSC timeout (0x%08x)\n",
  		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_CX_GDSCR));
  		return false;
  	}
@@ -2406,7 +2406,7 @@ index aa0ce39..9764feb 100644
  	IODelay(10);
  	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
 -		IOLog("SWEET GPU: [d14b] GPU_GX GDSC timeout (0x%08x)\n",
-+		IOLog("SWEET GPU: [d14g3] GPU_GX GDSC timeout (0x%08x)\n",
++		IOLog("SWEET GPU: [d14g4] GPU_GX GDSC timeout (0x%08x)\n",
  		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR));
  		return false;
  	}
@@ -2414,7 +2414,7 @@ index aa0ce39..9764feb 100644
  	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_RETAIN_PERIPH | CBCR_EN);
  	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
 -		IOLog("SWEET GPU: [d14b] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
-+		IOLog("SWEET GPU: [d14g3] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
++		IOLog("SWEET GPU: [d14g4] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
  		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR));
  		return false;
  	}
@@ -2423,7 +2423,7 @@ index aa0ce39..9764feb 100644
  	g_gpu = (volatile uint8_t *)ml_io_map_unmappable(GPU_PA, GPU_SIZE, VM_WIMG_IO);
  	if (g_gpu == NULL) {
 -		IOLog("SWEET GPU: [d14b] GPU MMIO map failed\n");
-+		IOLog("SWEET GPU: [d14g3] GPU MMIO map failed\n");
++		IOLog("SWEET GPU: [d14g4] GPU MMIO map failed\n");
  		return false;
  	}
  	uint32_t rbbm_st = gpu_rd(0x4f5u);
@@ -2432,7 +2432,7 @@ index aa0ce39..9764feb 100644
  	gpu_rmw(0xa880u, 0u, 1u);    /* CNTL_IP_CLK_ENABLE = 1 */
  
 -	IOLog("SWEET GPU: [d14b] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
-+	IOLog("SWEET GPU: [d14g3] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
++	IOLog("SWEET GPU: [d14g4] powered %uMHz(%s) s1=%umV(st1=0x%02x) rbbm=0x%08x vbif=0x%08x aon_dt=%llu rbccu=%d sptp=%d\n",
  	    g_active_mhz, pll_locked ? "pll0" : "gpll0", (unsigned)actual_mv, (unsigned)st1,
  	    rbbm_st, vbif_ver, aon_dt, rbccu_ok ? 1 : 0, sptp_ok ? 1 : 0);
  	return rbccu_ok && sptp_ok;
@@ -2441,21 +2441,21 @@ index aa0ce39..9764feb 100644
  		g_vdd_on = false;
  	}
 -	IOLog("SWEET GPU: [d14b] powered down unused GPU rails/clocks\n");
-+	IOLog("SWEET GPU: [d14g3] powered down unused GPU rails/clocks\n");
++	IOLog("SWEET GPU: [d14g4] powered down unused GPU rails/clocks\n");
  }
  
  static bool
  step3_smmu_and_buffers(const struct fw_cache *fw, bool prog_impl)
  {
 -	IOLog("SWEET GPU: [d14b] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
-+	IOLog("SWEET GPU: [d14g3] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
++	IOLog("SWEET GPU: [d14g4] step 3: SMMU CB0 (0x05040000, impl=%d) + ring/scratch/pm4/pfp\n",
  	    prog_impl ? 1 : 0);
  	step_pause();
  
  	g_smmu = (volatile uint8_t *)ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
  	if (g_smmu == NULL) {
 -		IOLog("SWEET GPU: [d14b] SMMU map failed\n");
-+		IOLog("SWEET GPU: [d14g3] SMMU map failed\n");
++		IOLog("SWEET GPU: [d14g4] SMMU map failed\n");
  		return false;
  	}
  	uint32_t idr0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x20u);
@@ -2464,7 +2464,7 @@ index aa0ce39..9764feb 100644
  	uint32_t cba2r0 = mmio_rd("smmu", SMMU_PA, g_smmu, 0x1800u);
  	uint32_t cb0_sctlr = mmio_rd("smmu", SMMU_PA, g_smmu, SMMU_CB0);
 -	IOLog("SWEET GPU: [d14b] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr=0x%08x/0x%08x/0x%08x s2cr=0x%08x/0x%08x/0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
-+	IOLog("SWEET GPU: [d14g3] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr=0x%08x/0x%08x/0x%08x s2cr=0x%08x/0x%08x/0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
++	IOLog("SWEET GPU: [d14g4] SMMU pre idr=0x%08x/0x%08x/0x%08x scr0=0x%08x gfsr=0x%08x smr=0x%08x/0x%08x/0x%08x s2cr=0x%08x/0x%08x/0x%08x cbar0=0x%08x cba2r0=0x%08x cb0=0x%08x\n",
  	    idr0, idr1, idr2, scr0, gfsr, smr0, smr1, smr2, s2cr0, s2cr1, s2cr2, cbar0, cba2r0, cb0_sctlr);
  
  	/* Pick an existing valid SMR matching SID 0 if XBL left one active, else first free SMR. */
@@ -2473,7 +2473,7 @@ index aa0ce39..9764feb 100644
  
  	if (g_l1.va == NULL && !pt_alloc(&g_l1)) {
 -		IOLog("SWEET GPU: [d14b] SMMU L1 alloc failed\n");
-+		IOLog("SWEET GPU: [d14g3] SMMU L1 alloc failed\n");
++		IOLog("SWEET GPU: [d14g4] SMMU L1 alloc failed\n");
  		return false;
  	}
  	mmio_wr("smmu", SMMU_PA, g_smmu, SMMU_CB0 + 0x000u, 0u);          /* CB0_SCTLR = off */
@@ -2482,7 +2482,7 @@ index aa0ce39..9764feb 100644
  	    (rb_cbar & 0x30000u) != 0x10000u || (rb_sctlr & 1u) != 1u ||
  	    rb_ttbr_lo != (uint32_t)g_l1.pa) {
 -		IOLog("SWEET GPU: [d14b] SMMU verify failed match=%u smr=0x%08x s2cr=0x%08x cbar=0x%08x sctlr=0x%08x ttbr_lo=0x%08x(want 0x%08x)\n",
-+		IOLog("SWEET GPU: [d14g3] SMMU verify failed match=%u smr=0x%08x s2cr=0x%08x cbar=0x%08x sctlr=0x%08x ttbr_lo=0x%08x(want 0x%08x)\n",
++		IOLog("SWEET GPU: [d14g4] SMMU verify failed match=%u smr=0x%08x s2cr=0x%08x cbar=0x%08x sctlr=0x%08x ttbr_lo=0x%08x(want 0x%08x)\n",
  		    match, rb_smr, rb_s2cr, rb_cbar, rb_sctlr, rb_ttbr_lo, (uint32_t)g_l1.pa);
  		return false;
  	}
@@ -2491,7 +2491,7 @@ index aa0ce39..9764feb 100644
  	    !kbuf_alloc(&g_pm4, fw->pm4_sz - 4u) || !kbuf_map_gpu(&g_pm4, true) ||
  	    !kbuf_alloc(&g_pfp, fw->pfp_sz - 4u) || !kbuf_map_gpu(&g_pfp, true)) {
 -		IOLog("SWEET GPU: [d14b] CP buffer alloc/map failed\n");
-+		IOLog("SWEET GPU: [d14g3] CP buffer alloc/map failed\n");
++		IOLog("SWEET GPU: [d14g4] CP buffer alloc/map failed\n");
  		return false;
  	}
  	memcpy(g_pm4.va, fw->pm4 + 4u, fw->pm4_sz - 4u);
@@ -2500,7 +2500,7 @@ index aa0ce39..9764feb 100644
  	smmu_tlb_flush();
  
 -	IOLog("SWEET GPU: [d14b] SMMU CB0 ready match=%u ttbr0=0x%llx scr0=0x%08x sctlr=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
-+	IOLog("SWEET GPU: [d14g3] SMMU CB0 ready match=%u ttbr0=0x%llx scr0=0x%08x sctlr=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
++	IOLog("SWEET GPU: [d14g4] SMMU CB0 ready match=%u ttbr0=0x%llx scr0=0x%08x sctlr=0x%08x ring=0x%llx pm4=0x%llx pfp=0x%llx scratch=0x%llx\n",
  	    match, g_l1.pa, mmio_rd("smmu", SMMU_PA, g_smmu, 0x00u), rb_sctlr,
  	    g_ring.iova, g_pm4.iova, g_pfp.iova, g_scratch.iova);
  	return true;
@@ -2509,7 +2509,7 @@ index aa0ce39..9764feb 100644
  		{ 0x0e80u, 4u }, { 0x10000u, 15u },
  	};
 -	IOLog("SWEET GPU: [d14b] step 4: A540 regs, CP_PROTECT, unhalt CP, CP_ME_INIT\n");
-+	IOLog("SWEET GPU: [d14g3] step 4: A540 regs, CP_PROTECT, unhalt CP, CP_ME_INIT\n");
++	IOLog("SWEET GPU: [d14g4] step 4: A540 regs, CP_PROTECT, unhalt CP, CP_ME_INIT\n");
  	step_pause();
  
  	/* a540_vbif[] */
@@ -2518,7 +2518,7 @@ index aa0ce39..9764feb 100644
  		return false;
  	}
 -	IOLog("SWEET GPU: [d14b] CP_ME_INIT OK (rptr=%u/%u status=0x%08x secvid=0x%x)\n",
-+	IOLog("SWEET GPU: [d14g3] CP_ME_INIT OK (rptr=%u/%u status=0x%08x secvid=0x%x)\n",
++	IOLog("SWEET GPU: [d14g4] CP_ME_INIT OK (rptr=%u/%u status=0x%08x secvid=0x%x)\n",
  	    gpu_rd(0x0806u), g_wptr % RB_DWORDS, gpu_rd(0x04f5u), gpu_rd(0xf400u));
  	return true;
  }
@@ -2527,21 +2527,21 @@ index aa0ce39..9764feb 100644
  	static struct gpu_kbuf g_zap_meta;
  	uint32_t span = fw->zap_max_a - fw->zap_min_a;
 -	IOLog("SWEET GPU: [d14b] TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
-+	IOLog("SWEET GPU: [d14g3] TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
++	IOLog("SWEET GPU: [d14g4] TZ a540_zap PAS 13 into 0x%llx (span=0x%x)\n",
  	    ZAP_REGION_PA, span);
  
  	if (g_zap_meta.va == NULL && !kbuf_alloc(&g_zap_meta, round_page(fw->zap_mdt_sz))) {
 -		IOLog("SWEET GPU: [d14b] zap meta alloc failed\n");
-+		IOLog("SWEET GPU: [d14g3] zap meta alloc failed\n");
++		IOLog("SWEET GPU: [d14g4] zap meta alloc failed\n");
 +		return false;
 +	}
 +	if ((g_zap_meta.pa >> 32) != 0) {
-+		IOLog("SWEET GPU: [d14g3] zap meta pa=0x%llx exceeds 32-bit\n", g_zap_meta.pa);
++		IOLog("SWEET GPU: [d14g4] zap meta pa=0x%llx exceeds 32-bit\n", g_zap_meta.pa);
  		return false;
  	}
  	if (fw->zap_mdt_sz > g_zap_meta.size) {
 -		IOLog("SWEET GPU: [d14b] zap meta size %zu exceeds buffer %llu\n",
-+		IOLog("SWEET GPU: [d14g3] zap meta size %zu exceeds buffer %llu\n",
++		IOLog("SWEET GPU: [d14g4] zap meta size %zu exceeds buffer %llu\n",
  		    fw->zap_mdt_sz, g_zap_meta.size);
  		return false;
  	}
@@ -2550,14 +2550,14 @@ index aa0ce39..9764feb 100644
  	}
  	if (st != 0 || res != 0) {
 -		IOLog("SWEET GPU: [d14b] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
-+		IOLog("SWEET GPU: [d14g3] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
++		IOLog("SWEET GPU: [d14g4] zap init_image failed st=0x%llx res=0x%llx\n", st, res);
  		return false;
  	}
  	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_MEM_SETUP), 3u,
  	    GPU_PAS_ID, ZAP_REGION_PA, span, &res);
  	if (st != 0 || res != 0) {
 -		IOLog("SWEET GPU: [d14b] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
-+		IOLog("SWEET GPU: [d14g3] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
++		IOLog("SWEET GPU: [d14g4] zap mem_setup failed st=0x%llx res=0x%llx\n", st, res);
  		return false;
  	}
  
@@ -2566,7 +2566,7 @@ index aa0ce39..9764feb 100644
  	vm_offset_t dst_va = ml_io_map_unmappable((vm_offset_t)ZAP_REGION_PA, map_sz, VM_WIMG_WCOMB);
  	if (dst_va == 0) {
 -		IOLog("SWEET GPU: [d14b] zap region map failed (size=0x%lx)\n", (unsigned long)map_sz);
-+		IOLog("SWEET GPU: [d14g3] zap region map failed (size=0x%lx)\n", (unsigned long)map_sz);
++		IOLog("SWEET GPU: [d14g4] zap region map failed (size=0x%lx)\n", (unsigned long)map_sz);
  		return false;
  	}
  	volatile uint8_t *dst = (volatile uint8_t *)dst_va;
@@ -2575,14 +2575,14 @@ index aa0ce39..9764feb 100644
  		size_t seg_sz = 0;
  		if (!vendor_fw_read(bpath, &seg, &seg_sz, span)) {
 -			IOLog("SWEET GPU: [d14b] missing zap segment %s\n", bpath);
-+			IOLog("SWEET GPU: [d14g3] missing zap segment %s\n", bpath);
++			IOLog("SWEET GPU: [d14g4] missing zap segment %s\n", bpath);
  			ml_io_unmap(dst_va, map_sz);
  			return false;
  		}
  		uint32_t at = p_paddr - fw->zap_min_a;
  		if (at > span || seg_sz > (size_t)(span - at)) {
 -			IOLog("SWEET GPU: [d14b] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
-+			IOLog("SWEET GPU: [d14g3] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
++			IOLog("SWEET GPU: [d14g4] zap segment %s out of range at=0x%x sz=%zu span=0x%x\n",
  			    bpath, at, seg_sz, span);
  			IOFreeData(seg, seg_sz);
  			ml_io_unmap(dst_va, map_sz);
@@ -2591,7 +2591,7 @@ index aa0ce39..9764feb 100644
  	st = poplar_scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1u, GPU_PAS_ID, 0, 0, &res);
  	if (st != 0 || res != 0) {
 -		IOLog("SWEET GPU: [d14b] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
-+		IOLog("SWEET GPU: [d14g3] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
++		IOLog("SWEET GPU: [d14g4] zap auth_and_reset failed st=0x%llx res=0x%llx (segs=%u)\n",
  		    st, res, loaded);
  		return false;
  	}
@@ -2599,11 +2599,11 @@ index aa0ce39..9764feb 100644
  		uint64_t bres = 0;
  		uint64_t bst = poplar_scm(SCM_FN(SCM_SVC_BOOT, 0x0au), 2u, 0, GPU_PAS_ID, 0, &bres);
 -		IOLog("SWEET GPU: [d14b] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
-+		IOLog("SWEET GPU: [d14g3] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
++		IOLog("SWEET GPU: [d14g4] zap auth OK (segs=%u, boot_resume st=0x%llx res=0x%llx)\n",
  		    loaded, bst, bres);
  	} else {
 -		IOLog("SWEET GPU: [d14b] zap auth OK (segs=%u)\n", loaded);
-+		IOLog("SWEET GPU: [d14g3] zap auth OK (segs=%u)\n", loaded);
++		IOLog("SWEET GPU: [d14g4] zap auth OK (segs=%u)\n", loaded);
  	}
  	return true;
  }
@@ -2612,7 +2612,7 @@ index aa0ce39..9764feb 100644
      const struct gpu_opp *opp, bool settle_opp_mv)
  {
 -	IOLog("SWEET GPU: [d14b] step 5: TZ a540_zap PAS 13, CP_SET_SECURE_MODE(0), fence smoke test\n");
-+	IOLog("SWEET GPU: [d14g3] step 5: TZ a540_zap PAS 13, CP_SET_SECURE_MODE(0), fence smoke test\n");
++	IOLog("SWEET GPU: [d14g4] step 5: TZ a540_zap PAS 13, CP_SET_SECURE_MODE(0), fence smoke test\n");
  	step_pause();
  
  	if (!zap_load_and_auth(fw, boot_resume)) {
@@ -2621,7 +2621,7 @@ index aa0ce39..9764feb 100644
  
  	if (got_magic != SMOKE_MAGIC_VAL || got_fence != g_seqno || secvid != 0u) {
 -		IOLog("SWEET GPU: [d14b] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x irq=0x%08x hw_flt=0x%08x prot=0x%08x\n",
-+		IOLog("SWEET GPU: [d14g3] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x irq=0x%08x hw_flt=0x%08x prot=0x%08x\n",
++		IOLog("SWEET GPU: [d14g4] smoke mismatch magic=0x%08x(want 0x%08x) fence=%u(want %u) secvid=0x%x status=0x%08x irq=0x%08x hw_flt=0x%08x prot=0x%08x\n",
  		    got_magic, SMOKE_MAGIC_VAL, got_fence, g_seqno, secvid, rbbm_st,
  		    gpu_rd(0x04e1u), gpu_rd(0x0b1au), gpu_rd(0x0b1cu));
  		smmu_log_fault("smoke_bad");
@@ -2630,7 +2630,7 @@ index aa0ce39..9764feb 100644
  	}
  	rbbm_st = gpu_rd(0x04f5u);
 -	IOLog("SWEET GPU: [d14b] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
-+	IOLog("SWEET GPU: [d14g3] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
++	IOLog("SWEET GPU: [d14g4] A540 CP READY (mhz=%u mv=%u secvid=0x%x mem=0x%08x fence=%u rptr=%u/%u status=0x%08x)\n",
  	    g_active_mhz, (unsigned)g_active_mv, secvid, got_magic, got_fence,
  	    rptr, g_wptr % RB_DWORDS, rbbm_st);
  	return true;
@@ -2641,7 +2641,7 @@ index aa0ce39..9764feb 100644
 -	uint32_t delay_ms = 8000u;
 -	uint32_t want_mhz = 342u;
 +	uint32_t delay_ms = 1500u;
-+	uint32_t want_mhz = 596u;
++	uint32_t want_mhz = 710u;
  	uint32_t want_mv = 0u;
  	uint32_t use_gpll0 = 0u;
  	uint32_t smmu_impl = 1u;
@@ -2650,13 +2650,13 @@ index aa0ce39..9764feb 100644
  	bool ok = step1_audit(&fw, &s1_apid, &s1_owner, &s1_boot_mv);
  	if (!ok || max_step < 2u) {
 -		IOLog("SWEET GPU: [d14b] stopped after step 1 (ok=%d max_step=%u)\n",
-+		IOLog("SWEET GPU: [d14g3] stopped after step 1 (ok=%d max_step=%u)\n",
++		IOLog("SWEET GPU: [d14g4] stopped after step 1 (ok=%d max_step=%u)\n",
  		    ok ? 1 : 0, max_step);
  		goto done;
  	}
  	if (s1_apid == 0xffffu || s1_owner != 0u) {
 -		IOLog("SWEET GPU: [d14b] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
-+		IOLog("SWEET GPU: [d14g3] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
++		IOLog("SWEET GPU: [d14g4] PM8005 S1 unavailable or not EE0-owned (apid=%u owner=%u)\n",
  		    (unsigned)s1_apid, (unsigned)s1_owner);
  		goto done;
  	}
@@ -2665,21 +2665,21 @@ index aa0ce39..9764feb 100644
  	if (!step2_power_and_clocks(opp, target_mv, use_gpll0 != 0u) || max_step < 3u) {
  		if (max_step < 3u) {
 -			IOLog("SWEET GPU: [d14b] stopped after step 2\n");
-+			IOLog("SWEET GPU: [d14g3] stopped after step 2\n");
++			IOLog("SWEET GPU: [d14g4] stopped after step 2\n");
  		}
  		goto done;
  	}
  	if (!step3_smmu_and_buffers(&fw, smmu_impl != 0u) || max_step < 4u) {
  		if (max_step < 4u) {
 -			IOLog("SWEET GPU: [d14b] stopped after step 3\n");
-+			IOLog("SWEET GPU: [d14g3] stopped after step 3\n");
++			IOLog("SWEET GPU: [d14g4] stopped after step 3\n");
  		}
  		goto done;
  	}
  	if (!step4_cp_me_init() || max_step < 5u) {
  		if (max_step < 5u) {
 -			IOLog("SWEET GPU: [d14b] stopped after step 4\n");
-+			IOLog("SWEET GPU: [d14g3] stopped after step 4\n");
++			IOLog("SWEET GPU: [d14g4] stopped after step 4\n");
  		}
  		goto done;
  	}
@@ -2688,7 +2688,7 @@ index aa0ce39..9764feb 100644
  	(void)PE_parse_boot_argn("poplargpu", &on, sizeof(on));
  	if (on == 0u) {
 -		IOLog("SWEET GPU: [d14b] disabled by poplargpu=0\n");
-+		IOLog("SWEET GPU: [d14g3] disabled by poplargpu=0\n");
++		IOLog("SWEET GPU: [d14g4] disabled by poplargpu=0\n");
  		return;
  	}
  	thread_t th = NULL;
@@ -2697,12 +2697,12 @@ index aa0ce39..9764feb 100644
  	}
  	if (g_gpu == NULL) {
 -		IOLog("SWEET GPU: [d14b] report[%s] unmapped done=%u/%u\n",
-+		IOLog("SWEET GPU: [d14g3] report[%s] unmapped done=%u/%u\n",
++		IOLog("SWEET GPU: [d14g4] report[%s] unmapped done=%u/%u\n",
  		    why ? why : "?", done_fence, g_seqno);
  		return;
  	}
 -	IOLog("SWEET GPU: [d14b] report[%s] done=%u/%u rptr=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
-+	IOLog("SWEET GPU: [d14g3] report[%s] done=%u/%u rptr=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
++	IOLog("SWEET GPU: [d14g4] report[%s] done=%u/%u rptr=%u wptr=%u status=0x%08x irq=0x%08x hw_flt=0x%08x ahb_flt=0x%08x prot=0x%08x secvid=0x%x\n",
  	    why ? why : "?", done_fence, g_seqno, gpu_rd(0x0806u), g_wptr % RB_DWORDS,
  	    gpu_rd(0x04f5u), gpu_rd(0x04e1u), gpu_rd(0x0b1au), gpu_rd(0x0b1bu),
  	    gpu_rd(0x0b1cu), gpu_rd(0xf400u));
@@ -2717,7 +2717,7 @@ index aa0ce39..9764feb 100644
  		IOLockUnlock(g_hw_lock);
  		return 0u;
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
-index 3575253..29049a3 100644
+index 3575253..c01b554 100644
 --- a/iokit/Kernel/arm/PoplarGPU.cpp
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
 @@ -145,6 +145,8 @@ struct poplar_show {
@@ -2729,8 +2729,12 @@ index 3575253..29049a3 100644
  #define MSM_SUBMIT_CMD_BUF              1u
  #define MSM_SUBMIT_CMD_IB_TARGET_BUF    2u
  #define MSM_SUBMIT_CMD_CTX_RESTORE_BUF  3u
-@@ -159,10 +161,11 @@ struct poplar_show {
- #define GPU_ASK_AGAIN_US                200u
+@@ -156,13 +158,14 @@ struct poplar_show {
+ #define GPU_SUBMIT_BOS                  8192u
+ #define GPU_SUBMIT_RELOCS_MAX           4096u
+ #define GPU_PATIENCE_MS                 5000u
+-#define GPU_ASK_AGAIN_US                200u
++#define GPU_ASK_AGAIN_US                50u
  #define GPU_PUSH_AGAIN_MS               4u
  #define GPU_LEFT                        64u
 -#define GPU_KEPT                        48u
@@ -2770,7 +2774,7 @@ index 3575253..29049a3 100644
  		told++;
  		absolutetime_to_nanoseconds(mach_continuous_time(), &now);
 -		IOLog("SWEET GPU: [d14b] wait for fence %u until %lld.%09lld s asked at %llu.%09llu s: already past\n",
-+		IOLog("SWEET GPU: [d14g3] wait for fence %u until %lld.%09lld s asked at %llu.%09llu s: already past\n",
++		IOLog("SWEET GPU: [d14g4] wait for fence %u until %lld.%09lld s asked at %llu.%09llu s: already past\n",
  		    fence, when->seconds, when->nanoseconds, now / NSEC_PER_SEC, now % NSEC_PER_SEC);
  	}
  }
@@ -2779,7 +2783,7 @@ index 3575253..29049a3 100644
  	setName("PoplarGPU");
  	registerService();
 -	IOLog("SWEET GPU: [d14b] PoplarGPU service registered (msm DRM 1.7, cached=%d)\n",
-+	IOLog("SWEET GPU: [d14g3] PoplarGPU service registered (msm DRM 1.7, cached=%d)\n",
++	IOLog("SWEET GPU: [d14g4] PoplarGPU service registered (msm DRM 1.7, cached=%d)\n",
  	    gGPUCached ? 1 : 0);
  	return true;
  }
@@ -2788,13 +2792,13 @@ index 3575253..29049a3 100644
  	    !gpu->init() || !gpu->attach(provider)) {
  		OSSafeReleaseNULL(gpu);
 -		IOLog("SWEET GPU: [d14b] PoplarGPU service creation failed\n");
-+		IOLog("SWEET GPU: [d14g3] PoplarGPU service creation failed\n");
++		IOLog("SWEET GPU: [d14g4] PoplarGPU service creation failed\n");
  		return;
  	}
  	if (!gpu->start(provider)) {
  		gpu->detach(provider);
 -		IOLog("SWEET GPU: [d14b] PoplarGPU service start failed\n");
-+		IOLog("SWEET GPU: [d14g3] PoplarGPU service start failed\n");
++		IOLog("SWEET GPU: [d14g4] PoplarGPU service start failed\n");
  	}
  	gpu->release();
  }
@@ -2811,7 +2815,7 @@ index 3575253..29049a3 100644
  		proc_selfname(name, sizeof(name));
  		if (opens++ < 32u) {
 -			IOLog("SWEET GPU: [d14b] client %s (open %u)\n", name, opens);
-+			IOLog("SWEET GPU: [d14g3] client %s (open %u)\n", name, opens);
++			IOLog("SWEET GPU: [d14g4] client %s (open %u)\n", name, opens);
  		}
  	}
  	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
@@ -2830,7 +2834,7 @@ index 3575253..29049a3 100644
  			}
  			if (said++ < 8u) {
 -				IOLog("SWEET GPU: [d14b] GPU still busy with freed buffer (%llu B): keeping mapped\n",
-+				IOLog("SWEET GPU: [d14g3] GPU still busy with freed buffer (%llu B): keeping mapped\n",
++				IOLog("SWEET GPU: [d14g4] GPU still busy with freed buffer (%llu B): keeping mapped\n",
  				    b->size);
  			}
  		} else if (b->surface == NULL && poplar_gpu_ready() &&
@@ -2839,7 +2843,7 @@ index 3575253..29049a3 100644
  		}
  		if (fLeftCount != 0u) {
 -			IOLog("SWEET GPU: [d14b] %u busy buffers left on client close\n", fLeftCount);
-+			IOLog("SWEET GPU: [d14g3] %u busy buffers left on client close\n", fLeftCount);
++			IOLog("SWEET GPU: [d14g4] %u busy buffers left on client close\n", fLeftCount);
  		}
  		IOLockUnlock(gGPULock);
  	}
@@ -2848,7 +2852,7 @@ index 3575253..29049a3 100644
  	if (handle == 0u || handle > GPU_BUFFERS || fBuffers[handle - 1u].memory == NULL) {
  		if (handle != 0u && fStrangers++ < 16u) {
 -			IOLog("SWEET GPU: [d14b] unknown buffer handle %u\n", handle);
-+			IOLog("SWEET GPU: [d14g3] unknown buffer handle %u\n", handle);
++			IOLog("SWEET GPU: [d14g4] unknown buffer handle %u\n", handle);
  		}
  		return NULL;
  	}
@@ -2857,7 +2861,7 @@ index 3575253..29049a3 100644
  	}
  	if (b == NULL || (b->address = poplar_gpu_address(size)) == 0) {
 -		IOLog("SWEET GPU: [d14b] out of %s for %llu B buffer\n",
-+		IOLog("SWEET GPU: [d14g3] out of %s for %llu B buffer\n",
++		IOLog("SWEET GPU: [d14g4] out of %s for %llu B buffer\n",
  		    b ? "GPU VA" : "handles", size);
  		return NULL;
  	}
@@ -2866,7 +2870,7 @@ index 3575253..29049a3 100644
  		poplar_gpu_unmap(b->address, size);
  		poplar_gpu_address_free(b->address, size);
 -		IOLog("SWEET GPU: [d14b] SMMU map failed for %llu B buffer\n", size);
-+		IOLog("SWEET GPU: [d14g3] SMMU map failed for %llu B buffer\n", size);
++		IOLog("SWEET GPU: [d14g4] SMMU map failed for %llu B buffer\n", size);
  		return NULL;
  	}
  	b->size = size;
@@ -2942,7 +2946,7 @@ index 3575253..29049a3 100644
  	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t)size, page_size);
  	if (memory == NULL) {
 -		IOLog("SWEET GPU: [d14b] gemNew %llu B OOM (%u buffers, %llu MB)\n",
-+		IOLog("SWEET GPU: [d14g3] gemNew %llu B OOM (%u buffers, %llu MB)\n",
++		IOLog("SWEET GPU: [d14g4] gemNew %llu B OOM (%u buffers, %llu MB)\n",
  		    size, fBufferCount, fBufferBytes >> 20);
  		return kIOReturnNoMemory;
  	}
@@ -3002,7 +3006,7 @@ index 3575253..29049a3 100644
  	if (request->nr_cmds == 0u || request->nr_cmds > GPU_SUBMIT_CMDS ||
  	    request->nr_bos == 0u || request->nr_bos > GPU_SUBMIT_BOS) {
 -		IOLog("SWEET GPU: [d14b] submit rejected: cmds=%u bos=%u\n",
-+		IOLog("SWEET GPU: [d14g3] submit rejected: cmds=%u bos=%u\n",
++		IOLog("SWEET GPU: [d14g4] submit rejected: cmds=%u bos=%u\n",
  		    request->nr_cmds, request->nr_bos);
  		return kIOReturnBadArgument;
  	}
@@ -3054,7 +3058,7 @@ index 3575253..29049a3 100644
  		if (b == NULL || (cmds[i].size & 3u) != 0u || (cmds[i].submit_offset & 3u) != 0u ||
  		    (uint64_t)cmds[i].submit_offset + cmds[i].size > b->size) {
 -			IOLog("SWEET GPU: [d14b] cmd[%u] invalid bo=%u off=%u sz=%u\n",
-+			IOLog("SWEET GPU: [d14g3] cmd[%u] invalid bo=%u off=%u sz=%u\n",
++			IOLog("SWEET GPU: [d14g4] cmd[%u] invalid bo=%u off=%u sz=%u\n",
  			    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size);
  			IOLockUnlock(gGPULock);
  			goto out;
@@ -3072,7 +3076,7 @@ index 3575253..29049a3 100644
  	}
  	if (fSubmits++ < 4u) {
 -		IOLog("SWEET GPU: [d14b] submit fence=%u cmds=%u ib0=0x%llx words=%u\n",
-+		IOLog("SWEET GPU: [d14g3] submit fence=%u cmds=%u ib0=0x%llx words=%u\n",
++		IOLog("SWEET GPU: [d14g4] submit fence=%u cmds=%u ib0=0x%llx words=%u\n",
  		    request->fence, count, addresses[0], words[0]);
  	}
  	gGPUStat.submissions++;
@@ -3081,7 +3085,7 @@ index 3575253..29049a3 100644
  		absolutetime_to_nanoseconds(gGPUStat.taking, &taking);
  		absolutetime_to_nanoseconds(gGPUStat.making, &making);
 -		IOLog("SWEET GPU: [d14b] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
-+		IOLog("SWEET GPU: [d14g3] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
++		IOLog("SWEET GPU: [d14g4] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
  		    gGPUStat.submissions, nanos / NSEC_PER_MSEC, gGPUStat.commands, gGPUStat.buffers,
  		    (gGPUStat.flushed >> 10) / gGPUStat.submissions,
  		    flushing / NSEC_PER_USEC / gGPUStat.submissions,
@@ -3122,12 +3126,12 @@ index 3575253..29049a3 100644
  		break;
  	default:
 -		IOLog("SWEET GPU: [d14b] unknown DRM selector 0x%x (%zu B)\n", selector, size);
-+		IOLog("SWEET GPU: [d14g3] unknown DRM selector 0x%x (%zu B)\n", selector, size);
++		IOLog("SWEET GPU: [d14g4] unknown DRM selector 0x%x (%zu B)\n", selector, size);
  		ret = kIOReturnUnsupported;
  		break;
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index cd6ce75..30752bb 100644
+index cd6ce75..aa4794a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -37,6 +37,7 @@
@@ -3588,7 +3592,7 @@ index cd6ce75..30752bb 100644
 +			}
 +		}
 +	}
-+	IOLog("SWEET FB: [d14g3] triple-buffer flip=%d shadow=%d phys=0x%llx/0x%llx/0x%llx vig0_src=0x%x\n",
++	IOLog("SWEET FB: [d14g4] triple-buffer flip=%d shadow=%d phys=0x%llx/0x%llx/0x%llx vig0_src=0x%x\n",
 +	    fFlipReady ? 1 : 0, fShadow != 0 ? 1 : 0,
 +	    fSlotPhys[0], fSlotPhys[1], fSlotPhys[2], vigSrc);
 +	uint16_t bootLvl = 2048u;
@@ -3621,13 +3625,13 @@ index cd6ce75..30752bb 100644
 +			}
 +			if (bl->attach(this)) {
 +				bl->registerService();
-+				IOLog("SWEET FB: [d14g3] AppleARMBacklight published (wled=%d init_nits=%u lvl=%u)\n",
++				IOLog("SWEET FB: [d14g4] AppleARMBacklight published (wled=%d init_nits=%u lvl=%u)\n",
 +				    fWledReady ? 1 : 0, initNits, (unsigned)fWledSavedLevel);
 +			}
 +		}
 +		OSSafeReleaseNULL(bl);
 +	} else {
-+		IOLog("SWEET FB: [d14g3] sweetbl=0: AppleARMBacklight skipped (wled=%d)\n",
++		IOLog("SWEET FB: [d14g4] sweetbl=0: AppleARMBacklight skipped (wled=%d)\n",
 +		    fWledReady ? 1 : 0);
 +	}
  	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
@@ -4085,7 +4089,7 @@ index cd6ce75..30752bb 100644
 +		OSObject *v = d->getObject(k);
 +		OSNumber *n = OSDynamicCast(OSNumber, v);
 +		if (logs++ < 24u) {
-+			IOLog("SWEET BL: [d14g3] %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
++			IOLog("SWEET BL: [d14g4] %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
 +			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0ULL);
 +		}
 +	}
@@ -4240,7 +4244,7 @@ index cd6ce75..30752bb 100644
 -	case kSweetFBSwapWait:
 +	case kSweetFBSwapWait: {
 +		AbsoluteTime deadline = 0;
-+		clock_interval_to_deadline(34, kMillisecondScale, &deadline);
++		clock_interval_to_deadline(120, kMillisecondScale, &deadline);
 +		IOLockLock(fFB->fLock);
 +		if (args->scalarInputCount >= 1 && args->scalarInput[0] != 0) {
 +			uint32_t want = (uint32_t)args->scalarInput[0];
@@ -4278,7 +4282,7 @@ index cd6ce75..30752bb 100644
 +}
  #endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 6ae1ab7..4992738 100644
+index 6ae1ab7..4f69b66 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -45,6 +45,8 @@
@@ -4334,6 +4338,53 @@ index 6ae1ab7..4992738 100644
  			s->memory = mem;
  			s->mapCache = kIOMapDefaultCache;
  			if (!sweet_surface_publish(s)) {
+@@ -1308,6 +1322,8 @@ IOReturn
+ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
+ {
+ 	unsigned int index;
++	SweetSurface *dead = NULL;
++	IOMemoryMap *deadData = NULL;
+ 	IOLockLock(fLock);
+ 	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index, true);
+ 	if (ref == NULL) {
+@@ -1315,22 +1331,31 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 	}
+ 	if (ref != NULL && --ref->count == 0) {
+ 		/*
+-		 * Unmap pixels immediately; keep the read-only state page of the last
+-		 * 256 released views mapped so concurrent IOSurfaceClientGetSeed reads
+-		 * in backboardd never fault on a freshly released view.
++		 * Drop pixel mapping and SweetSurface retain immediately so wired
++		 * surface RAM (s->memory) is freed now; keep only the 16 KB read-only
++		 * state page of the last 64 released views mapped in fZombies
++		 * (ref->state retains s->state internally) so concurrent
++		 * IOSurfaceClientGetSeed reads in backboardd never fault.
+ 		 */
+-		OSSafeReleaseNULL(ref->data);
+-		sweet_surface_put(ref->surface);
++		deadData = ref->data;
++		ref->data = NULL;
++		dead = ref->surface;
++		ref->surface = NULL;
+ 		ref->released = true;
+ 		ref->detached = false;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
+-			if (fZombies->getCount() > 256) {
++			if (fZombies->getCount() > 64) {
+ 				fZombies->removeObject(0);
+ 			}
+ 		}
+ 		fRefs->removeObject(index);
+ 	}
+ 	IOLockUnlock(fLock);
++	OSSafeReleaseNULL(deadData);
++	if (dead != NULL) {
++		sweet_surface_put(dead);
++		dead->release();
++	}
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
 diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
 index c4d56ff..7aad560 100644
 --- a/iokit/Kernel/arm/SweetSurface.h

@@ -158,6 +158,27 @@
     if (ctx->batch->barrier)
        fd6_barrier_flush<CHIP>(ctx->batch);
  
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.c
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
+@@ -138,9 +138,17 @@
+ fallback_use_bypass(struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   unsigned gmem_reason = batch->gmem_reason;
++
++   /* Darwin on poplar (a5xx+): CCU handles blending in sysmem/bypass mode;
++    * avoid full-FBO mem2gmem + gmem2mem passes on <=5-draw uncleared 2D
++    * blended batches (CoreAnimation glCopyTexSubImage2D icon label shadows).
++    */
++   if (batch->ctx->screen->gen >= 5)
++      gmem_reason &= ~FD_GMEM_BLEND_ENABLED;
+ 
+    /* Fallback logic if we have no historical data about the rendertarget: */
+-   if (batch->cleared || batch->gmem_reason ||
++   if (batch->cleared || gmem_reason ||
+        (batch->num_draws > 5) || (pfb->samples > 1)) {
+       return false;
+    }
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
 @@ -136,6 +136,9 @@

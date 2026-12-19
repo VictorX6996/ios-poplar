@@ -685,7 +685,8 @@ surface_changed(struct eagl *e, struct image *image)
 	 * Adding up 11 MB was 3-4 ms a frame (glBindTexture). A memory whose sum has stayed the
 	 * same for 30 looks in a row is added up every 2nd frame only, until it changes again (8 made app launches lag).
 	 */
-	if (image->quiet >= 30 && image->looked != 0 && e->frames + 1 - image->looked < 2) {
+	if (image->quiet >= 30 && image->looked != 0 &&
+	    e->frames + 1 - image->looked < (image->wrapped ? 4u : 2u)) {
 		return false;
 	}
 	image->looked = e->frames + 1;
@@ -812,6 +813,52 @@ surface_to_texture(struct eagl *e, struct image *image)
 	image->seed = IOSurfaceGetSeed(surface);
 	e->uploads++;
 	e->upload_bytes += row * (size_t)image->height;
+}
+
+/*
+ * Populate a newly attached target texture (currently bound to GL_TEXTURE_2D) from its
+ * GPU-backed IOSurface mirror without a non-coherent CPU read of IOSurfaceGetBaseAddress().
+ */
+static void
+mirror_to_target(struct eagl *e, struct image *image)
+{
+	GLint had_width = 0, had_height = 0, had_format = 0;
+	GLint want_format = (GLint)internal_format(image->internal, image->format);
+	GLint read = 0, draw = 0;
+	GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1000, &had_width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1001, &had_height);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &had_format);
+	if (had_width != image->width || had_height != image->height || had_format != want_format) {
+		glTexImage2D(image->to, 0, want_format, image->width, image->height, 0,
+		    image->format, image->type, NULL);
+	}
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	if (scissored) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
+	    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	if (scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	image->seed = IOSurfaceGetSeed(image->surface);
 }
 
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
@@ -1085,7 +1132,7 @@ frame_end(struct eagl *e, bool finished)
 		summary(e);
 	}
 	census_report();
-	if (e->frames == 600 && e->errors == 0) {
+	if (e->frames == 120 && e->errors == 0) {
 		check_errors = 0;
 	}
 	e->last_draws = e->draws;
@@ -3617,7 +3664,9 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	 * around, to be shown): a texture that is not the surface's memory starts with what the surface holds.
 	 */
 	began = now_us();
-	if (surface_mirrored(e, image) || !surface_shared(e, image)) {
+	if (surface_mirrored(e, image)) {
+		mirror_to_target(e, image);
+	} else if (!surface_shared(e, image)) {
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}

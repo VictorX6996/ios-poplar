@@ -445,11 +445,11 @@ posterboard_fixes(const char *args)
 	poster_orig_static_desc = (poster_desc_fn)method_setImplementation(static_d, (IMP)poster_static_desc_hook);
 	poster_orig_dynamic_desc = (poster_desc_fn)method_setImplementation(dynamic_d, (IMP)poster_dynamic_desc_hook);
 	poster_orig_create_desc = (poster_create_desc_fn)method_setImplementation(create_d, (IMP)poster_create_desc_hook);
-	fprintf(stderr, "poplar-inject: PosterBoard: [d14g3] MercuryPoster -> CollectionsPoster hook armed\n");
+	fprintf(stderr, "poplar-inject: PosterBoard: [d14g4] MercuryPoster -> CollectionsPoster hook armed\n");
 }
 
 /*
- * backboardd libEDR + CoreBrightness startup fix (d14g3):
+ * backboardd libEDR + CoreBrightness startup fix (d14g4):
  * 1. Publishing AppleARMBacklight ("backlight-control": true) flips QuartzCore's
  *    CADeviceHasBacklight() to 1, making CA::EDRClient::client() send a 5,000 ms
  *    blocking Mach RPC to "com.apple.libEDR.Notification" on every render wake
@@ -482,13 +482,13 @@ start_libedr_service(void)
 	edr_start_fn start = edr != NULL ? (edr_start_fn)dlsym(edr, "EDRServerStartService") : NULL;
 
 	if (start == NULL) {
-		fprintf(stderr, "poplar-inject: [d14g3] EDRServerStartService unavailable (%s)\n",
+		fprintf(stderr, "poplar-inject: [d14g4] EDRServerStartService unavailable (%s)\n",
 		    edr == NULL ? dlerror() : "missing symbol");
 		return;
 	}
 	start();
-	fprintf(stderr, "poplar-inject: [d14g3] EDRServerStartService started\n");
-	syslog(LOG_NOTICE, "poplar-inject: [d14g3] EDRServerStartService started");
+	fprintf(stderr, "poplar-inject: [d14g4] EDRServerStartService started\n");
+	syslog(LOG_NOTICE, "poplar-inject: [d14g4] EDRServerStartService started");
 }
 
 static void
@@ -500,9 +500,9 @@ bl_retry_find_displays(void *arg)
 	ctx->tries++;
 	ok = ((BOOL (*)(id, SEL))objc_msgSend)(ctx->bl, bl_find_displays_sel);
 	if (ok) {
-		fprintf(stderr, "poplar-inject: [d14g3] BLControl findDisplays succeeded on retry %u\n",
+		fprintf(stderr, "poplar-inject: [d14g4] BLControl findDisplays succeeded on retry %u\n",
 		    ctx->tries);
-		syslog(LOG_NOTICE, "poplar-inject: [d14g3] BLControl findDisplays retry %u ok",
+		syslog(LOG_NOTICE, "poplar-inject: [d14g4] BLControl findDisplays retry %u ok",
 		    ctx->tries);
 		CFRelease((CFTypeRef)ctx->bl);
 		free(ctx);
@@ -516,7 +516,7 @@ bl_retry_find_displays(void *arg)
 			return;
 		}
 	}
-	fprintf(stderr, "poplar-inject: [d14g3] BLControl findDisplays gave up after %u retries\n",
+	fprintf(stderr, "poplar-inject: [d14g4] BLControl findDisplays gave up after %u retries\n",
 	    ctx->tries);
 	CFRelease((CFTypeRef)ctx->bl);
 	free(ctx);
@@ -529,7 +529,7 @@ bl_find_backlight_hook(id self, __unused SEL selector)
 	    (dispatch_queue_t)(void *)object_getIvar(self, bl_queue_ivar) : NULL;
 
 	if (q == NULL) {
-		fprintf(stderr, "poplar-inject: [d14g3] BLControl _queue nil, skipping retry\n");
+		fprintf(stderr, "poplar-inject: [d14g4] BLControl _queue nil, skipping retry\n");
 		return NO;
 	}
 	if (__atomic_exchange_n(&bl_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -537,7 +537,7 @@ bl_find_backlight_hook(id self, __unused SEL selector)
 		if (ctx != NULL) {
 			ctx->bl = (id)CFRetain((CFTypeRef)self);
 			ctx->tries = 0;
-			fprintf(stderr, "poplar-inject: [d14g3] BLControl findBacklight deferred; retrying findDisplays\n");
+			fprintf(stderr, "poplar-inject: [d14g4] BLControl findBacklight deferred; retrying findDisplays\n");
 			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 200LL * (int64_t)NSEC_PER_MSEC),
 			    q, ctx, bl_retry_find_displays);
 		}
@@ -545,17 +545,30 @@ bl_find_backlight_hook(id self, __unused SEL selector)
 	return YES;
 }
 
+static BOOL
+bl_use_sync_brightness_hook(__unused id self, __unused SEL selector, __unused id display)
+{
+	static int logged;
+
+	if (__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL) == 0) {
+		fprintf(stderr, "poplar-inject: [d14g4] BLControl useSyncBrightnessTransactionForDisplay: -> NO\n");
+		syslog(LOG_NOTICE, "poplar-inject: [d14g4] BLControl useSyncBrightnessTransactionForDisplay: -> NO");
+	}
+	return NO;
+}
+
 static void
 backboardd_brightness_fixes(const char *args)
 {
 	Class cls;
+	Method use_sync;
 	Method find_bl;
 	Method find_disp;
 	Ivar q_ivar;
 
 	start_libedr_service();
 	if (bootarg_has(args, "sweetbl=0")) {
-		fprintf(stderr, "poplar-inject: [d14g3] sweetbl=0, leaving BLControl alone\n");
+		fprintf(stderr, "poplar-inject: [d14g4] sweetbl=0, leaving BLControl alone\n");
 		return;
 	}
 	cls = objc_getClass("BLControl");
@@ -563,17 +576,23 @@ backboardd_brightness_fixes(const char *args)
 		(void)dlopen(COREBRIGHTNESS_DYLIB, RTLD_LAZY | RTLD_GLOBAL);
 		cls = objc_getClass("BLControl");
 	}
+	use_sync = objc_method_of("CoreBrightness", "BLControl", false,
+	    "useSyncBrightnessTransactionForDisplay:", "B@:@");
+	if (use_sync != NULL) {
+		(void)method_setImplementation(use_sync, (IMP)bl_use_sync_brightness_hook);
+		fprintf(stderr, "poplar-inject: [d14g4] BLControl useSyncBrightnessTransactionForDisplay: hook armed\n");
+	}
 	find_bl = objc_method_of("CoreBrightness", "BLControl", false, "findBacklight", "B@:");
 	find_disp = objc_method_of("CoreBrightness", "BLControl", false, "findDisplays", "B@:");
 	q_ivar = cls != NULL ? class_getInstanceVariable(cls, "_queue") : NULL;
 	if (find_bl == NULL || find_disp == NULL || q_ivar == NULL) {
-		fprintf(stderr, "poplar-inject: [d14g3] CoreBrightness: BLControl layout differs, left alone\n");
+		fprintf(stderr, "poplar-inject: [d14g4] CoreBrightness: BLControl layout differs, left alone\n");
 		return;
 	}
 	bl_queue_ivar = q_ivar;
 	bl_find_displays_sel = sel_registerName("findDisplays");
 	(void)method_setImplementation(find_bl, (IMP)bl_find_backlight_hook);
-	fprintf(stderr, "poplar-inject: [d14g3] BLControl findBacklight -> findDisplays retry hook armed\n");
+	fprintf(stderr, "poplar-inject: [d14g4] BLControl findBacklight -> findDisplays retry hook armed\n");
 }
 
 static void *
@@ -697,6 +716,6 @@ poplar_inject_init(void)
 		return;
 	}
 	quartz_core_gles_fixes(lib);
-	fprintf(stderr, "poplar-inject: [d14g3] handlers set, %s loaded\n", POPLAR_GL);
-	syslog(LOG_NOTICE, "poplar-inject: [d14g3] %s loaded", POPLAR_GL);
+	fprintf(stderr, "poplar-inject: [d14g4] handlers set, %s loaded\n", POPLAR_GL);
+	syslog(LOG_NOTICE, "poplar-inject: [d14g4] %s loaded", POPLAR_GL);
 }

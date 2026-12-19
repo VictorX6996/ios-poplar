@@ -295,7 +295,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / POPLAR_AUDIO_RATE;
 	sink = open(POPLAR_AUDIO_DEVICE, O_WRONLY | O_NONBLOCK);
-	say("poplar-audio: [d14g3] HAL initialized (%s: %s, tpf=%.2f)\n",
+	say("poplar-audio: [d14g4] HAL initialized (%s: %s, tpf=%.2f)\n",
 	    POPLAR_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open", ticks_per_frame);
 	return 0;
 }

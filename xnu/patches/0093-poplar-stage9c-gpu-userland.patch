@@ -3509,7 +3509,7 @@ index 67c5f79..4731f9b 100644
  	}
  
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
-index 6394730..e9fe48e 100644
+index 6394730..1d7a792 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
 @@ -1567,6 +1567,13 @@ pmap_startup(
@@ -3519,7 +3519,7 @@ index 6394730..e9fe48e 100644
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +		if (phys_page >= (ppnum_t)(0x0ffa00000ULL >> PAGE_SHIFT) &&
 +		    phys_page < (ppnum_t)(0x0ffe00000ULL >> PAGE_SHIFT)) {
-+			VMP_ERROR_SET(&vm_pages[i], TRUE);
++			vm_pages[i].vmp_error = TRUE;
 +			continue;
 +		}
 +#endif

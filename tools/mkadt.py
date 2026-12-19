@@ -18,11 +18,13 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Default kernel-managed RAM: above cont_splash_mem (0x9d400000..0x9f800000)
-# and below debug_region (0xffb00000), 32 MiB aligned -> 0xa0000000 + 1472 MiB.
-# Override with DRAM_BASE / DRAM_SIZE env vars once dtb/live.dtb is inspected.
+# Default kernel-managed RAM: 0xa0000000..0x17c000000 (3,520 MiB, 32 MiB aligned,
+# 24 MiB below PANIC_LOG_PA=0x17d800000 and 36.8 MiB below DDR top 0x17e4c0000).
+# XNU leaves [0x0ffa00000, 0x0ffe00000) (4 MiB guard covering debug_region 0xffb00000
+# and pstore_reserve_mem 0xffc00000) unmapped in physmap and retired in pmap_startup().
+# Override with DRAM_BASE / DRAM_SIZE env vars if needed.
 PHYS_BASE = int(os.environ.get('DRAM_BASE', '0xa0000000'), 16)
-MEM_SIZE = int(os.environ.get('DRAM_SIZE', '0x5c000000'), 16)
+MEM_SIZE = int(os.environ.get('DRAM_SIZE', '0xdc000000'), 16)
 # --highmem: the upper DDR bank at 4 GiB (confirm exact range in dtb/live.dtb)
 HIGH_PHYS_BASE = int(os.environ.get('HIGH_DRAM_BASE', '0x100000000'), 16)
 HIGH_MEM_SIZE = int(os.environ.get('HIGH_DRAM_SIZE', '0x7c000000'), 16)

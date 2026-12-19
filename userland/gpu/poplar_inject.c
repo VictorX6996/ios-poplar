@@ -5,13 +5,17 @@
  * - containermanagerd: disables persona checks (+[MCMUserIdentityCache personasAreSupported]).
  * - PosterBoard: redirects Metal-only MercuryPoster hero wallpaper to CollectionsPoster
  *   with the device default wallpaper when matching selectors are present.
- * - backboardd: waits for PoplarGPU (or RedwoodGPU), optionally launches /poplar/bin/gl_test
- *   once per boot when poplar_gltest=1 is in kern.bootargs, keeps AppleSoftwareRenderer when
- *   gl=0 is in kern.bootargs, and otherwise loads /poplar/lib/libpoplar-gl.dylib and hooks
- *   CA::OGL::GLESContext function_supported / function_uniform vtable slots.
+ * - backboardd: starts libEDR (EDRServerStartService) eagerly, hooks
+ *   -[BLControl findBacklight] to retry -[BLControl findDisplays] on BLControl's
+ *   _queue until CAWindowServer brings up CADisplay, waits for PoplarGPU (or
+ *   RedwoodGPU), optionally launches /poplar/bin/gl_test once per boot when
+ *   poplar_gltest=1 is in kern.bootargs, keeps AppleSoftwareRenderer when gl=0
+ *   is in kern.bootargs, and otherwise loads /poplar/lib/libpoplar-gl.dylib and
+ *   hooks CA::OGL::GLESContext function_supported / function_uniform vtable slots.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
@@ -386,7 +390,8 @@ poster_types_of(Method m, char *out, size_t size)
 }
 
 static Method
-poster_method_of(const char *class_name, bool class_method, const char *selector, const char *types)
+objc_method_of(const char *domain, const char *class_name, bool class_method,
+    const char *selector, const char *types)
 {
 	Class cls = objc_getClass(class_name);
 	SEL sel = sel_registerName(selector);
@@ -395,11 +400,17 @@ poster_method_of(const char *class_name, bool class_method, const char *selector
 	char found[48] = "?";
 
 	if (!poster_types_of(m, found, sizeof(found)) || strcmp(found, types) != 0) {
-		fprintf(stderr, "poplar-inject: PosterBoard: %c[%s %s] is %s, not %s\n",
-		    class_method ? '+' : '-', class_name, selector, found, types);
+		fprintf(stderr, "poplar-inject: %s: %c[%s %s] is %s, not %s\n",
+		    domain, class_method ? '+' : '-', class_name, selector, found, types);
 		return NULL;
 	}
 	return m;
+}
+
+static Method
+poster_method_of(const char *class_name, bool class_method, const char *selector, const char *types)
+{
+	return objc_method_of("PosterBoard", class_name, class_method, selector, types);
 }
 
 static void
@@ -434,7 +445,135 @@ posterboard_fixes(const char *args)
 	poster_orig_static_desc = (poster_desc_fn)method_setImplementation(static_d, (IMP)poster_static_desc_hook);
 	poster_orig_dynamic_desc = (poster_desc_fn)method_setImplementation(dynamic_d, (IMP)poster_dynamic_desc_hook);
 	poster_orig_create_desc = (poster_create_desc_fn)method_setImplementation(create_d, (IMP)poster_create_desc_hook);
-	fprintf(stderr, "poplar-inject: PosterBoard: [d14e] MercuryPoster -> CollectionsPoster hook armed\n");
+	fprintf(stderr, "poplar-inject: PosterBoard: [d14g3] MercuryPoster -> CollectionsPoster hook armed\n");
+}
+
+/*
+ * backboardd libEDR + CoreBrightness startup fix (d14g3):
+ * 1. Publishing AppleARMBacklight ("backlight-control": true) flips QuartzCore's
+ *    CADeviceHasBacklight() to 1, making CA::EDRClient::client() send a 5,000 ms
+ *    blocking Mach RPC to "com.apple.libEDR.Notification" on every render wake
+ *    until EDRServerStartService() runs inside backboardd. Starting the idempotent
+ *    EDRServerStartService() up front guarantees 0 ms stall before frame 1.
+ * 2. -[BLControl start] runs ~10 log lines before CAWindowServer brings up
+ *    CADisplay, so one-shot -[BLControl findDisplays] sees serverIfRunning == nil
+ *    and falls back to -[BLControl findBacklight] -> initWithBacklightService:
+ *    (self->_display == NULL), which setupInternalModules rejects. Hooking
+ *    -[BLControl findBacklight] defers to 200 ms -[BLControl findDisplays]
+ *    retries on BLControl's serial _queue until CADisplay arrives.
+ */
+#define LIBEDR_DYLIB            "/System/Library/PrivateFrameworks/libEDR.framework/libEDR"
+#define COREBRIGHTNESS_DYLIB    "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness"
+
+struct bl_retry_ctx {
+	id bl;
+	unsigned tries;
+};
+
+static Ivar bl_queue_ivar;
+static SEL bl_find_displays_sel;
+static int bl_retry_armed;
+
+static void
+start_libedr_service(void)
+{
+	typedef void (*edr_start_fn)(void);
+	void *edr = dlopen(LIBEDR_DYLIB, RTLD_LAZY | RTLD_GLOBAL);
+	edr_start_fn start = edr != NULL ? (edr_start_fn)dlsym(edr, "EDRServerStartService") : NULL;
+
+	if (start == NULL) {
+		fprintf(stderr, "poplar-inject: [d14g3] EDRServerStartService unavailable (%s)\n",
+		    edr == NULL ? dlerror() : "missing symbol");
+		return;
+	}
+	start();
+	fprintf(stderr, "poplar-inject: [d14g3] EDRServerStartService started\n");
+	syslog(LOG_NOTICE, "poplar-inject: [d14g3] EDRServerStartService started");
+}
+
+static void
+bl_retry_find_displays(void *arg)
+{
+	struct bl_retry_ctx *ctx = (struct bl_retry_ctx *)arg;
+	BOOL ok;
+
+	ctx->tries++;
+	ok = ((BOOL (*)(id, SEL))objc_msgSend)(ctx->bl, bl_find_displays_sel);
+	if (ok) {
+		fprintf(stderr, "poplar-inject: [d14g3] BLControl findDisplays succeeded on retry %u\n",
+		    ctx->tries);
+		syslog(LOG_NOTICE, "poplar-inject: [d14g3] BLControl findDisplays retry %u ok",
+		    ctx->tries);
+		CFRelease((CFTypeRef)ctx->bl);
+		free(ctx);
+		return;
+	}
+	if (ctx->tries < 50u) {
+		dispatch_queue_t q = (dispatch_queue_t)(void *)object_getIvar(ctx->bl, bl_queue_ivar);
+		if (q != NULL) {
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 200LL * (int64_t)NSEC_PER_MSEC),
+			    q, ctx, bl_retry_find_displays);
+			return;
+		}
+	}
+	fprintf(stderr, "poplar-inject: [d14g3] BLControl findDisplays gave up after %u retries\n",
+	    ctx->tries);
+	CFRelease((CFTypeRef)ctx->bl);
+	free(ctx);
+}
+
+static BOOL
+bl_find_backlight_hook(id self, __unused SEL selector)
+{
+	dispatch_queue_t q = (self != nil && bl_queue_ivar != NULL) ?
+	    (dispatch_queue_t)(void *)object_getIvar(self, bl_queue_ivar) : NULL;
+
+	if (q == NULL) {
+		fprintf(stderr, "poplar-inject: [d14g3] BLControl _queue nil, skipping retry\n");
+		return NO;
+	}
+	if (__atomic_exchange_n(&bl_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+		struct bl_retry_ctx *ctx = (struct bl_retry_ctx *)calloc(1, sizeof(*ctx));
+		if (ctx != NULL) {
+			ctx->bl = (id)CFRetain((CFTypeRef)self);
+			ctx->tries = 0;
+			fprintf(stderr, "poplar-inject: [d14g3] BLControl findBacklight deferred; retrying findDisplays\n");
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 200LL * (int64_t)NSEC_PER_MSEC),
+			    q, ctx, bl_retry_find_displays);
+		}
+	}
+	return YES;
+}
+
+static void
+backboardd_brightness_fixes(const char *args)
+{
+	Class cls;
+	Method find_bl;
+	Method find_disp;
+	Ivar q_ivar;
+
+	start_libedr_service();
+	if (bootarg_has(args, "sweetbl=0")) {
+		fprintf(stderr, "poplar-inject: [d14g3] sweetbl=0, leaving BLControl alone\n");
+		return;
+	}
+	cls = objc_getClass("BLControl");
+	if (cls == NULL) {
+		(void)dlopen(COREBRIGHTNESS_DYLIB, RTLD_LAZY | RTLD_GLOBAL);
+		cls = objc_getClass("BLControl");
+	}
+	find_bl = objc_method_of("CoreBrightness", "BLControl", false, "findBacklight", "B@:");
+	find_disp = objc_method_of("CoreBrightness", "BLControl", false, "findDisplays", "B@:");
+	q_ivar = cls != NULL ? class_getInstanceVariable(cls, "_queue") : NULL;
+	if (find_bl == NULL || find_disp == NULL || q_ivar == NULL) {
+		fprintf(stderr, "poplar-inject: [d14g3] CoreBrightness: BLControl layout differs, left alone\n");
+		return;
+	}
+	bl_queue_ivar = q_ivar;
+	bl_find_displays_sel = sel_registerName("findDisplays");
+	(void)method_setImplementation(find_bl, (IMP)bl_find_backlight_hook);
+	fprintf(stderr, "poplar-inject: [d14g3] BLControl findBacklight -> findDisplays retry hook armed\n");
 }
 
 static void *
@@ -529,6 +668,7 @@ poplar_inject_init(void)
 		return;
 	}
 	poplar_crash_handlers();
+	backboardd_brightness_fixes(args);
 	gpu = wait_for_gpu_service();
 	if (gpu == 0) {
 		fprintf(stderr, "poplar-inject: no PoplarGPU service after 12 s: keeping AppleSoftwareRenderer\n");
@@ -557,6 +697,6 @@ poplar_inject_init(void)
 		return;
 	}
 	quartz_core_gles_fixes(lib);
-	fprintf(stderr, "poplar-inject: [d14e] handlers set, %s loaded\n", POPLAR_GL);
-	syslog(LOG_NOTICE, "poplar-inject: [d14e] %s loaded", POPLAR_GL);
+	fprintf(stderr, "poplar-inject: [d14g3] handlers set, %s loaded\n", POPLAR_GL);
+	syslog(LOG_NOTICE, "poplar-inject: [d14g3] %s loaded", POPLAR_GL);
 }

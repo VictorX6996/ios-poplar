@@ -67,6 +67,10 @@ jobs:
           grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/PoplarAudio' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/Info.plist' userland/.dist/tar-list.txt
+          strings userland/.dist/libpoplar-inject.dylib | grep -q 'EDRServerStartService'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q 'findBacklight'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q 'findDisplays'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q '\[d14g3\]'
           rm -f userland/.dist/tar-list.txt
 
       - name: Upload poplar-mesa-ios artifact

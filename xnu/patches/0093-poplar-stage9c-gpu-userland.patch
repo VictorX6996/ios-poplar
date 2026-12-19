@@ -190,7 +190,7 @@ index a5c3afc..b0169c7 100644
  				env[used++] = ':';
  			}
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
-index f862ef1..8b25f42 100644
+index f862ef1..3812bb5 100644
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
 @@ -24,18 +24,44 @@
@@ -463,7 +463,7 @@ index f862ef1..8b25f42 100644
 +	{
 +		char name[2 * MAXCOMLEN + 1];
 +		proc_name((int)args.pid, name, sizeof(name));
-+		if (strstr(name, "BlastDoor") != NULL) {
++		if (strnstr(name, "BlastDoor", sizeof(name)) != NULL) {
 +			sandboxed = true;
 +		}
 +	}

@@ -825,6 +825,7 @@ target_to_surface(struct eagl *e, struct image *image)
 	image->drawn = false;
 	if (image->mirror != 0) {
 		GLint read = 0, draw = 0;
+		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
 
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -839,8 +840,14 @@ target_to_surface(struct eagl *e, struct image *image)
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		if (scissored) {
+			glDisable(GL_SCISSOR_TEST);
+		}
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (scissored) {
+			glEnable(GL_SCISSOR_TEST);
+		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
@@ -2452,6 +2459,32 @@ group_uniform(struct eagl *e, const char *name, GLfloat *values)
 	return true;
 }
 
+static bool
+driver_has_fb_fetch(void)
+{
+	static int checked;
+	const char *ext;
+
+	if (checked != 0) {
+		return checked > 0;
+	}
+	ext = (const char *)glGetString(GL_EXTENSIONS);
+	if (ext == NULL) {
+		return false;
+	}
+	for (const char *w = ext; *w != 0;) {
+		size_t len = strcspn(w, " ");
+
+		if (len == 31 && memcmp(w, "GL_EXT_shader_framebuffer_fetch", 31) == 0) {
+			checked = 1;
+			return true;
+		}
+		w += len + (w[len] == ' ');
+	}
+	checked = -1;
+	return false;
+}
+
 /*
  * Before a draw: is it one of the above, and if so, set up for it (the draw itself is CoreAnimation's,
  * with its arrays). Returns 0 for a draw left as it is, 1 for one of ours (group_draw_end() after it).
@@ -2470,7 +2503,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0) {
 		return 0;
 	}
-	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && fetch_offered && function_given[function] == 20 &&
+	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && (fetch_offered && driver_has_fb_fetch()) && function_given[function] == 20 &&
 	    e->bound[0] != 0 && e->bound[0] != e->colour && into != NULL && (into->state == GROUP_FRESH ||
 	    (into->state == GROUP_VIBRANT && memcmp(into->colours, function_values[function], sizeof(into->colours)) == 0))) {
 		/* a vibrant layer drawn into a group with nothing in it: its coverage */
@@ -2638,14 +2671,18 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	    function == FUNCTION_MATRIX_PREMULTIPLIED) && function_given[function] == 20) {
 		bool vibrant = function == FUNCTION_VIBRANT_MATRIX;
 
-		if (vibrant && e->vibrant == 0) {
-			GLint good = 0;
+		if (vibrant && e->vibrant == 0 && !e->no_vibrant) {
+			if (!driver_has_fb_fetch()) {
+				e->no_vibrant = true;
+			} else {
+				GLint good = 0;
 
-			e->vibrant = plain_program(vibrant_fragment, "a colour matrix over what is behind");
-			glGetProgramiv(e->vibrant, GL_LINK_STATUS, &good);
-			e->no_vibrant = !good;                  /* (a library without the extension: Mesa's software one) */
-			e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
-			e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
+				e->vibrant = plain_program(vibrant_fragment, "a colour matrix over what is behind");
+				glGetProgramiv(e->vibrant, GL_LINK_STATUS, &good);
+				e->no_vibrant = !good;          /* (a library without the extension: Mesa's software one) */
+				e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
+				e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
+			}
 		} else if (!vibrant && e->masking == 0) {
 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
@@ -2854,7 +2891,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
-		glDrawArrays(mode, first, count);
+		if (plain || e->program != 0) {
+			glDrawArrays(mode, first, count);
+		}
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
@@ -2892,7 +2931,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
-		glDrawElements(mode, count, type, indices);
+		if (plain || e->program != 0) {
+			glDrawElements(mode, count, type, indices);
+		}
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}

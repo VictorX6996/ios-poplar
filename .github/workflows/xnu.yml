@@ -177,7 +177,7 @@ jobs:
           grep -q 'AppleMobileFileIntegrity' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'wakeAtTime' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14f2\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14g\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '(pa >> 36) != 0' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'want_mhz = 596u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x01fcf000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
@@ -189,8 +189,9 @@ jobs:
           grep -q '0x00038011u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'PoplarGPUStart' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           test -f xnu/iokit/Kernel/arm/PoplarGPU.cpp
-          grep -q '\[d14f2\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[d14g\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'GPU_KEEP_FROM' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q 'GPU_KEEP_MAX' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'MSM_SUBMIT_BO_WRITE) != 0u' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q 'poplar_gpu_last(), patience' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'PoplarGPUUserClient' xnu/iokit/Kernel/arm/PoplarGPU.cpp
@@ -240,6 +241,15 @@ jobs:
           ! grep -q 'ml_io_map(' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweet_fb_panic_unflip' xnu/osfmk/console/serial_console.c
           grep -q 'd14f2_ls_reset' xnu/bsd/kern/sweet_stage.c
+          grep -q '/private/var/mobile/tmp' xnu/bsd/kern/sweet_stage.c
+          grep -q 'PoplarAudio.driver' xnu/bsd/kern/sweet_stage.c
+          grep -q 'mediaserverd' xnu/bsd/dev/mem.c
+          grep -q 'sweet_spmi_wled_set' xnu/bsd/dev/sweet_spmi.c
+          grep -q '0xd8u' xnu/bsd/dev/sweet_spmi.c
+          grep -q '0xd9u' xnu/bsd/dev/sweet_spmi.c
+          grep -q 'AppleARMBacklight' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'composeShadow' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'fPresentedSwapID' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweet_memfloor_apply' xnu/bsd/kern/kern_memorystatus.c
           grep -q 'MACH_SEND_INVALID_DEST' xnu/osfmk/kern/task.c
           grep -q 'MACH_SEND_TIMED_OUT' xnu/osfmk/kern/task.c

@@ -65,6 +65,8 @@ jobs:
           grep -qx 'poplar/lib/libpoplar-gl.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libpoplar-inject.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/PoplarAudio.driver/PoplarAudio' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/PoplarAudio.driver/Info.plist' userland/.dist/tar-list.txt
           rm -f userland/.dist/tar-list.txt
 
       - name: Upload poplar-mesa-ios artifact
@@ -78,4 +80,5 @@ jobs:
             userland/.dist/libpoplar-gl.dylib
             userland/.dist/libpoplar-inject.dylib
             userland/.dist/gl_test
+            userland/.dist/PoplarAudio
           retention-days: 30

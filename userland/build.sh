@@ -92,13 +92,32 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 "${STRIP_BIN}" -x "${OUT}/poplar/bin/gl_test"
 /usr/bin/codesign -f -s - --entitlements "${USERLAND_DIR}/gpu/gl_test.entitlements" "${OUT}/poplar/bin/gl_test"
 
+# 5b. Build PoplarAudio.driver (CoreAudio AudioServerPlugIn bundle)
+rm -rf "${OUT}/poplar/lib/PoplarAudio.driver"
+mkdir -p "${OUT}/poplar/lib/PoplarAudio.driver"
+"${CLANG}" "${COMMON_FLAGS[@]}" \
+	-bundle \
+	-Wno-unused-parameter \
+	-Wno-four-char-constants \
+	-framework CoreFoundation \
+	-o "${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio" \
+	"${USERLAND_DIR}/audio/audio_plugin.c"
+"${STRIP_BIN}" -x "${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio"
+cp "${USERLAND_DIR}/audio/audio_plugin.plist" "${OUT}/poplar/lib/PoplarAudio.driver/Info.plist"
+chmod 0755 "${OUT}/poplar/lib/PoplarAudio.driver" "${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio"
+chmod 0644 "${OUT}/poplar/lib/PoplarAudio.driver/Info.plist"
+xattr -cr "${OUT}/poplar/lib/PoplarAudio.driver" 2>/dev/null || true
+/usr/bin/codesign -f -s - "${OUT}/poplar/lib/PoplarAudio.driver"
+
 chmod 0755 \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	"${OUT}/poplar/lib/libpoplar-gl.dylib" \
 	"${OUT}/poplar/lib/libpoplar-inject.dylib" \
-	"${OUT}/poplar/bin/gl_test"
+	"${OUT}/poplar/bin/gl_test" \
+	"${OUT}/poplar/lib/PoplarAudio.driver" \
+	"${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio"
 
-# 6. Audit all 4 binaries: ARMv8.0-A (0 LSE / 0 LDAPR), codesign, and install names
+# 6. Audit all 5 binaries: ARMv8.0-A (0 LSE / 0 LDAPR), codesign, and install names
 python3 "${USERLAND_DIR}/verify_macho_armv80.py" \
 	--expect-id "${OUT}/poplar/lib/libOSMesa.8.dylib=/poplar/lib/libOSMesa.8.dylib" \
 	--expect-id "${OUT}/poplar/lib/libpoplar-gl.dylib=/poplar/lib/libpoplar-gl.dylib" \
@@ -106,18 +125,22 @@ python3 "${USERLAND_DIR}/verify_macho_armv80.py" \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	"${OUT}/poplar/lib/libpoplar-gl.dylib" \
 	"${OUT}/poplar/lib/libpoplar-inject.dylib" \
-	"${OUT}/poplar/bin/gl_test"
+	"${OUT}/poplar/bin/gl_test" \
+	"${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio"
 
 for f in \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	"${OUT}/poplar/lib/libpoplar-gl.dylib" \
 	"${OUT}/poplar/lib/libpoplar-inject.dylib" \
-	"${OUT}/poplar/bin/gl_test"; do
+	"${OUT}/poplar/bin/gl_test" \
+	"${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio"; do
 	echo "=== otool -L $(basename "$f") ==="
 	otool -L "$f"
 	echo "=== codesign -dv $(basename "$f") ==="
 	/usr/bin/codesign -dv "$f" 2>&1 || true
 done
+echo "=== codesign -dv PoplarAudio.driver ==="
+/usr/bin/codesign -dv "${OUT}/poplar/lib/PoplarAudio.driver" 2>&1 || true
 
 # 7. Pack deterministic ustar archive (no macOS AppleDouble ._ files or xattrs)
 STAGE="${WORK}/tar-stage"
@@ -127,21 +150,31 @@ cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${STAGE}/poplar/lib/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${STAGE}/poplar/lib/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${STAGE}/poplar/lib/libpoplar-inject.dylib"
 cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
+cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.driver"
 chmod 0755 "${STAGE}/poplar" "${STAGE}/poplar/lib" "${STAGE}/poplar/bin" \
-	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test"
+	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" \
+	"${STAGE}/poplar/lib/PoplarAudio.driver" \
+	"${STAGE}/poplar/lib/PoplarAudio.driver/PoplarAudio"
+chmod 0644 "${STAGE}/poplar/lib/PoplarAudio.driver/Info.plist"
+if [ -d "${STAGE}/poplar/lib/PoplarAudio.driver/_CodeSignature" ]; then
+	chmod 0755 "${STAGE}/poplar/lib/PoplarAudio.driver/_CodeSignature"
+	chmod 0644 "${STAGE}/poplar/lib/PoplarAudio.driver/_CodeSignature/"*
+fi
 xattr -cr "${STAGE}" 2>/dev/null || true
 
 COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STAGE}" \
 	poplar/lib/libOSMesa.8.dylib \
 	poplar/lib/libpoplar-gl.dylib \
 	poplar/lib/libpoplar-inject.dylib \
-	poplar/bin/gl_test
+	poplar/bin/gl_test \
+	poplar/lib/PoplarAudio.driver
 
 cp "${OUT}/exported-gl.txt" "${DIST}/exported-gl.txt"
 cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${DIST}/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${DIST}/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${DIST}/libpoplar-inject.dylib"
 cp "${OUT}/poplar/bin/gl_test" "${DIST}/gl_test"
+cp "${OUT}/poplar/lib/PoplarAudio.driver/PoplarAudio" "${DIST}/PoplarAudio"
 
 echo "=== tar listing ==="
 tar -tvf "${DIST}/poplar-stage9c.tar"

@@ -191,10 +191,10 @@ index a5c3afc..22d2826 100644
  		return false;
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..ffc2d25
+index 0000000..e7e7cef
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,471 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -216,7 +216,6 @@ index 0000000..ffc2d25
 +#include <machine/machine_routines.h>
 +#include <pexpert/device_tree.h>
 +#include <pexpert/pexpert.h>
-+#include <vm/pmap.h>
 +
 +void sweet_stage_unpack(void);
 +
@@ -544,9 +543,9 @@ index 0000000..ffc2d25
 +		return;
 +	}
 +
-+	const uint8_t *base = (const uint8_t *)phystokv((pmap_paddr_t)paddr);
++	const uint8_t *base = (const uint8_t *)ml_static_ptovirt((vm_offset_t)paddr);
 +	if (base == NULL) {
-+		printf("SWEET STAGE: [d14c] phystokv(0x%llx) failed\n", (unsigned long long)paddr);
++		printf("SWEET STAGE: [d14c] ml_static_ptovirt(0x%llx) failed\n", (unsigned long long)paddr);
 +		return;
 +	}
 +

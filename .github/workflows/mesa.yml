@@ -60,10 +60,12 @@ jobs:
           ccache -z || true
           bash userland/build.sh
           ccache -s || true
-          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libOSMesa.8.dylib'
-          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libpoplar-gl.dylib'
-          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/lib/libpoplar-inject.dylib'
-          tar -tf userland/.dist/poplar-stage9c.tar | grep -qx 'poplar/bin/gl_test'
+          tar -tf userland/.dist/poplar-stage9c.tar > userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libOSMesa.8.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libpoplar-gl.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libpoplar-inject.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
+          rm -f userland/.dist/tar-list.txt
 
       - name: Upload poplar-mesa-ios artifact
         uses: actions/upload-artifact@v4

@@ -30,8 +30,15 @@
 #include <syslog.h>
 #include <unistd.h>
 
-extern const void *_dyld_get_shared_cache_range(size_t *length);
 extern char **environ;
+
+static const void *
+get_shared_cache_range(size_t *length)
+{
+	typedef const void *(*cache_range_fn)(size_t *);
+	cache_range_fn fn = (cache_range_fn)dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
+	return fn != NULL ? fn(length) : NULL;
+}
 
 #define POPLAR_GL               "/poplar/lib/libpoplar-gl.dylib"
 #define POPLAR_GLTEST           "/poplar/bin/gl_test"
@@ -140,7 +147,7 @@ static void
 quartz_core_gles_fixes(void *lib)
 {
 	size_t length = 0;
-	const void *cache = _dyld_get_shared_cache_range(&length);
+	const void *cache = get_shared_cache_range(&length);
 
 	if (cache == NULL || lib == NULL) {
 		return;
@@ -216,7 +223,7 @@ static void
 container_manager_fixes(void)
 {
 	size_t length = 0;
-	const void *cache = _dyld_get_shared_cache_range(&length);
+	const void *cache = get_shared_cache_range(&length);
 	Class cls = objc_getClass("MCMUserIdentityCache");
 	Method method = cls ? class_getClassMethod(cls, sel_registerName("personasAreSupported")) : NULL;
 	IMP original = method ? method_getImplementation(method) : NULL;

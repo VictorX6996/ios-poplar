@@ -35,8 +35,8 @@ COMMON_FLAGS=(
 	-target arm64-apple-ios16.0
 	-isysroot "${SDK}"
 	-iframework "${SDK}/System/Library/Frameworks"
-	"${EXTRA_INC[@]}"
-	"${EXTRA_FW[@]}"
+	${EXTRA_INC[@]+"${EXTRA_INC[@]}"}
+	${EXTRA_FW[@]+"${EXTRA_FW[@]}"}
 	-mcpu=cortex-a53
 	-mno-outline-atomics
 	-D_DARWIN_C_SOURCE

@@ -33,12 +33,16 @@ if command -v brew >/dev/null 2>&1; then
 	fi
 fi
 
-echo "mk-mesa.sh: bison = $(command -v bison) ($(bison --version | head -n 1))"
-echo "mk-mesa.sh: flex  = $(command -v flex) ($(flex --version | head -n 1))"
-if bison --version | head -n 1 | grep -q '2\.3'; then
-	echo "mk-mesa.sh: ERROR: macOS system bison 2.3 found; install Homebrew bison" >&2
-	exit 1
-fi
+BISON_VER="$(bison --version | sed -n '1p')"
+FLEX_VER="$(flex --version | sed -n '1p')"
+echo "mk-mesa.sh: bison = $(command -v bison) (${BISON_VER})"
+echo "mk-mesa.sh: flex  = $(command -v flex) (${FLEX_VER})"
+case "${BISON_VER}" in
+	*2.3*)
+		echo "mk-mesa.sh: ERROR: macOS system bison 2.3 found; install Homebrew bison" >&2
+		exit 1
+		;;
+esac
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 CLANG="$(xcrun --sdk iphoneos -f clang)"
@@ -186,12 +190,13 @@ OUT_LIB="${OUT}/poplar/lib/libOSMesa.8.dylib"
 install_name_tool -id /poplar/lib/libOSMesa.8.dylib "${OUT_LIB}"
 /usr/bin/codesign -f -s - "${OUT_LIB}"
 
-nm -gU "${OUT_LIB}" | awk '$3 ~ /^_gl/ { print substr($3, 2) }' | sort -u > "${OUT}/exported-gl.txt"
+nm -gU "${OUT_LIB}" > "${WORK}/osmesa-syms.txt"
+awk '$3 ~ /^_gl/ { print substr($3, 2) }' "${WORK}/osmesa-syms.txt" | sort -u > "${OUT}/exported-gl.txt"
 cp "${SRC}/src/mapi/glapi/registry/gl.xml" "${OUT}/gl.xml"
 
 GL_COUNT="$(wc -l < "${OUT}/exported-gl.txt" | tr -d ' ')"
 echo "mk-mesa.sh: exported ${GL_COUNT} gl* symbols"
 test "${GL_COUNT}" -gt 300
-nm -gU "${OUT_LIB}" | grep -q ' _OSMesaCreateContextAttribs$'
-nm -gU "${OUT_LIB}" | grep -q ' _osmesa_surface_resource$'
+grep -q ' _OSMesaCreateContextAttribs$' "${WORK}/osmesa-syms.txt"
+grep -q ' _osmesa_surface_resource$' "${WORK}/osmesa-syms.txt"
 ls -lh "${OUT_LIB}"

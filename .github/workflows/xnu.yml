@@ -177,7 +177,7 @@ jobs:
           grep -q 'AppleMobileFileIntegrity' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'wakeAtTime' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14f\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14f2\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '(pa >> 36) != 0' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'want_mhz = 596u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '0x01fcf000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
@@ -189,7 +189,7 @@ jobs:
           grep -q '0x00038011u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'PoplarGPUStart' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           test -f xnu/iokit/Kernel/arm/PoplarGPU.cpp
-          grep -q '\[d14f\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[d14f2\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'GPU_KEEP_FROM' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'MSM_SUBMIT_BO_WRITE) != 0u' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           ! grep -q 'poplar_gpu_last(), patience' xnu/iokit/Kernel/arm/PoplarGPU.cpp
@@ -233,11 +233,13 @@ jobs:
           fi
           grep -q 'SWEET_RESERVE_HOLE_START' xnu/osfmk/arm64/arm_vm_init.c
           grep -q '0x0ffa00000ULL' xnu/osfmk/vm/vm_resident.c
+          grep -q '((vm_offset_t)pp << PAGE_SHIFT)' xnu/osfmk/arm/pmap/pmap.c
+          grep -q 'ARM64_BOARD_CONFIG_SWEET' xnu/iokit/Kernel/IOLib.cpp
           grep -q 'DKIOCISSOLIDSTATE' xnu/bsd/dev/sweet_ufs.c
           grep -q '0x00800000ULL' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           ! grep -q 'ml_io_map(' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweet_fb_panic_unflip' xnu/osfmk/console/serial_console.c
-          grep -q 'd14f_ls_reset' xnu/bsd/kern/sweet_stage.c
+          grep -q 'd14f2_ls_reset' xnu/bsd/kern/sweet_stage.c
           grep -q 'sweet_memfloor_apply' xnu/bsd/kern/kern_memorystatus.c
           grep -q 'MACH_SEND_INVALID_DEST' xnu/osfmk/kern/task.c
           grep -q 'MACH_SEND_TIMED_OUT' xnu/osfmk/kern/task.c

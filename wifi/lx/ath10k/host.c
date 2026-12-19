@@ -268,6 +268,7 @@ int lx_start(void)
 	for (unsigned ms = 0; ms < 20000 && !test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ath10k_snoc_priv(ar)->flags); ms++) lx_pause_ms(1);
 	flush_work(&ar->register_work);
 	if (!ar->hw->wiphy->bands[NL80211_BAND_2GHZ]) return ENODEV;
+	lx_pause_ms(50);
 	ready = true;
 	if (lx_os_option("wifi_scan")) error = lx_station_scan();
 	if (!error && lx_os_option("wifi_join")) error = lx_station_join();

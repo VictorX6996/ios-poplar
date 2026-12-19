@@ -224,25 +224,31 @@
  			ath10k_qmi_event_server_exit(qmi);
 --- a/ath10k/snoc.c
 +++ b/ath10k/snoc.c
-@@ -17,6 +17,8 @@
+@@ -17,6 +17,9 @@
  #include <linux/remoteproc/qcom_rproc.h>
  #include <linux/of_reserved_mem.h>
  #include <linux/iommu.h>
 +#include <net/mac80211.h>
 +extern void lx_80211_fw_down(struct ieee80211_hw *hw);
++extern void lx_pause_ms(unsigned ms);
  
  #include "ce.h"
  #include "coredump.h"
-@@ -1075,7 +1077,7 @@
+@@ -1075,7 +1078,10 @@
  	 * needs to restart the firmware and hence send qmi wlan disable,
  	 * during the driver restart sequence.
  	 */
 -	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags) ||
+-	    !test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+-		ath10k_qmi_wlan_disable(ar);
++	lx_pause_ms(30);
 +	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags) &&
- 	    !test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
- 		ath10k_qmi_wlan_disable(ar);
++	    !test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags)) {
++		ath10k_qmi_wlan_disable(ar);
++		lx_pause_ms(50);
++	}
  }
-@@ -1376,7 +1378,14 @@
+@@ -1376,7 +1382,14 @@
  	switch (type) {
  	case ATH10K_QMI_EVENT_FW_READY_IND:
  		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
@@ -258,7 +264,7 @@
  			break;
  		}
  
-@@ -1393,6 +1402,8 @@
+@@ -1393,6 +1406,8 @@
  	case ATH10K_QMI_EVENT_FW_DOWN_IND:
  		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
  		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
@@ -267,7 +273,7 @@
  		break;
  	default:
  		ath10k_err(ar, "invalid fw indication: %llx\n", type);
-@@ -1608,6 +1619,21 @@
+@@ -1608,6 +1623,21 @@
  	return 0;
  }
  
@@ -289,7 +295,7 @@
  static int ath10k_fw_init(struct ath10k *ar)
  {
  	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
-@@ -1712,6 +1738,8 @@
+@@ -1712,6 +1742,8 @@
  
  	return 0;
  }

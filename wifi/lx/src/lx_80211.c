@@ -177,6 +177,7 @@ linuxkpi_ieee80211_alloc_hw(size_t private, const struct ieee80211_ops *ops)
 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
 	mutex_init(&wiphy->mtx);
 	mutex_init(&radio->wpa_mtx);
+	radio->reached = IEEE80211_STA_NOTEXIST;
 	return (&radio->hw);
 }
 
@@ -433,16 +434,25 @@ linuxkpi_ieee80211_iterate_interfaces(struct ieee80211_hw *hw, enum ieee80211_if
 	}
 }
 
-/* (no network has been joined: there are no stations and no channel is held) */
 void
 linuxkpi_ieee80211_iterate_stations_atomic(struct ieee80211_hw *hw, void (*function)(void *, struct ieee80211_sta *), void *argument)
 {
+	struct lx_radio *radio = radio_of(hw);
+
+	if (radio->sta != NULL && (int)radio->reached >= (int)IEEE80211_STA_NONE) {
+		function(argument, radio->sta);
+	}
 }
 
 void
 linuxkpi_ieee80211_iterate_chan_contexts(struct ieee80211_hw *hw,
     void (*function)(struct ieee80211_hw *, struct ieee80211_chanctx_conf *, void *), void *argument)
 {
+	struct lx_radio *radio = radio_of(hw);
+
+	if (radio->vif != NULL && radio->vif->bss_conf.chanctx_conf != NULL && radio->channel != NULL) {
+		function(hw, radio->channel, argument);
+	}
 }
 
 /* The one station there can be: the access point of the network being joined. */
@@ -1908,13 +1918,17 @@ station_leave(struct lx_radio *radio)
 		bss_changed(radio, BSS_CHANGED_ASSOC);
 	}
 	if (radio->channel != NULL) {
+		struct ieee80211_chanctx_conf *old_channel = radio->channel;
+
 		mutex_lock(&hw->wiphy->mtx);
-		radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, old_channel);
 		vif->bss_conf.chanctx_conf = NULL;
-		radio->ops->remove_chanctx(hw, radio->channel);
+		radio->ops->remove_chanctx(hw, old_channel);
 		mutex_unlock(&hw->wiphy->mtx);
-		kfree(radio->channel);
+		lx_os_lock();
 		radio->channel = NULL;
+		lx_os_unlock();
+		kfree(old_channel);
 	}
 	if (vif != NULL) {
 		vif->bss_conf.bssid = no_network;
@@ -2195,15 +2209,9 @@ retry_target:
 		uint8_t failed_bssid[ETH_ALEN];
 
 		memcpy(failed_bssid, target->address, ETH_ALEN);
-		lx_tell("lx: access point did not answer authentication; sending deauth and retrying on 20 MHz\n");
-		if ((skb = frame_new(radio, 26, &frame)) != NULL) {
-			frame = management(radio, frame, 0xc0);
-			frame[0] = 3;
-			frame[1] = 0;
-			frame_send(radio, skb);
-			lx_pause_ms(30);
-		}
+		lx_tell("lx: access point did not answer authentication; cycling radio and retrying on 20 MHz\n");
 		station_leave(radio);
+		station_down(radio);
 		if ((ret = station_up(radio)) != 0) {
 			return (ret);
 		}
@@ -2358,6 +2366,10 @@ retry_target:
 	return (0);
 out:
 	station_leave(radio);
+	if (error == ETIMEDOUT && !radio->fw_down && !radio->restart_needed) {
+		station_down(radio);
+		(void)station_up(radio);
+	}
 	return (error);
 }
 
@@ -2558,10 +2570,14 @@ boundary_state(struct hakios_sta_state *state)
 	struct lx_radio *radio = the_radio;
 
 	bzero(state, sizeof(*state));
-	if (radio == NULL || radio->vif == NULL) {
+	if (radio == NULL) {
 		return;
 	}
 	lx_os_lock();
+	if (radio->vif == NULL && !radio->joining) {
+		lx_os_unlock();
+		return;
+	}
 	state->phase = radio->joined ? HAKIOS_STA_JOINED : radio->joining ? HAKIOS_STA_JOINING : radio->scan == 1 ?
 	    HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
 	state->sae = radio->sae;

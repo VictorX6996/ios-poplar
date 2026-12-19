@@ -155,6 +155,7 @@ jobs:
           grep -q '0x16d0' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q '0x1740' xnu/iokit/Kernel/arm/SweetBattery.cpp
           grep -q 'case 106:' xnu/bsd/dev/poplar_apple80211.c
+          grep -q 'threshold = -75' xnu/bsd/dev/poplar_apple80211.c
           grep -q 'AUTH_WPA3_SAE' xnu/bsd/dev/poplar_apple80211.c
           grep -q 'asked_leave_quiet' xnu/bsd/dev/poplar_sta.c
           grep -q 'int resume_endpoint = 0;' xnu/bsd/dev/sweet_poplar_wifi_probe.c
@@ -196,6 +197,7 @@ jobs:
           ! grep -q '0x00100000' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           if [ "${WIFI_ATH10K:-1}" != "0" ]; then
             test -f xnu/bsd/poplar_ath10k/ath10k.o
+            strings xnu/bsd/poplar_ath10k/ath10k.o | grep -q 'cycling radio and retrying on 20 MHz'
           fi
           test -f fakeroot/System/Library/Kernels/kernel.development.sweet
 

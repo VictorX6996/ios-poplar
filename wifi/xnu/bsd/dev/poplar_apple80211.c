@@ -375,7 +375,7 @@ get(struct apple80211req *request)
 		struct {
 			uint32_t version;
 			int32_t least, most, threshold;
-		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -80 };
+		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -75 };
 		int32_t threshold = 0;
 
 		if (PE_parse_boot_argn("wifi_rssi_threshold", &threshold, sizeof(threshold)) &&

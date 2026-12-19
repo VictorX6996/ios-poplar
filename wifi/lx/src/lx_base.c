@@ -946,6 +946,16 @@ pmap_kextract(vm_offset_t va)
 	return (in_pool((void *)va, 1) ? pool.address + ((uint8_t *)va - pool.memory) : 0);
 }
 
+static inline void
+lx_dma_barrier(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
 /* A buffer handed to the radio: it must be the pool's. */
 dma_addr_t
 lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
@@ -954,17 +964,20 @@ lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dm
 		printf("lx: memory is given to the radio that it cannot reach (%zu bytes)\n", length);
 		return (DMA_MAPPING_ERROR);
 	}
+	lx_dma_barrier();
 	return (address);
 }
 
 void
 lkpi_dma_unmap(struct device *dev, dma_addr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
+	lx_dma_barrier();
 }
 
 void
 linuxkpi_dma_sync(struct device *dev, dma_addr_t address, size_t length, bus_dmasync_op_t op)
 {
+	lx_dma_barrier();
 }
 
 /* ---- socket buffers --------------------------------------------------------------------------- */

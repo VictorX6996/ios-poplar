@@ -220,6 +220,8 @@ static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) t
 
 /* A texture that stands for an IOSurface. */
 struct image {
+	unsigned alpha_samples, opaque_samples;
+	bool sampled_alpha;
 	GLuint texture;
 	IOSurfaceRef surface;
 	bool target;                    /* drawn into (attachImage) rather than shown (texImageIOSurface) */
@@ -323,6 +325,8 @@ static float trace_place[4];                    /* boot-arg gltrace_place=X0,Y0,
 static int trace_placed, trace_placing;         /* ... is set; ... and this frame is one of them */
 static int trace_look;                          /* boot-arg gltrace_look=1: ... and what each of them left in the middle of itself */
 static float trace_middle[2];                   /* ... which is here, as CoreAnimation counts */
+static int layer_probe;
+static unsigned layer_samples;
 static int trace_listed;                        /* the draw at hand is one of them */
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
@@ -744,6 +748,23 @@ surface_to_texture(struct eagl *e, struct image *image)
 			}
 		}
 		base = flipped;
+	}
+	if (layer_probe && !planar && base != NULL && image->width > 0 && image->width <= 800 &&
+	    image->height > 0 && image->height <= 180 && image->type == GL_UNSIGNED_BYTE &&
+	    (image->format == 0x1906 || image->format == GL_BGRA || image->format == GL_RGBA) &&
+	    (size_t)image->height <= IOSurfaceGetHeight(surface) && row >= (size_t)image->width * pixel) {
+		unsigned nonzero = 0, opaque = 0;
+		for (unsigned y = 0; y < 16; y++) {
+			const uint8_t *line = base + (y * (unsigned)image->height / 16u) * row;
+			for (unsigned x = 0; x < 16; x++) {
+				uint8_t alpha = line[(x * (unsigned)image->width / 16u + 1u) * pixel - 1u];
+				nonzero += alpha != 0;
+				opaque += alpha == 255;
+			}
+		}
+		image->sampled_alpha = true;
+		image->alpha_samples = nonzero;
+		image->opaque_samples = opaque;
 	}
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
@@ -1299,7 +1320,7 @@ trace_pixels(struct eagl *e)
 static void
 trace_draw(struct eagl *e, GLenum type, const void *indices, GLint first, GLsizei count)
 {
-	char textures[160] = "";
+	char textures[384] = "";
 	size_t used = 0;
 
 	for (unsigned unit = 0; unit < 4; unit++) {
@@ -1364,13 +1385,45 @@ half_float(uint16_t half)
 	return half & 0x8000 ? -value : value;
 }
 
+static bool
+probe_layer(struct eagl *e, bool indexed)
+{
+	if (!layer_probe || e->frames < 1600 || layer_samples >= 48 || e->bound[0] == 0) {
+		return false;
+	}
+	struct image *im = image_of(e, e->bound[0]);
+	if (im == NULL || im->target || im->height < 24 || im->height > 180 ||
+	    im->width < 24 || im->width > 800) {
+		return false;
+	}
+	static unsigned candidates, last_frame;
+	if ((layer_samples && e->frames - last_frame < 48u) || candidates++ % 3u != 0) {
+		return false;
+	}
+	GLint binding = 0;
+	if (indexed) {
+		glGetIntegerv(0x8895, &binding); /* ELEMENT_ARRAY_BUFFER_BINDING */
+		if (binding) return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		glGetVertexAttribiv(i, 0x889f, &binding); /* VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */
+		if (binding) return false;
+	}
+	last_frame = e->frames;
+	layer_samples++;
+	say("gl-at: [d14g9] layer frame=%u tex=%u sid=%u %dx%d fmt=%#x shared=%d seed=%u/%u sampled=%d alpha=%u opaque=%u\n",
+	    e->frames + 1, im->texture, IOSurfaceGetID(im->surface), im->width, im->height,
+	    im->format, im->shared, im->seed, IOSurfaceGetSeed(im->surface), im->sampled_alpha, im->alpha_samples, im->opaque_samples);
+	return true;
+}
+
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
 static void
 trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
 {
 	float low[2] = { 1e9f, 1e9f }, high[2] = { -1e9f, -1e9f }, colour[4] = { 0, 0, 0, 0 }, where[2] = { 0, 0 };
 	GLint blend[2] = { 0, 0 }, scissor[4] = { 0, 0, 0, 0 };
-	char textures[160] = "";
+	char textures[384] = "";
 	size_t used = 0;
 
 	if (e->arrays[0].pointer == NULL || e->arrays[0].type != GL_FLOAT) {
@@ -1456,6 +1509,14 @@ trace_placed_look(struct eagl *e)
 	glGetIntegerv(GL_VIEWPORT, view);
 	px = view[0] + (int)((x / w + 1) / 2 * (float)view[2]);
 	py = view[1] + (int)((y / w + 1) / 2 * (float)view[3]);
+	GLint pack = 0;
+	if (px < view[0] || py < view[1] || px >= view[0] + view[2] || py >= view[1] + view[3]) return;
+	glGetIntegerv(0x88ed, &pack); /* PIXEL_PACK_BUFFER_BINDING */
+	if (pack) return;
+	glGetIntegerv(0x0d03, &pack); /* PACK_SKIP_ROWS */
+	if (pack) return;
+	glGetIntegerv(0x0d04, &pack); /* PACK_SKIP_PIXELS */
+	if (pack) return;
 	glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 	say("gl-at:     it left %u %u %u %u (red green blue alpha) at %d,%d of the framebuffer%s\n", pixel[0], pixel[1], pixel[2],
 	    pixel[3], px, py, glGetError() ? " (not readable)" : "");
@@ -2934,7 +2995,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		eagl_trace("glDrawArrays(%#x, %d, %d)\n", mode, first, count);
 		trace_draw(e, 0, NULL, first, count);
 	}
-	if (trace_placing) {
+	if (trace_placing || probe_layer(e, false)) {
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
 	if (group_draw_begin(e, enabled)) {
@@ -2974,7 +3035,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		eagl_trace("glDrawElements(%#x, %d, %#x, %p)\n", mode, count, type, indices);
 		trace_draw(e, type, indices, 0, count);
 	}
-	if (trace_placing) {
+	if (trace_placing || probe_layer(e, true)) {
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
 	if (group_draw_begin(e, enabled)) {
@@ -3775,7 +3836,12 @@ install(void)
 			trace_frames = (unsigned)strtoul(argument + 15, NULL, 10);
 		}
 		trace_lit = strstr(arguments, "gltrace_lit=1") != NULL;
-		trace_look = strstr(arguments, "gltrace_look=1") != NULL;
+		layer_probe = strstr(arguments, "gllayers=1") != NULL;
+		if (layer_probe) {
+			trace_place[0] = trace_place[1] = -4096;
+			trace_place[2] = trace_place[3] = 4096;
+		}
+		trace_look = layer_probe || strstr(arguments, "gltrace_look=1") != NULL;
 		fetch_offered = strstr(arguments, "glfetch=0") == NULL;
 		group_vibrant_on = strstr(arguments, "glgroup=0") == NULL;
 		if ((argument = strstr(arguments, "gltrace_place=")) != NULL) {

@@ -73,12 +73,13 @@ jobs:
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'useSyncBrightnessTransactionForDisplay:'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'handleCADisplay:'
           strings userland/.dist/libpoplar-gl.dylib | grep -q 'gltarget_bgra=1'
-          strings userland/.dist/libpoplar-inject.dylib | grep -q '\[d14g8\]'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q '\[d14g9\]'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'objc_setExceptionPreprocessor'
           strings userland/.dist/libpoplar-inject.dylib | grep -q '__NSPlaceholderDictionary'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL trace'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'handleDisplayBrightnessUpdate:'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL callbacks'
+          strings userland/.dist/libpoplar-gl.dylib | grep -q 'gllayers=1'
           rm -f userland/.dist/tar-list.txt
 
       - name: Upload poplar-mesa-ios artifact

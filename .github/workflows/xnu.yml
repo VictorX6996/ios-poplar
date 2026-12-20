@@ -177,7 +177,7 @@ jobs:
           grep -q 'AppleMobileFileIntegrity' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'wakeAtTime' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           test -f xnu/iokit/Kernel/arm/PoplarAdreno.cpp
-          grep -q '\[d14g9\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q '\[d14g10\]' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'SCRATCH_INTER_OFF' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'CP_WAIT_FOR_IDLE' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '(pa >> 36) != 0' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
@@ -191,7 +191,7 @@ jobs:
           grep -q '0x00038011u' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'PoplarGPUStart' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           test -f xnu/iokit/Kernel/arm/PoplarGPU.cpp
-          grep -q '\[d14g9\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[d14g10\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'GPU_ASK_AGAIN_US                50u' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'GPU_KEEP_FROM' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'GPU_KEEP_MAX' xnu/iokit/Kernel/arm/PoplarGPU.cpp
@@ -252,9 +252,9 @@ jobs:
           grep -q '0xd8u' xnu/bsd/dev/sweet_spmi.c
           grep -q '0xd9u' xnu/bsd/dev/sweet_spmi.c
           grep -q 'AppleARMBacklight' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          grep -q '\[d14g9\]' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          grep -q '\[d14g9\]' xnu/bsd/dev/sweet_spmi.c
-          grep -q '\[d14g9\]' xnu/bsd/kern/sweet_stage.c
+          grep -q '\[d14g10\]' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '\[d14g10\]' xnu/bsd/dev/sweet_spmi.c
+          grep -q '\[d14g10\]' xnu/bsd/kern/sweet_stage.c
           grep -q 'CPUFREQ_TURBO_HYST' xnu/bsd/dev/sweet_cpufreq.c
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'AegirPoster.appex' xnu/bsd/kern/sweet_stage.c

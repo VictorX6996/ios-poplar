@@ -327,7 +327,8 @@ static int trace_placed, trace_placing;         /* ... is set; ... and this fram
 static int trace_look;                          /* boot-arg gltrace_look=1: ... and what each of them left in the middle of itself */
 static float trace_middle[2];                   /* ... which is here, as CoreAnimation counts */
 static int layer_probe;
-static unsigned layer_samples;
+static unsigned layer_samples, layer_epoch, layer_begin, layer_counts[5];
+static unsigned layer_seen[64];
 static int trace_listed;                        /* the draw at hand is one of them */
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
@@ -710,6 +711,40 @@ surface_changed(struct eagl *e, struct image *image)
 	return true;
 }
 
+static void
+sample_grid(struct image *image, const uint8_t *base, size_t row, unsigned pixel, bool planar)
+{
+	IOSurfaceRef surface = image->surface;
+	image->sampled_alpha = false;
+	if (layer_probe && !planar && base != NULL && image->width > 0 && image->width <= 800 &&
+	    image->height > 0 && image->height <= 180 && image->type == GL_UNSIGNED_BYTE &&
+	    (image->format == 0x1906 || image->format == 0x190a || image->format == GL_BGRA || image->format == GL_RGBA) &&
+	    (size_t)image->height <= IOSurfaceGetHeight(surface) && row >= (size_t)image->width * pixel) {
+		unsigned nonzero = 0, opaque = 0;
+		for (unsigned y = 0; y < 16; y++) {
+			const uint8_t *line = base + (y * (unsigned)image->height / 16u) * row;
+			for (unsigned x = 0; x < 16; x++) {
+				uint8_t alpha = line[(x * (unsigned)image->width / 16u + 1u) * pixel - 1u];
+				const uint8_t *src = line + (x * (unsigned)image->width / 16u) * pixel;
+				uint8_t *rgba = image->grid[y * 16 + x];
+				if (pixel == 4) {
+					rgba[0] = src[image->format == GL_BGRA ? 2 : 0];
+					rgba[1] = src[1];
+					rgba[2] = src[image->format == GL_BGRA ? 0 : 2];
+				} else {
+					rgba[0] = rgba[1] = rgba[2] = pixel == 2 ? src[0] : 255;
+				}
+				rgba[3] = alpha;
+				nonzero += alpha != 0;
+				opaque += alpha == 255;
+			}
+		}
+		image->sampled_alpha = true;
+		image->alpha_samples = nonzero;
+		image->opaque_samples = opaque;
+	}
+}
+
 /* Fill a texture, which is bound, from its IOSurface, unless it is the surface. */
 static void
 surface_to_texture(struct eagl *e, struct image *image)
@@ -750,34 +785,7 @@ surface_to_texture(struct eagl *e, struct image *image)
 		}
 		base = flipped;
 	}
-	image->sampled_alpha = false;
-	if (layer_probe && !planar && base != NULL && image->width > 0 && image->width <= 800 &&
-	    image->height > 0 && image->height <= 180 && image->type == GL_UNSIGNED_BYTE &&
-	    (image->format == 0x1906 || image->format == GL_BGRA || image->format == GL_RGBA) &&
-	    (size_t)image->height <= IOSurfaceGetHeight(surface) && row >= (size_t)image->width * pixel) {
-		unsigned nonzero = 0, opaque = 0;
-		for (unsigned y = 0; y < 16; y++) {
-			const uint8_t *line = base + (y * (unsigned)image->height / 16u) * row;
-			for (unsigned x = 0; x < 16; x++) {
-				uint8_t alpha = line[(x * (unsigned)image->width / 16u + 1u) * pixel - 1u];
-				const uint8_t *src = line + (x * (unsigned)image->width / 16u) * pixel;
-				uint8_t *rgba = image->grid[y * 16 + x];
-				if (pixel == 4) {
-					rgba[0] = src[image->format == GL_BGRA ? 2 : 0];
-					rgba[1] = src[1];
-					rgba[2] = src[image->format == GL_BGRA ? 0 : 2];
-				} else {
-					rgba[0] = rgba[1] = rgba[2] = 255;
-				}
-				rgba[3] = alpha;
-				nonzero += alpha != 0;
-				opaque += alpha == 255;
-			}
-		}
-		image->sampled_alpha = true;
-		image->alpha_samples = nonzero;
-		image->opaque_samples = opaque;
-	}
+	if (layer_probe) sample_grid(image, base, row, pixel, planar);
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / pixel));
@@ -896,6 +904,8 @@ mirror_to_target(struct eagl *e, struct image *image)
 	image->seed = IOSurfaceGetSeed(image->surface);
 }
 
+static void trace_blit(struct eagl *e, struct image *image);
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -927,6 +937,7 @@ target_to_surface(struct eagl *e, struct image *image)
 		}
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (layer_probe) trace_blit(e, image);
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		if (scissored) {
@@ -1020,6 +1031,20 @@ frame_begin(struct eagl *e)
 		return;
 	}
 	e->in_frame = true;
+	if (layer_probe && (e->frames % 16u) == 0) {
+		unsigned epoch = 0;
+		size_t length = sizeof(epoch);
+		int rc = sysctlbyname("kern.poplar_settings_epoch", &epoch, &length, NULL, 0);
+		if (rc && !layer_epoch && e->frames >= 1600) epoch = ~0u;
+		if (epoch && epoch != layer_epoch) {
+			layer_epoch = epoch;
+			layer_begin = e->frames;
+			layer_samples = 0;
+			memset(layer_counts, 0, sizeof(layer_counts));
+			memset(layer_seen, 0, sizeof(layer_seen));
+			say("gl-at: [d14g11] Settings epoch=%u frame=%u sysctl=%d\n", epoch, e->frames + 1, rc);
+		}
+	}
 	e->began = now_us();
 	eagl_tracing = e->frames + 1 >= trace_first && e->frames + 1 <= trace_last;
 	if ((trace_at != 0 && e->began >= trace_at) || (trace_draws != 0 && e->last_draws == trace_draws) || trace_function_met) {
@@ -1400,7 +1425,7 @@ half_float(uint16_t half)
 static bool
 probe_layer(struct eagl *e, bool indexed)
 {
-	if (!layer_probe || e->frames < 1600 || layer_samples >= 48 || e->bound[0] == 0) {
+	if (!layer_probe || !layer_epoch || e->frames - layer_begin > 1800u || layer_samples >= 64 || e->bound[0] == 0) {
 		return false;
 	}
 	struct image *im = image_of(e, e->bound[0]);
@@ -1408,9 +1433,17 @@ probe_layer(struct eagl *e, bool indexed)
 	    im->width < 24 || im->width > 800) {
 		return false;
 	}
-	static unsigned candidates, last_frame;
-	if ((layer_samples && e->frames - last_frame < 48u) || candidates++ % 3u != 0) {
-		return false;
+	static unsigned last_frame;
+	if (layer_samples && e->frames - last_frame < 8u) return false;
+	bool mask = im->format == 0x1906 || im->format == 0x190a;
+	bool icon = im->width >= 48 && im->width <= 150 && abs(im->width - im->height) <= 4;
+	bool label = im->height <= 90 && im->width >= 60 && im->width > im->height;
+	if (!icon && !label) return false;
+	unsigned group = im->shared ? 4 : mask ? (im->format == 0x1906 ? 0 : 1) : icon ? 2 : 3;
+	unsigned sid = IOSurfaceGetID(im->surface);
+	if (layer_counts[group] >= (group == 0 ? 20u : 12u)) return false;
+	for (unsigned i = 0; i < layer_samples; i++) {
+		if (layer_seen[i] == sid) return false;
 	}
 	GLint binding = 0;
 	if (indexed) {
@@ -1422,8 +1455,19 @@ probe_layer(struct eagl *e, bool indexed)
 		if (binding) return false;
 	}
 	last_frame = e->frames;
-	layer_samples++;
-	say("gl-at: [d14g10] layer frame=%u tex=%u sid=%u %dx%d fmt=%#x shared=%d seed=%u/%u sampled=%d alpha=%u opaque=%u\n",
+	layer_seen[layer_samples++] = sid;
+	layer_counts[group]++;
+	if (im->shared) {
+		im->sampled_alpha = false;
+		if (IOSurfaceLock(im->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+			sample_grid(im, IOSurfaceGetBaseAddress(im->surface), IOSurfaceGetBytesPerRow(im->surface),
+			    bytes_a_pixel(im->format, im->type), IOSurfaceGetPlaneCount(im->surface) != 0);
+			IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, NULL);
+		}
+	}
+	say("gl-at: [d14g11] Settings frame=%u group=%u sid=%u wrapped=%d inverted=%d output=%u quiet=%u\n",
+	    e->frames + 1, group, sid, im->wrapped, im->invert, e->colour, im->quiet);
+	say("gl-at: [d14g11] layer frame=%u tex=%u sid=%u %dx%d fmt=%#x shared=%d seed=%u/%u sampled=%d alpha=%u opaque=%u\n",
 	    e->frames + 1, im->texture, IOSurfaceGetID(im->surface), im->width, im->height,
 	    im->format, im->shared, im->seed, IOSurfaceGetSeed(im->surface), im->sampled_alpha, im->alpha_samples, im->opaque_samples);
 	return true;
@@ -1437,6 +1481,38 @@ struct pixel_probe {
 };
 
 static __thread struct pixel_probe probes[3];
+static __thread struct {
+	struct eagl *context;
+	GLuint texture;
+	unsigned frame;
+	struct pixel_probe pixels[3];
+} pending_blit;
+
+static void
+trace_blit(struct eagl *e, struct image *image)
+{
+	if (pending_blit.context != e || pending_blit.texture != image->texture ||
+	    pending_blit.frame != e->frames) return;
+	pending_blit.context = NULL;
+	GLint pack = 0, rows = 0, skip = 0;
+	glGetIntegerv(0x88ed, &pack);
+	glGetIntegerv(0x0d03, &rows);
+	glGetIntegerv(0x0d04, &skip);
+	if (pack || rows || skip) return;
+	for (unsigned i = 0; i < 3; i++) {
+		struct pixel_probe *p = &pending_blit.pixels[i];
+		if (!p->valid || p->x < 0 || p->y < 0 || p->x >= image->width || p->y >= image->height) continue;
+		int y = image->invert ? image->height - 1 - p->y : p->y;
+		uint8_t final[4] = {0}, mirror[4] = {0};
+		glReadPixels(p->x, p->y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, final);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->writer);
+		glReadPixels(p->x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mirror);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+		say("gl-at: [d14g11] blit frame=%u sid=%u dst=%d,%d mirrorY=%d final=%02x%02x%02x%02x mirror=%02x%02x%02x%02x err=%x\n",
+		    e->frames + 1, IOSurfaceGetID(image->surface), p->x, p->y, y, final[0], final[1], final[2], final[3],
+		    mirror[0], mirror[1], mirror[2], mirror[3], glGetError());
+	}
+}
 
 static void
 sample_triangle(struct image *im, const GLfloat *m, const float v[3][4], const GLint *view, const GLint *clip)
@@ -1476,13 +1552,19 @@ sample_triangle(struct image *im, const GLfloat *m, const float v[3][4], const G
 static void
 compare_pixels(struct eagl *e)
 {
+	if (e->colour && (probes[0].valid || probes[1].valid || probes[2].valid)) {
+		pending_blit.context = e;
+		pending_blit.texture = e->colour;
+		pending_blit.frame = e->frames;
+		memcpy(pending_blit.pixels, probes, sizeof(probes));
+	}
 	for (unsigned i = 0; i < 3; i++) {
 		struct pixel_probe *p = &probes[i];
 		if (!p->valid) continue;
 		p->valid = false;
 		uint8_t after[4] = {0};
 		glReadPixels(p->x, p->y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, after);
-		say("gl-at: [d14g10] pixel frame=%u draw=%u src=%d,%d:%02x%02x%02x%02x dst=%d,%d before=%02x%02x%02x%02x after=%02x%02x%02x%02x err=%x\n",
+		say("gl-at: [d14g11] pixel frame=%u draw=%u src=%d,%d:%02x%02x%02x%02x dst=%d,%d before=%02x%02x%02x%02x after=%02x%02x%02x%02x err=%x\n",
 		    e->frames+1, e->draws, p->sx, p->sy, p->source[0], p->source[1], p->source[2], p->source[3],
 		    p->x, p->y, p->before[0], p->before[1], p->before[2], p->before[3],
 		    after[0], after[1], after[2], after[3], glGetError());
@@ -1500,7 +1582,7 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	struct image *im = layer_probe && !trace_placing ? image_of(e, e->bound[0]) : NULL;
 	size_t pos_stride = e->arrays[0].stride ? (size_t)e->arrays[0].stride : (size_t)e->arrays[0].size * sizeof(float);
 	size_t uv_stride = e->arrays[2].stride ? (size_t)e->arrays[2].stride : (size_t)e->arrays[2].size * sizeof(float);
-	bool compare = im && im->sampled_alpha && !im->shared && e->matrix && mode == GL_TRIANGLES &&
+	bool compare = im && im->sampled_alpha && e->matrix && mode == GL_TRIANGLES &&
 	    e->arrays[2].pointer && e->arrays[2].type == GL_FLOAT && e->arrays[2].size >= 2 &&
 	    e->arrays[0].size >= 2 && pos_stride >= 8 && uv_stride >= 8;
 	size_t used = 0;
@@ -1549,7 +1631,22 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 		glGetIntegerv(0x88ed, &pack);
 		glGetIntegerv(0x0d03, &rows);
 		glGetIntegerv(0x0d04, &pixels);
-		if (!pack && !rows && !pixels) {
+		GLint read = 0, draw = 0;
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+		bool pixel_uv = e->program == 0;
+		for (GLsizei i = 0; i < count && i < 96; i++) {
+			if (vertices[i][2] > 2 || vertices[i][3] > 2) pixel_uv = true;
+		}
+		if (pixel_uv) {
+			for (GLsizei i = 0; i < count && i < 96; i++) {
+				vertices[i][2] /= im->width;
+				vertices[i][3] /= im->height;
+			}
+		}
+		say("gl-at: [d14g11] UV frame=%u units=%s read=%d draw=%d\n", e->frames + 1,
+		    pixel_uv ? "pixel" : "normalized", read, draw);
+		if (read == draw && !pack && !rows && !pixels) {
 			const GLint *clip = glIsEnabled(GL_SCISSOR_TEST) ? scissor : view;
 			for (GLsizei i = 0; i+2 < count && i < 96; i += 3)
 				sample_triangle(im, e->matrix, &vertices[i], view, clip);

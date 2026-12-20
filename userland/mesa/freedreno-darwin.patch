@@ -202,20 +202,16 @@
  
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -138,9 +138,21 @@
+@@ -138,9 +138,17 @@
  fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 +   unsigned gmem_reason = batch->gmem_reason;
 +   unsigned max_draws = 5;
 +
-+   /* Darwin on poplar: a6xx+ CCU handles blending coherently in sysmem/bypass,
-+    * whereas a5xx lacks CCU and corrupts overlapping alpha-blended glyph quads
-+    * in bypass; keep blended passes in GMEM on a5xx, allow <=64 unblended draws.
-+    */
-+   if (batch->ctx->screen->gen >= 5) {
-+      if (batch->ctx->screen->gen >= 6)
-+         gmem_reason &= ~FD_GMEM_BLEND_ENABLED;
++   /* Keep the stock five-draw bypass limit on Adreno 540. */
++   if (batch->ctx->screen->gen >= 6) {
++      gmem_reason &= ~FD_GMEM_BLEND_ENABLED;
 +      max_draws = 64;
 +   }
  

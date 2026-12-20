@@ -73,7 +73,7 @@ jobs:
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'useSyncBrightnessTransactionForDisplay:'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'handleCADisplay:'
           strings userland/.dist/libpoplar-gl.dylib | grep -q 'gltarget_bgra=1'
-          strings userland/.dist/libpoplar-inject.dylib | grep -q '\[d14g11\]'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q '\[d14g12\]'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'objc_setExceptionPreprocessor'
           strings userland/.dist/libpoplar-inject.dylib | grep -q '__NSPlaceholderDictionary'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL trace'

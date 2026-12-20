@@ -1042,7 +1042,7 @@ frame_begin(struct eagl *e)
 			layer_samples = 0;
 			memset(layer_counts, 0, sizeof(layer_counts));
 			memset(layer_seen, 0, sizeof(layer_seen));
-			say("gl-at: [d14g11] Settings epoch=%u frame=%u sysctl=%d\n", epoch, e->frames + 1, rc);
+			say("gl-at: [d14g12] Settings epoch=%u frame=%u sysctl=%d\n", epoch, e->frames + 1, rc);
 		}
 	}
 	e->began = now_us();
@@ -1101,6 +1101,10 @@ frame_end(struct eagl *e, bool finished)
 	before = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
+			static __thread unsigned mirrors, full;
+			if (e->images[i].width >= 700 && e->images[i].height >= 1200) full++;
+			if (++mirrors % 240 == 0 && layer_probe)
+				say("poplar-gl: [d14g12] mirrors=%u full=%u frame=%u\n", mirrors, full, e->frames+1);
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
 			in_place++;
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
@@ -1465,9 +1469,9 @@ probe_layer(struct eagl *e, bool indexed)
 			IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, NULL);
 		}
 	}
-	say("gl-at: [d14g11] Settings frame=%u group=%u sid=%u wrapped=%d inverted=%d output=%u quiet=%u\n",
+	say("gl-at: [d14g12] Settings frame=%u group=%u sid=%u wrapped=%d inverted=%d output=%u quiet=%u\n",
 	    e->frames + 1, group, sid, im->wrapped, im->invert, e->colour, im->quiet);
-	say("gl-at: [d14g11] layer frame=%u tex=%u sid=%u %dx%d fmt=%#x shared=%d seed=%u/%u sampled=%d alpha=%u opaque=%u\n",
+	say("gl-at: [d14g12] layer frame=%u tex=%u sid=%u %dx%d fmt=%#x shared=%d seed=%u/%u sampled=%d alpha=%u opaque=%u\n",
 	    e->frames + 1, im->texture, IOSurfaceGetID(im->surface), im->width, im->height,
 	    im->format, im->shared, im->seed, IOSurfaceGetSeed(im->surface), im->sampled_alpha, im->alpha_samples, im->opaque_samples);
 	return true;
@@ -1486,6 +1490,7 @@ static __thread struct {
 	GLuint texture;
 	unsigned frame;
 	struct pixel_probe pixels[3];
+	unsigned follow;
 } pending_blit;
 
 static void
@@ -1508,7 +1513,7 @@ trace_blit(struct eagl *e, struct image *image)
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->writer);
 		glReadPixels(p->x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mirror);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
-		say("gl-at: [d14g11] blit frame=%u sid=%u dst=%d,%d mirrorY=%d final=%02x%02x%02x%02x mirror=%02x%02x%02x%02x err=%x\n",
+		say("gl-at: [d14g12] blit frame=%u sid=%u dst=%d,%d mirrorY=%d final=%02x%02x%02x%02x mirror=%02x%02x%02x%02x err=%x\n",
 		    e->frames + 1, IOSurfaceGetID(image->surface), p->x, p->y, y, final[0], final[1], final[2], final[3],
 		    mirror[0], mirror[1], mirror[2], mirror[3], glGetError());
 	}
@@ -1556,6 +1561,7 @@ compare_pixels(struct eagl *e)
 		pending_blit.context = e;
 		pending_blit.texture = e->colour;
 		pending_blit.frame = e->frames;
+		pending_blit.follow = 6;
 		memcpy(pending_blit.pixels, probes, sizeof(probes));
 	}
 	for (unsigned i = 0; i < 3; i++) {
@@ -1564,7 +1570,8 @@ compare_pixels(struct eagl *e)
 		p->valid = false;
 		uint8_t after[4] = {0};
 		glReadPixels(p->x, p->y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, after);
-		say("gl-at: [d14g11] pixel frame=%u draw=%u src=%d,%d:%02x%02x%02x%02x dst=%d,%d before=%02x%02x%02x%02x after=%02x%02x%02x%02x err=%x\n",
+		if (pending_blit.context == e) memcpy(pending_blit.pixels[i].before, after, 4);
+		say("gl-at: [d14g12] pixel frame=%u draw=%u src=%d,%d:%02x%02x%02x%02x dst=%d,%d before=%02x%02x%02x%02x after=%02x%02x%02x%02x err=%x\n",
 		    e->frames+1, e->draws, p->sx, p->sy, p->source[0], p->source[1], p->source[2], p->source[3],
 		    p->x, p->y, p->before[0], p->before[1], p->before[2], p->before[3],
 		    after[0], after[1], after[2], after[3], glGetError());
@@ -1644,7 +1651,7 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 				vertices[i][3] /= im->height;
 			}
 		}
-		say("gl-at: [d14g11] UV frame=%u units=%s read=%d draw=%d\n", e->frames + 1,
+		say("gl-at: [d14g12] UV frame=%u units=%s read=%d draw=%d\n", e->frames + 1,
 		    pixel_uv ? "pixel" : "normalized", read, draw);
 		if (read == draw && !pack && !rows && !pixels) {
 			const GLint *clip = glIsEnabled(GL_SCISSOR_TEST) ? scissor : view;
@@ -1714,6 +1721,57 @@ trace_placed_look(struct eagl *e)
 	glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 	say("gl-at:     it left %u %u %u %u (red green blue alpha) at %d,%d of the framebuffer%s\n", pixel[0], pixel[1], pixel[2],
 	    pixel[3], px, py, glGetError() ? " (not readable)" : "");
+}
+
+/* Limit synchronous reads to a few draws following a sampled Settings layer. */
+static __thread struct {
+	struct eagl *context;
+	GLuint texture;
+	unsigned uploads, draws;
+} wallpaper;
+
+static void
+trace_follow(struct eagl *e)
+{
+	if (!layer_probe) return;
+	bool follow = pending_blit.context == e && pending_blit.frame == e->frames &&
+	    pending_blit.texture == e->colour && pending_blit.follow;
+	bool large = wallpaper.context == e && wallpaper.texture && wallpaper.texture == e->bound[0] &&
+	    wallpaper.draws < 16;
+	if (!follow && !large) return;
+	if (follow) pending_blit.follow--;
+	if (large) wallpaper.draws++;
+	GLint pack = 0, rows = 0, skip = 0, read = 0, draw = 0;
+	glGetIntegerv(0x88ed, &pack);
+	glGetIntegerv(0x0d03, &rows);
+	glGetIntegerv(0x0d04, &skip);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (pack || rows || skip || read != draw) return;
+	if (large) {
+		GLint v[4] = {0};
+		uint8_t rgb[4] = {0};
+		glGetIntegerv(GL_VIEWPORT, v);
+		if (v[2] > 0 && v[3] > 0) {
+			glReadPixels(v[0]+v[2]/2, v[1]+v[3]/2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgb);
+			say("gl-at: [d14g12] wallpaper frame=%u draw=%u tex=%u dst=%u prog=%u view=%dx%d center=%02x%02x%02x%02x\n",
+			    e->frames+1, e->draws, e->bound[0], e->colour, e->program, v[2], v[3], rgb[0], rgb[1], rgb[2], rgb[3]);
+		}
+	}
+	if (!follow) return;
+	for (unsigned i = 0; i < 3; i++) {
+		struct pixel_probe *p = &pending_blit.pixels[i];
+		if (!p->valid) continue;
+		uint8_t rgba[4] = {0};
+		glReadPixels(p->x, p->y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		if (!memcmp(rgba, p->before, 4)) continue;
+		struct image *im = image_of(e, e->bound[0]);
+		say("gl-at: [d14g12] overwrite frame=%u draw=%u dst=%u xy=%d,%d tex=%u sid=%u prog=%u blend=%d clip=%d rgba=%02x%02x%02x%02x\n",
+		    e->frames+1, e->draws, e->colour, p->x, p->y, e->bound[0], im && im->surface ? IOSurfaceGetID(im->surface) : 0,
+		    e->program, glIsEnabled(GL_BLEND), glIsEnabled(GL_SCISSOR_TEST), rgba[0], rgba[1], rgba[2], rgba[3]);
+		pending_blit.follow = 0;
+		break;
+	}
 }
 
 static unsigned
@@ -3206,6 +3264,8 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	}
 	if (trace_listed) {
 		trace_placed_look(e);
+	} else {
+		trace_follow(e);
 	}
 	EAGL_LEAVE(e, 0x210);
 	if (eagl_tracing) {
@@ -3246,6 +3306,8 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	}
 	if (trace_listed) {
 		trace_placed_look(e);
+	} else {
+		trace_follow(e);
 	}
 	EAGL_LEAVE(e, 0x220);
 	if (eagl_tracing) {
@@ -3452,6 +3514,15 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 
 	EAGL_ENTER(e, 0xbe8);
 	if (level == 0) {
+		if (layer_probe && target == GL_TEXTURE_2D && width >= 700 && height >= 700) {
+			GLint tex = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+			wallpaper.context = e;
+			wallpaper.texture = (GLuint)tex;
+			if (wallpaper.uploads++ < 24)
+				say("gl-at: [d14g12] compressed tex=%d fmt=%x %dx%d bytes=%d astc4_expected=%u\n",
+				    tex, internal, width, height, size, internal == 0x93b0 ? ((unsigned)width+3)/4*(((unsigned)height+3)/4)*16 : 0);
+		}
 		note_format("compressed", internal, 0, 0, width, height);
 	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
@@ -3868,6 +3939,14 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		surface_to_texture(e, image);
 	}
 	e->attaching += now_us() - began;
+	static unsigned videos, backgrounds;
+	size_t planes = IOSurfaceGetPlaneCount(surface);
+	if ((planes > 1 && videos++ < 64) || (!planes && layer_probe && width >= 700 && height >= 700 && backgrounds++ < 24)) {
+		say("poplar-gl: [d14g12] surface bind id=%u fmt=%x plane=%u/%zu tex=%u %dx%d row=%zu seed=%u shared=%d us=%llu\n",
+		    IOSurfaceGetID(surface), IOSurfaceGetPixelFormat(surface), (unsigned)plane, planes, texture, width, height,
+		    plane < planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface),
+		    IOSurfaceGetSeed(surface), image->shared, (unsigned long long)(now_us()-began));
+	}
 	eagl_leave(e, 0x970);
 	return YES;
 }

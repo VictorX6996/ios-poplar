@@ -295,7 +295,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / POPLAR_AUDIO_RATE;
 	sink = open(POPLAR_AUDIO_DEVICE, O_WRONLY | O_NONBLOCK);
-	say("poplar-audio: [d14g13] HAL initialized (%s: %s, tpf=%.2f)\n",
+	say("poplar-audio: [d14g14] HAL initialized (%s: %s, tpf=%.2f)\n",
 	    POPLAR_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open", ticks_per_frame);
 	return 0;
 }
@@ -814,7 +814,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	}
 	pthread_mutex_lock(&lock);
 	static unsigned starts;
-	if (starts++ < 16) say("poplar-audio: [d14g13] start obj=%u client=%u running=%u sink=%d\n",
+	if (starts++ < 16) say("poplar-audio: [d14g14] start obj=%u client=%u running=%u sink=%d\n",
 	    (unsigned)object, (unsigned)client, (unsigned)d->running, sink);
 	if (d->running++ == 0) {
 		d->anchor = mach_absolute_time();
@@ -873,7 +873,7 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
 	*seed = 1;
 	static unsigned clocks;
-	if (clocks++ < 12) say("poplar-audio: [d14g13] clock obj=%u running=%u sample=%.0f host=%llu\n",
+	if (clocks++ < 12) say("poplar-audio: [d14g14] clock obj=%u running=%u sample=%.0f host=%llu\n",
 	    (unsigned)object, (unsigned)d->running, *sample_time, (unsigned long long)*host_time);
 	pthread_mutex_unlock(&lock);
 	return 0;
@@ -933,7 +933,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		static unsigned mixes;
 		unsigned seq = __atomic_fetch_add(&mixes, 1u, __ATOMIC_RELAXED);
 		if (seq < 5 || (seq < 12000 && seq % 1000 == 0))
-			say("poplar-audio: [d14g13] mix stream=%u sink=%d frames=%u total=%llu refused=%llu\n",
+			say("poplar-audio: [d14g14] mix stream=%u sink=%d frames=%u total=%llu refused=%llu\n",
 			    (unsigned)stream, sink, (unsigned)frames, (unsigned long long)written, (unsigned long long)refused);
 	}
 	return 0;

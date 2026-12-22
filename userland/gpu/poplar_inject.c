@@ -1338,8 +1338,8 @@ media_active(id session, SEL cmd, BOOL active, id *error)
 	BOOL ok = original_active(session,cmd,active,error);
 	static unsigned calls;
 	if (__atomic_fetch_add(&calls,1,__ATOMIC_RELAXED)<32)
-		fprintf(stderr,"poplar-inject: [d14g15] audio active=%d ok=%d ticks=%llu\n",
-		    active,ok,(unsigned long long)mach_absolute_time());
+		fprintf(stderr,"poplar-inject: [d14g17] audio process=%s pid=%d active=%d ok=%d ticks=%llu\n",
+		    getprogname(),getpid(),active,ok,(unsigned long long)mach_absolute_time());
 	return ok;
 }
 
@@ -1350,11 +1350,11 @@ media_options(id session, SEL cmd, BOOL active, unsigned long options, id *error
 {
 	static unsigned calls;
 	unsigned n = __atomic_fetch_add(&calls, 1u, __ATOMIC_RELAXED);
-	if (n < 48) fprintf(stderr, "poplar-inject: [d14g16] activation begin=%u active=%d options=%lu ticks=%llu\n",
-	    n, active, options, (unsigned long long)mach_absolute_time());
+	if (n < 48) fprintf(stderr, "poplar-inject: [d14g17] activation process=%s pid=%d begin=%u active=%d options=%lu ticks=%llu\n",
+	    getprogname(), getpid(), n, active, options, (unsigned long long)mach_absolute_time());
 	BOOL ok = original_options(session, cmd, active, options, error);
-	if (n < 48) fprintf(stderr, "poplar-inject: [d14g16] activation end=%u ok=%d ticks=%llu\n",
-	    n, ok, (unsigned long long)mach_absolute_time());
+	if (n < 48) fprintf(stderr, "poplar-inject: [d14g17] activation process=%s pid=%d end=%u ok=%d ticks=%llu\n",
+	    getprogname(), getpid(), n, ok, (unsigned long long)mach_absolute_time());
 	return ok;
 }
 
@@ -1420,6 +1420,12 @@ poplar_inject_init(void)
 	if (name != NULL && strcmp(name, "mediaserverd") == 0) {
 		mediaserverd_fixes(args);
 		dispatch_async_f(dispatch_get_main_queue(),NULL,media_trace);
+		return;
+	}
+	if (name != NULL && (strstr(name, "WebKit.GPU") != NULL ||
+	    strstr(name, "WebContent") != NULL)) {
+		fprintf(stderr, "poplar-inject: [d14g17] WebKit audio hooks process=%s\n", name);
+		dispatch_async_f(dispatch_get_main_queue(), NULL, media_trace);
 		return;
 	}
 	if (name == NULL || strcmp(name, "backboardd") != 0) {

@@ -155,8 +155,9 @@ main(int argc, char **argv)
 		return OSMesaPoplarAIRTest(3, args);
 	}
 	if (argc == 2 && !strcmp(argv[1], "--metal-compute")) {
-		char *args[] = { argv[0], "--disasm", "--zero", "/poplar/lib/air/fill_id.bc", NULL };
-		return OSMesaPoplarAIRTest(4, args);
+		char *args[] = { argv[0], "--disasm", "--zero", "--block", "16,1,1",
+		    "/poplar/lib/air/fill_id.bc", NULL };
+		return OSMesaPoplarAIRTest(6, args);
 	}
 	if (argc == 2 && !strcmp(argv[1], "--metal-surface")) return metal_surface_test();
 	static const int attribs[] = {

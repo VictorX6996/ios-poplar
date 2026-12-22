@@ -3,6 +3,7 @@
  * Forwards msm DRM 1.7 ioctls (selector = request & 0xff) to PoplarGPUUserClient.
  */
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -172,6 +173,10 @@ poplar_drm_surface(int fd, struct poplar_drm_surface *surface)
 	surface->handle = POPLAR_GPU_DESCRIBE;
 	error = call(POPLAR_GPU_SURFACE, surface, sizeof(*surface));
 	if (error != 0) {
+		static unsigned failures;
+		if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 24)
+			fprintf(stderr, "poplar-gl: [d14g18] IOSurface describe rejected sid=%u io=0x%x\n",
+			    surface->surface, (unsigned)error);
 		errno = error;
 		return -1;
 	}
@@ -186,6 +191,10 @@ drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 
 	(void)fd;
 	if (error != 0) {
+		static unsigned failures;
+		if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 24)
+			fprintf(stderr, "poplar-gl: [d14g18] IOSurface map rejected sid=%u io=0x%x\n",
+			    (unsigned)surface, (unsigned)error);
 		errno = error;
 		return -1;
 	}

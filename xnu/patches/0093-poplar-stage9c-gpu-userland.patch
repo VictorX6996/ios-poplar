@@ -19,7 +19,7 @@ index 291a546..068141a 100644
  static char sweet_null_names[128];
  static int sweet_null_parsed;
 +static uint32_t sweet_null_lines;
-+static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines;
++static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines, sweet_webgpu_lines, sweet_webcontent_lines;
 +uint32_t poplar_video_seen;
 +static uint32_t sweet_null_max = 600;
  
@@ -37,13 +37,15 @@ index 291a546..068141a 100644
  		sweet_null_parsed = 1;
  	}
  	proc_selfname(name, (int)len);
-@@ -180,6 +187,16 @@ sweet_null_tee(char *name, size_t len)
+@@ -180,6 +187,18 @@ sweet_null_tee(char *name, size_t len)
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
  		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
 -			return true;
 +			uint32_t *lines = strcmp(name, "mediaserverd") == 0 ? &sweet_media_lines :
 +			    strcmp(name, "MediaRemoteUI") == 0 ? &sweet_remote_lines :
++			    strcmp(name, "com.apple.WebKit.GPU") == 0 ? &sweet_webgpu_lines :
++			    strcmp(name, "com.apple.WebKit.WebContent") == 0 ? &sweet_webcontent_lines :
 +			    (strcmp(name, "backboardd") == 0 && __atomic_load_n(&poplar_video_seen, __ATOMIC_RELAXED)) ?
 +			    &sweet_video_lines : &sweet_null_lines;
 +			if (sweet_null_max == 0) {

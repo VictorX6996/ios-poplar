@@ -643,6 +643,11 @@ surface_mirrored(struct eagl *e, struct image *image)
 	glGenTextures(1, &image->mirror);
 	glBindTexture(GL_TEXTURE_2D, image->mirror);
 	if (!poplar_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+		static __thread unsigned rejected;
+		if (image->width >= 700 && image->height >= 700 && rejected++ < 24)
+			say("poplar-gl: [d14g18] IOSurface mirror rejected sid=%u tex=%u size=%dx%d pitch=%zu invert=%d\n",
+			    IOSurfaceGetID(surface), image->texture, image->width, image->height,
+			    IOSurfaceGetBytesPerRow(surface), image->invert);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
 		glDeleteTextures(1, &image->mirror);
 		image->mirror = 0;
@@ -1814,7 +1819,57 @@ static __thread struct {
 static __thread unsigned video_draw_sid;
 
 static void
-trace_effective(struct eagl *e, GLenum mode, GLsizei count)
+trace_solid_vertices(struct eagl *e, GLsizei count, GLint first, GLenum type, const void *indices)
+{
+	GLint element_buffer = 0;
+	if (type) glGetIntegerv(0x8895, &element_buffer);
+	for (GLuint attr = 0; attr < 2; attr++) {
+		GLint enabled = 0, buffer = 0, size = 0, format = 0, stride = 0, normalized = 0;
+		void *pointer = NULL;
+		GLfloat value[4] = {0, 0, 0, 1};
+		glGetVertexAttribiv(attr, 0x8622, &enabled);
+		glGetVertexAttribiv(attr, 0x889f, &buffer);
+		glGetVertexAttribiv(attr, 0x8623, &size);
+		glGetVertexAttribiv(attr, 0x8625, &format);
+		glGetVertexAttribiv(attr, 0x8624, &stride);
+		glGetVertexAttribiv(attr, 0x886a, &normalized);
+		glGetVertexAttribPointerv(attr, 0x8645, &pointer);
+		say("gl-at: [d14g18] solid frame=%u draw=%u attrib=%u enabled=%d buffer=%d element=%d format=%x size=%d stride=%d\n",
+		    e->frames+1, e->draws, attr, enabled, buffer, element_buffer, format, size, stride);
+		if (!enabled) {
+			glGetVertexAttribfv(attr, 0x8626, value);
+			say("gl-at: [d14g18] solid constant attrib=%u value=%g,%g,%g,%g\n",
+			    attr, value[0], value[1], value[2], value[3]);
+			continue;
+		}
+		if (buffer || element_buffer || !pointer || first < 0 || size < 1 || size > 4 ||
+		    (format != GL_FLOAT && format != GL_HALF_FLOAT && format != GL_UNSIGNED_BYTE) ||
+		    (type && (!indices || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != 0x1405)))) continue;
+		const size_t bytes = format == GL_FLOAT ? 4 : format == GL_HALF_FLOAT ? 2 : 1;
+		for (GLsizei i = 0; i < count && i < 6; i++) {
+			uint32_t vertex = (uint32_t)first + (uint32_t)i;
+			if (type) {
+				size_t index_size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
+				vertex = 0;
+				memcpy(&vertex, (const uint8_t *)indices + i * index_size, index_size);
+			}
+			const uint8_t *sample = (const uint8_t *)pointer + vertex * (stride ? (size_t)stride : bytes * size);
+			for (GLint j = 0; j < size; j++) {
+				if (format == GL_FLOAT) memcpy(&value[j], sample + j * bytes, bytes);
+				else if (format == GL_HALF_FLOAT) {
+					uint16_t half;
+					memcpy(&half, sample + j * bytes, bytes);
+					value[j] = half_float(half);
+				} else value[j] = sample[j] / (normalized ? 255.0f : 1.0f);
+			}
+			say("gl-at: [d14g18] solid vertex attrib=%u vertex=%u value=%g,%g,%g,%g\n",
+			    attr, vertex, value[0], value[1], value[2], value[3]);
+		}
+	}
+}
+
+static void
+trace_effective(struct eagl *e, GLenum mode, GLsizei count, GLint first, GLenum type, const void *indices)
 {
 	video_draw_sid = 0;
 	if (!layer_probe) return;
@@ -1839,6 +1894,9 @@ trace_effective(struct eagl *e, GLenum mode, GLsizei count)
 	video_draw_sid = sid;
 	GLint prog = 0, box[4] = {0}, view[4] = {0}, tex[3] = {0}, active = 0, fb = 0;
 	glGetIntegerv(0x8b8d, &prog);
+	static __thread unsigned solid_traces;
+	if (follow && prog == 3 && solid_traces++ < 12)
+		trace_solid_vertices(e, count, first, type, indices);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
 	glGetIntegerv(GL_VIEWPORT, view);
 	glGetIntegerv(GL_SCISSOR_BOX, box);
@@ -3464,13 +3522,13 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
 	if (group_draw_begin(e, enabled)) {
-		trace_effective(e, mode, count);
+		trace_effective(e, mode, count, first, 0, NULL);
 		glDrawArrays(mode, first, count);
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
-			trace_effective(e, mode, count);
+			trace_effective(e, mode, count, first, 0, NULL);
 			glDrawArrays(mode, first, count);
 		}
 		if (plain) {
@@ -3508,13 +3566,13 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
 	if (group_draw_begin(e, enabled)) {
-		trace_effective(e, mode, count);
+		trace_effective(e, mode, count, 0, type, indices);
 		glDrawElements(mode, count, type, indices);
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
-			trace_effective(e, mode, count);
+			trace_effective(e, mode, count, 0, type, indices);
 			glDrawElements(mode, count, type, indices);
 		}
 		if (plain) {
@@ -3584,6 +3642,13 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	e->finishing += elapsed;
 	if (elapsed > 10000) say("poplar-gl: [d14g17] glFinishObjectAPPLE frame=%u draws=%u object=%x name=%d us=%llu\n",
 	    e->frames+1, e->draws, object, name, (unsigned long long)elapsed);
+	if (object == GL_TEXTURE && elapsed > 10000) {
+		struct image *image = image_of(e, (GLuint)name);
+		say("poplar-gl: [d14g18] texture wait frame=%u name=%d sid=%u dst=%u bound=%u,%u,%u target=%d shared=%d mirror=%u dirty=%d\n",
+		    e->frames+1, name, image ? IOSurfaceGetID(image->surface) : 0, e->colour,
+		    e->bound[0], e->bound[1], e->bound[2], image && image->target,
+		    image && image->shared, image ? image->mirror : 0, image && image->drawn);
+	}
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0xeb8);
 }
@@ -3855,6 +3920,22 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 			uint64_t blocksY = ((uint64_t)(unsigned)height + 3) / 4;
 			static unsigned astcReports;
 			if (!unpack && blocksX * blocksY * 16 <= (uint64_t)size && astcReports++ < 12) {
+				if (astcReports <= 6) {
+					for (unsigned y = 0; y < 8; y++) {
+						char row[12 * 9 + 1];
+						for (unsigned x = 0; x < 12; x++) {
+							const uint8_t *block = (const uint8_t *)data + 16 *
+							    ((blocksY * (2*y+1) / 16) * blocksX + blocksX * (2*x+1) / 24);
+							unsigned mode = block[0] | ((unsigned)block[1] << 8);
+							char *cell = row + 9*x;
+							if ((mode & 0x3ff) == 0x1fc)
+								snprintf(cell, 10, " %02x%02x%02x%02x", block[9], block[11], block[13], block[15]);
+							else memcpy(cell, " ........", 9);
+						}
+						row[sizeof(row)-1] = 0;
+						say("gl-at: [d14g18] ASTC thumbnail tex=%u row=%u%s\n", wallpaper.texture, y, row);
+					}
+				}
 				uint8_t blocks[64];
 				uint32_t sum[4] = {2166136261u,2166136261u,2166136261u,2166136261u};
 				for (unsigned i=0; i<4; i++) {
@@ -4349,6 +4430,11 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	if (surface_mirrored(e, image)) {
 		mirror_to_target(e, image);
 	} else if (!surface_shared(e, image)) {
+		static __thread unsigned copied_targets;
+		if (image->width >= 700 && image->height >= 700 && copied_targets++ < 24)
+			say("poplar-gl: [d14g18] IOSurface target copy sid=%u tex=%u pitch=%zu pixel=%x inverted=%d alpha_first=%d share=%d blit=%d\n",
+			    IOSurfaceGetID(surface), image->texture, IOSurfaceGetBytesPerRow(surface), pixels,
+			    image->invert, image->alpha_first, share_surfaces, blit_targets);
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}

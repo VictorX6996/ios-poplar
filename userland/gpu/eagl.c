@@ -707,6 +707,8 @@ trace_plane(struct eagl *e, struct image *image, bool upload)
 	if (!upload) IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 	say("poplar-gl: [d14g14] YUV frame=%u sid=%u plane=%u tex=%u upload=%d seed=%u->%u hash=%08x row=%zu fmt=%x\n",
 	    e->frames+1, IOSurfaceGetID(s), plane, image->texture, upload, image->seed, seed, hash, row, image->format);
+	say("poplar-gl: [d14g15] YUV ticks=%llu frame=%u sid=%u plane=%u upload=%d seed=%u hash=%08x\n",
+	    (unsigned long long)mach_absolute_time(), e->frames+1, IOSurfaceGetID(s), plane, upload, seed, hash);
 }
 
 static void trace_mutation(struct eagl *e, const char *op);
@@ -1862,6 +1864,12 @@ trace_follow(struct eagl *e)
 		uint8_t rgba[4] = {0};
 		glReadPixels(p->x, p->y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 		if (!memcmp(rgba, p->before, 4)) continue;
+		GLboolean mask[4];
+		glGetBooleanv(0x0c23, mask);
+		say("gl-at: [d14g15] box frame=%u draw=%u dst=%u fb=%d mask=%d%d%d%d prior=%02x%02x%02x%02x black=%d\n",
+		    e->frames+1,e->draws,e->colour,draw,mask[0],mask[1],mask[2],mask[3],
+		    p->before[0],p->before[1],p->before[2],p->before[3],
+		    !(rgba[0]|rgba[1]|rgba[2]) && rgba[3]==255);
 		struct image *im = image_of(e, e->bound[0]);
 		say("gl-at: [d14g14] overwrite frame=%u draw=%u dst=%u xy=%d,%d tex=%u sid=%u prog=%u blend=%d clip=%d rgba=%02x%02x%02x%02x\n",
 		    e->frames+1, e->draws, e->colour, p->x, p->y, e->bound[0], im && im->surface ? IOSurfaceGetID(im->surface) : 0,
@@ -3621,6 +3629,69 @@ my_glCopyTexSubImage2D(void *context, GLenum target, GLint level, GLint x0, GLin
 }
 
 static void
+probe_astc(const uint8_t blocks[64])
+{
+	GLint pack, row, skip, active, old, draw, read, prog, view[4], sampler;
+	glGetIntegerv(0x88ed, &pack);
+	glGetIntegerv(0x0d03, &row);
+	glGetIntegerv(0x0d04, &skip);
+	glGetIntegerv(0x8919, &sampler);
+	if (pack || row || skip || sampler || glIsEnabled(0x8c89)) return;
+	glGetIntegerv(0x84e0, &active);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &old);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(0x8b8d, &prog);
+	glGetIntegerv(GL_VIEWPORT, view);
+	GLuint shader = vblur_program(
+	    "#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}",
+	    "#version 300 es\nuniform highp sampler2D src;out highp vec4 c;void main(){c=texelFetch(src,ivec2(gl_FragCoord.xy),0);}",
+	    "ASTC probe");
+	if (!shader) return;
+	GLboolean mask[4], enabled[6];
+	GLenum caps[] = {GL_SCISSOR_TEST, GL_BLEND, 0x0b44, 0x0b71, 0x0b90, 0x0bd0};
+	glGetBooleanv(0x0c23, mask);
+	for (int i=0;i<6;i++) {
+		enabled[i]=glIsEnabled(caps[i]);
+		glDisable(caps[i]);
+	}
+	glColorMask(1,1,1,1);
+	GLuint tex[2], fb;
+	glGenTextures(2,tex);
+	glGenFramebuffers(1,&fb);
+	glBindFramebuffer(GL_FRAMEBUFFER,fb);
+	glBindTexture(GL_TEXTURE_2D,tex[0]);
+	glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,16,4,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+	glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex[0],0);
+	glBindTexture(GL_TEXTURE_2D,tex[1]);
+	glTexParameteri(GL_TEXTURE_2D,0x2801,0x2600);
+	glTexParameteri(GL_TEXTURE_2D,0x2800,0x2600);
+	glCompressedTexImage2D(GL_TEXTURE_2D,0,0x93b0,16,4,0,64,blocks);
+	glUseProgram(shader);
+	glUniform1i(glGetUniformLocation(shader,"src"),active-GL_TEXTURE0);
+	glViewport(0,0,16,4);
+	glDrawArrays(GL_TRIANGLES,0,3);
+	uint32_t pixels[64]={0};
+	glReadPixels(0,0,16,4,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+	for (unsigned i=0;i<4;i++) {
+		char hex[33];
+		for (unsigned j=0;j<16;j++) snprintf(hex+2*j,3,"%02x",blocks[i*16+j]);
+		say("gl-at: [d14g15] ASTC ref=%s gpu_abgr=%08x,%08x,%08x,%08x\n",hex,
+		    pixels[i*4],pixels[17+i*4],pixels[34+i*4],pixels[51+i*4]);
+	}
+	glUseProgram(prog);
+	glDeleteProgram(shader);
+	glBindTexture(GL_TEXTURE_2D,old);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER,read);
+	glDeleteFramebuffers(1,&fb);
+	glDeleteTextures(2,tex);
+	glViewport(view[0],view[1],view[2],view[3]);
+	glColorMask(mask[0],mask[1],mask[2],mask[3]);
+	for (int i=0;i<6;i++) if (enabled[i]) glEnable(caps[i]);
+}
+
+static void
 my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum internal, GLsizei width, GLsizei height,
     GLint border, GLsizei size, const void *data)
 {
@@ -3644,13 +3715,16 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 			uint64_t blocksY = ((uint64_t)(unsigned)height + 3) / 4;
 			static unsigned astcReports;
 			if (!unpack && blocksX * blocksY * 16 <= (uint64_t)size && astcReports++ < 12) {
+				uint8_t blocks[64];
 				uint32_t sum[4] = {2166136261u,2166136261u,2166136261u,2166136261u};
 				for (unsigned i=0; i<4; i++) {
 					size_t block = (size_t)((blocksY * (i & 2 ? 3 : 1) / 4) * blocksX +
 					    blocksX * (i & 1 ? 3 : 1) / 4);
 					const uint8_t *p = (const uint8_t *)data + block * 16;
 					for (unsigned j=0; j<16; j++) sum[i] = (sum[i] ^ p[j]) * 16777619u;
+					memcpy(blocks+i*16,p,16);
 				}
+				if (target == GL_TEXTURE_2D && astcReports <= 3) probe_astc(blocks);
 				say("gl-at: [d14g14] ASTC blocks %08x,%08x,%08x,%08x\n", sum[0],sum[1],sum[2],sum[3]);
 			}
 		}

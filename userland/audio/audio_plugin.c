@@ -314,9 +314,26 @@ destroy_device(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectI
 }
 
 static OSStatus
-device_client(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object,
-    __unused const AudioServerPlugInClientInfo *client)
+device_add_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object,
+    const AudioServerPlugInClientInfo *client)
 {
+	static unsigned reports;
+	if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 32)
+		say("poplar-audio: [d14g15] add-client obj=%u client=%u pid=%d ticks=%llu\n",
+		    (unsigned)object, client ? (unsigned)client->mClientID : 0,
+		    client ? (int)client->mProcessID : -1, (unsigned long long)mach_absolute_time());
+	return 0;
+}
+
+static OSStatus
+device_remove_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object,
+    const AudioServerPlugInClientInfo *client)
+{
+	static unsigned reports;
+	if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 32)
+		say("poplar-audio: [d14g15] remove-client obj=%u client=%u pid=%d ticks=%llu\n",
+		    (unsigned)object, client ? (unsigned)client->mClientID : 0,
+		    client ? (int)client->mProcessID : -1, (unsigned long long)mach_absolute_time());
 	return 0;
 }
 
@@ -940,7 +957,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 }
 
 static AudioServerPlugInDriverInterface interface = {
-	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client,
+	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_add_client, device_remove_client,
 	configuration_change, configuration_change, has_property, is_property_settable, get_property_data_size,
 	get_property_data, set_property_data, start_io, stop_io, get_zero_time_stamp, will_do_io_operation,
 	begin_end_io_operation, do_io_operation, begin_end_io_operation,

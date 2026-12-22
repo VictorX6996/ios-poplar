@@ -21,6 +21,8 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <CoreMedia/CoreMedia.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -1295,6 +1297,77 @@ media_remote_fallback(const char *args)
 	fprintf(stderr, "poplar-inject: [d14g14] UIKit artwork fallback armed\n");
 }
 
+static void (*original_enqueue)(id, SEL, CMSampleBufferRef);
+static void (*original_rate)(id, SEL, float);
+static BOOL (*original_active)(id, SEL, BOOL, id *);
+
+static void
+media_enqueue(id layer, SEL cmd, CMSampleBufferRef sample)
+{
+	static unsigned calls;
+	unsigned n = __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED);
+	if (sample && (n < 16 || (n < 3600 && n % 120 == 0))) {
+		CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+		CMTimebaseRef tb = ((CMTimebaseRef (*)(id,SEL))objc_msgSend)(layer,sel_registerName("controlTimebase"));
+		CMTime now = tb ? CMTimebaseGetTime(tb) : kCMTimeInvalid;
+		fprintf(stderr,"poplar-inject: [d14g15] enqueue n=%u pts=%lld/%d clock=%lld/%d rate=%.3f ready=%d ticks=%llu\n",
+		    n,(long long)pts.value,pts.timescale,(long long)now.value,now.timescale,
+		    tb ? CMTimebaseGetRate(tb) : 0.,CMSampleBufferDataIsReady(sample),(unsigned long long)mach_absolute_time());
+	}
+	original_enqueue(layer,cmd,sample);
+}
+
+static void
+media_rate(id player, SEL cmd, float rate)
+{
+	static unsigned calls;
+	if (__atomic_fetch_add(&calls,1,__ATOMIC_RELAXED)<32) {
+		CMTime now = ((CMTime (*)(id,SEL))objc_msgSend)(player,sel_registerName("currentTime"));
+		fprintf(stderr,"poplar-inject: [d14g15] player rate=%.3f time=%lld/%d ticks=%llu\n",
+		    rate,(long long)now.value,now.timescale,(unsigned long long)mach_absolute_time());
+	}
+	original_rate(player,cmd,rate);
+}
+
+static BOOL
+media_active(id session, SEL cmd, BOOL active, id *error)
+{
+	BOOL ok = original_active(session,cmd,active,error);
+	static unsigned calls;
+	if (__atomic_fetch_add(&calls,1,__ATOMIC_RELAXED)<32)
+		fprintf(stderr,"poplar-inject: [d14g15] audio active=%d ok=%d ticks=%llu\n",
+		    active,ok,(unsigned long long)mach_absolute_time());
+	return ok;
+}
+
+static void
+media_trace(void *unused)
+{
+	(void)unused;
+	static unsigned tries;
+	Class layer = objc_getClass("AVSampleBufferDisplayLayer"), player = objc_getClass("AVPlayer");
+	Method m = class_getInstanceMethod(layer,sel_registerName("enqueueSampleBuffer:"));
+	if (!original_enqueue && m && class_getInstanceMethod(layer,sel_registerName("controlTimebase"))) {
+		original_enqueue = (void (*)(id,SEL,CMSampleBufferRef))method_getImplementation(m);
+		method_setImplementation(m,(IMP)media_enqueue);
+	}
+	m = class_getInstanceMethod(player,sel_registerName("setRate:"));
+	if (!original_rate && m && class_getInstanceMethod(player,sel_registerName("currentTime"))) {
+		original_rate = (void (*)(id,SEL,float))method_getImplementation(m);
+		method_setImplementation(m,(IMP)media_rate);
+	}
+	m = class_getInstanceMethod(objc_getClass("AVAudioSession"),sel_registerName("setActive:error:"));
+	if (!original_active && m) {
+		original_active = (BOOL (*)(id,SEL,BOOL,id *))method_getImplementation(m);
+		method_setImplementation(m,(IMP)media_active);
+	}
+	if (++tries == 1 || tries == 12)
+		fprintf(stderr,"poplar-inject: [d14g15] media hooks enqueue=%d rate=%d audio=%d\n",
+		    !!original_enqueue,!!original_rate,!!original_active);
+	if (tries < 12 && (!original_enqueue || !original_rate || !original_active))
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5LL*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,media_trace);
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1322,6 +1395,7 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "mediaserverd") == 0) {
 		mediaserverd_fixes(args);
+		dispatch_async_f(dispatch_get_main_queue(),NULL,media_trace);
 		return;
 	}
 	if (name == NULL || strcmp(name, "backboardd") != 0) {

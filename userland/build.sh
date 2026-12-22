@@ -73,7 +73,7 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 # 4. Build libpoplar-inject.dylib
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-dynamiclib \
-	-install_name /poplar/lib/libpoplar-inject.dylib \
+	-framework CoreMedia -install_name /poplar/lib/libpoplar-inject.dylib \
 	-framework CoreFoundation \
 	-framework IOKit \
 	-lobjc \

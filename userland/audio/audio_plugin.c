@@ -629,6 +629,22 @@ unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)
 	    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement);
 }
 
+static void
+trace_playback(const char *op, pid_t pid, AudioObjectID object,
+    const AudioObjectPropertyAddress *address, UInt32 size, OSStatus status, unsigned bucket)
+{
+	static unsigned counts[4];
+	static uint64_t last[4];
+	uint64_t now = mach_absolute_time();
+	uint64_t prev = __atomic_load_n(&last[bucket], __ATOMIC_RELAXED);
+	unsigned n = __atomic_fetch_add(&counts[bucket], 1u, __ATOMIC_RELAXED);
+	if (n >= 24 && (now <= prev || now - prev < (uint64_t)(ticks_per_frame * POPLAR_AUDIO_RATE * 2))) return;
+	if (!__atomic_compare_exchange_n(&last[bucket], &prev, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+	say("poplar-audio: [d14g16] playback op=%s n=%u pid=%d obj=%u sel=%08x size=%u status=%d ticks=%llu\n",
+	    op, n, (int)pid, (unsigned)object, address ? (unsigned)address->mSelector : 0,
+	    (unsigned)size, (int)status, (unsigned long long)now);
+}
+
 static Boolean
 has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
     const AudioObjectPropertyAddress *address)
@@ -644,6 +660,8 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 		say("poplar-audio: [d14g16] property pid=%d obj=%u selector=%08x scope=%08x elem=%u size=%u empty=%u ticks=%llu\n",
 		    (int)client, (unsigned)object, (unsigned)address->mSelector, (unsigned)address->mScope,
 		    (unsigned)address->mElement, (unsigned)v.size, (unsigned)v.empty, (unsigned long long)mach_absolute_time());
+	trace_playback("query", client, object, address, v.size,
+	    v.size || v.empty ? 0 : kAudioHardwareUnknownPropertyError, client ? 1 : 0);
 	if (v.size == 0 && !v.empty) {
 		unknown(object, address);
 	}
@@ -725,7 +743,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 }
 
 static OSStatus
-set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+apply_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
     const AudioObjectPropertyAddress *address, __unused UInt32 qualifier_size, __unused const void *qualifier, UInt32 size,
     const void *data)
 {
@@ -824,6 +842,19 @@ codec_read(int16_t *samples, UInt32 frames)
 	}
 	mic_frames += frames;
 	mic_heard += have;
+}
+
+static OSStatus
+set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier,
+    UInt32 size, const void *data)
+{
+	OSStatus rc = apply_property_data(driver, object, client, address, qualifier_size, qualifier, size, data);
+	bool active = address && address->mSelector == kAudioStreamPropertyIsActive;
+	const char *op = active && data && size == sizeof(UInt32) ?
+	    (*(const UInt32 *)data ? "activate" : "deactivate") : "set";
+	trace_playback(op, client, object, address, size, rc, active ? 3 : 2);
+	return rc;
 }
 
 static OSStatus

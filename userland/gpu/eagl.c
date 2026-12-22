@@ -305,7 +305,7 @@ struct eagl {
 	} line;
 	/* a frame's worth */
 	unsigned calls, draws, triangles, uploads, clears, last_draws;
-	uint64_t upload_bytes, began, attaching, flushing;
+	uint64_t upload_bytes, began, attaching, flushing, finishing, tail_flush, tail_finish, last_end;
 	/* everything so far */
 	unsigned frames, shaders, programs, errors, shared, refused;
 	uint64_t all_calls, all_draws, all_triangles, readback_us, wait_us, attach_us, flush_us, frame_us;
@@ -1150,14 +1150,18 @@ frame_end(struct eagl *e, bool finished)
 				say("poplar-gl: [d14g14] mirrors=%u full=%u frame=%u\n", mirrors, full, e->frames+1);
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
 			in_place++;
-			glFlush();                              /* (also after a glFinish: the copy is new since) */
+			uint64_t start = now_us();
+			glFlush();
+			e->tail_flush += now_us() - start;
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
 			in_place++;
 		}
 	}
 	if (in_place != 0 && !finished && wait_for_frames) {
-		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
+		uint64_t start = now_us();
+		glFinish();
+		e->tail_finish += now_us() - start; /* the display's driver reads the surface as soon as it is told of it */
 	} else if (in_place != 0 && !finished && sync_frames) {
 		/*
 		 * The display's driver waits for the last submission that named the surface -- and Mesa's
@@ -1190,7 +1194,12 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
-	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0)) {
+	static __thread unsigned slow_reports;
+	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0 ||
+	    (after - e->began > 25000 && slow_reports++ < 32))) {
+		say("poplar-gl: [d14g16] sync frame=%u gap_us=%llu flush_us=%llu finish_call_us=%llu mirror_flush_us=%llu tail_finish_us=%llu wait_stage_us=%llu\n",
+		    e->frames, e->last_end && e->began >= e->last_end ? e->began - e->last_end : 0,
+		    e->flushing, e->finishing, e->tail_flush, e->tail_finish, waited - before);
 		say("poplar-gl: [d14g16] frame=%u began_us=%llu ended_us=%llu work_us=%llu finish_us=%llu draws=%u targets=%u copied=%u\n",
 		    e->frames, e->began, after, after >= e->began ? after - e->began : 0,
 		    after >= before ? after - before : 0, e->draws, in_place, copied);
@@ -1251,6 +1260,8 @@ frame_end(struct eagl *e, bool finished)
 	}
 	e->last_draws = e->draws;
 	e->calls = e->draws = e->triangles = e->uploads = e->clears = 0;
+	e->last_end = after;
+	e->finishing = e->tail_flush = e->tail_finish = 0;
 	e->upload_bytes = e->attaching = e->flushing = 0;
 }
 
@@ -1552,7 +1563,8 @@ trace_blit(struct eagl *e, struct image *image)
 	pending_blit.context = NULL;
 	GLint pack = 0, rows = 0, skip = 0;
 	glGetIntegerv(0x88ed, &pack);
-	glGetIntegerv(0x0d03, &rows);
+	glGetIntegerv(0x0d02, &rows);
+	if (!rows) glGetIntegerv(0x0d03, &rows);
 	glGetIntegerv(0x0d04, &skip);
 	if (pack || rows || skip) return;
 	for (unsigned i = 0; i < 3; i++) {
@@ -1687,7 +1699,8 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 		glGetIntegerv(GL_VIEWPORT, view);
 		glGetIntegerv(GL_SCISSOR_BOX, scissor);
 		glGetIntegerv(0x88ed, &pack);
-		glGetIntegerv(0x0d03, &rows);
+		glGetIntegerv(0x0d02, &rows);
+		if (!rows) glGetIntegerv(0x0d03, &rows);
 		glGetIntegerv(0x0d04, &pixels);
 		GLint read = 0, draw = 0;
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -1839,7 +1852,8 @@ trace_follow(struct eagl *e)
 	if (large) wallpaper.draws++;
 	GLint pack = 0, rows = 0, skip = 0, read = 0, draw = 0;
 	glGetIntegerv(0x88ed, &pack);
-	glGetIntegerv(0x0d03, &rows);
+	glGetIntegerv(0x0d02, &rows);
+	if (!rows) glGetIntegerv(0x0d03, &rows);
 	glGetIntegerv(0x0d04, &skip);
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -1876,6 +1890,31 @@ trace_follow(struct eagl *e)
 		    p->before[0],p->before[1],p->before[2],p->before[3],
 		    !(rgba[0]|rgba[1]|rgba[2]) && rgba[3]==255);
 		struct image *im = image_of(e, e->bound[0]);
+		if (!rgba[0] && !rgba[1] && !rgba[2] && rgba[3] == 255) {
+			GLint viewport[4], skip_pixels = 0, alignment = 0;
+			glGetIntegerv(GL_VIEWPORT,viewport);
+			glGetIntegerv(0x0d04,&skip_pixels);
+			glGetIntegerv(0x0d05,&alignment);
+			if (!skip_pixels && p->x >= viewport[0]+2 && p->y >= viewport[1]+2 &&
+			    p->x+2 < viewport[0]+viewport[2] && p->y+2 < viewport[1]+viewport[3]) {
+				uint32_t grid[30]={0};
+				unsigned black=0;
+				glReadPixels(p->x-2,p->y-2,5,5,GL_RGBA,GL_UNSIGNED_BYTE,grid);
+				for (unsigned y=0;y<5;y++)
+					for (unsigned x=0;x<5;x++) black += grid[y*(alignment==8 ? 6 : 5)+x]==0xff000000u;
+				say("gl-at: [d14g16] box-grid frame=%u draw=%u xy=%d,%d black=%u/25 tex=%u sid=%u\n",
+				    e->frames+1,e->draws,p->x,p->y,black,e->bound[0],im && im->surface ? IOSurfaceGetID(im->surface) : 0);
+			}
+			if (im && im->sampled_alpha) {
+				unsigned black=0;
+				for (unsigned j=0;j<256;j++) {
+					const uint8_t *v=im->grid[j];
+					black += !(v[0]|v[1]|v[2]) && v[3]==255;
+				}
+				say("gl-at: [d14g16] box-source frame=%u tex=%u size=%dx%d fmt=%x seed=%u alpha=%u opaque=%u black=%u/256\n",
+				    e->frames+1,im->texture,im->width,im->height,im->format,im->seed,im->alpha_samples,im->opaque_samples,black);
+			}
+		}
 		say("gl-at: [d14g14] overwrite frame=%u draw=%u dst=%u xy=%d,%d tex=%u sid=%u prog=%u blend=%d clip=%d rgba=%02x%02x%02x%02x\n",
 		    e->frames+1, e->draws, e->colour, p->x, p->y, e->bound[0], im && im->surface ? IOSurfaceGetID(im->surface) : 0,
 		    e->program, glIsEnabled(GL_BLEND), glIsEnabled(GL_SCISSOR_TEST), rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -3452,7 +3491,9 @@ my_glFinish(void *context)
 		eagl_trace("glFinish()\n");
 	}
 	clear_now(e);
+	uint64_t start = now_us();
 	glFinish();
+	e->finishing += now_us() - start;
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0x2d0);
 }
@@ -3485,7 +3526,9 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	(void)name;
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
+	uint64_t start = now_us();
 	glFinish();
+	e->finishing += now_us() - start;
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0xeb8);
 }
@@ -3634,9 +3677,12 @@ my_glCopyTexSubImage2D(void *context, GLenum target, GLint level, GLint x0, GLin
 }
 
 static void
-probe_astc(const uint8_t blocks[64])
+probe_astc(const uint8_t blocks[64], GLsizei width, GLsizei height)
 {
 	GLint pack, row, skip, active, old, draw, read, prog, view[4], sampler;
+	GLint row_length = 0;
+	glGetIntegerv(0x0d02, &row_length);
+	if (row_length) return;
 	glGetIntegerv(0x88ed, &pack);
 	glGetIntegerv(0x0d03, &row);
 	glGetIntegerv(0x0d04, &skip);
@@ -3650,7 +3696,10 @@ probe_astc(const uint8_t blocks[64])
 	glGetIntegerv(GL_VIEWPORT, view);
 	GLuint shader = vblur_program(
 	    "#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}",
-	    "#version 300 es\nuniform highp sampler2D src;out highp vec4 c;void main(){c=texelFetch(src,ivec2(gl_FragCoord.xy),0);}",
+	    "#version 300 es\nprecision highp int;uniform highp sampler2D src;uniform int fullSize;out highp vec4 c;\n"
+	    "void main(){ivec2 p=ivec2(gl_FragCoord.xy);if(fullSize!=0){int i=p.x/4;"
+	    "ivec2 blocks=(textureSize(src,0)+3)/4;ivec2 q=ivec2(1+2*(i%2),1+2*(i/2));"
+	    "p=4*((blocks*q)/4)+ivec2(p.x%4,p.y);}c=texelFetch(src,p,0);}",
 	    "ASTC probe");
 	if (!shader) return;
 	GLboolean mask[4], enabled[6];
@@ -3676,13 +3725,33 @@ probe_astc(const uint8_t blocks[64])
 	glUniform1i(glGetUniformLocation(shader,"src"),active-GL_TEXTURE0);
 	glViewport(0,0,16,4);
 	glDrawArrays(GL_TRIANGLES,0,3);
-	uint32_t pixels[64]={0};
+	uint32_t pixels[64]={0}, full[64]={0};
 	glReadPixels(0,0,16,4,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+	/* Use a non-mipmapped sampler without modifying the original texture. */
+	GLuint probe_sampler = 0;
+	glGenSamplers(1,&probe_sampler);
+	glSamplerParameteri(probe_sampler,0x2801,0x2600);
+	glSamplerParameteri(probe_sampler,0x2800,0x2600);
+	glBindSampler(active-GL_TEXTURE0,probe_sampler);
+	glBindTexture(GL_TEXTURE_2D,old);
+	glUniform1i(glGetUniformLocation(shader,"fullSize"),1);
+	glDrawArrays(GL_TRIANGLES,0,3);
+	glReadPixels(0,0,16,4,GL_RGBA,GL_UNSIGNED_BYTE,full);
+	glBindSampler(active-GL_TEXTURE0,0);
+	glDeleteSamplers(1,&probe_sampler);
 	for (unsigned i=0;i<4;i++) {
 		char hex[33];
 		for (unsigned j=0;j<16;j++) snprintf(hex+2*j,3,"%02x",blocks[i*16+j]);
 		say("gl-at: [d14g15] ASTC ref=%s gpu_abgr=%08x,%08x,%08x,%08x\n",hex,
 		    pixels[i*4],pixels[17+i*4],pixels[34+i*4],pixels[51+i*4]);
+		unsigned differences=0;
+		for (unsigned y=0;y<4;y++)
+			for (unsigned x=0;x<4;x++) {
+				unsigned j=y*16+i*4+x;
+				differences += pixels[j]!=full[j];
+			}
+		say("gl-at: [d14g16] full tex=%d size=%dx%d block=%u diff=%u ASTC ref=%s gpu_abgr=%08x,%08x,%08x,%08x\n",
+		    old,width,height,i,differences,hex,full[i*4],full[17+i*4],full[34+i*4],full[51+i*4]);
 	}
 	glUseProgram(prog);
 	glDeleteProgram(shader);
@@ -3703,6 +3772,7 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	struct eagl *e = context;
 
 	EAGL_ENTER(e, 0xbe8);
+	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	if (level == 0) {
 		if (layer_probe && target == GL_TEXTURE_2D && width >= 700 && height >= 700) {
 			GLint tex = 0;
@@ -3729,13 +3799,12 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 					for (unsigned j=0; j<16; j++) sum[i] = (sum[i] ^ p[j]) * 16777619u;
 					memcpy(blocks+i*16,p,16);
 				}
-				if (target == GL_TEXTURE_2D && astcReports <= 3) probe_astc(blocks);
+				if (target == GL_TEXTURE_2D && astcReports <= 3) probe_astc(blocks,width,height);
 				say("gl-at: [d14g14] ASTC blocks %08x,%08x,%08x,%08x\n", sum[0],sum[1],sum[2],sum[3]);
 			}
 		}
 		note_format("compressed", internal, 0, 0, width, height);
 	}
-	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	EAGL_LEAVE(e, 0xbe8);
 }
 

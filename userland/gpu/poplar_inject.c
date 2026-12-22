@@ -1343,6 +1343,21 @@ media_active(id session, SEL cmd, BOOL active, id *error)
 	return ok;
 }
 
+static BOOL (*original_options)(id, SEL, BOOL, unsigned long, id *);
+
+static BOOL
+media_options(id session, SEL cmd, BOOL active, unsigned long options, id *error)
+{
+	static unsigned calls;
+	unsigned n = __atomic_fetch_add(&calls, 1u, __ATOMIC_RELAXED);
+	if (n < 48) fprintf(stderr, "poplar-inject: [d14g16] activation begin=%u active=%d options=%lu ticks=%llu\n",
+	    n, active, options, (unsigned long long)mach_absolute_time());
+	BOOL ok = original_options(session, cmd, active, options, error);
+	if (n < 48) fprintf(stderr, "poplar-inject: [d14g16] activation end=%u ok=%d ticks=%llu\n",
+	    n, ok, (unsigned long long)mach_absolute_time());
+	return ok;
+}
+
 static void
 media_trace(void *unused)
 {
@@ -1364,10 +1379,16 @@ media_trace(void *unused)
 		original_active = (BOOL (*)(id,SEL,BOOL,id *))method_getImplementation(m);
 		method_setImplementation(m,(IMP)media_active);
 	}
+	m = class_getInstanceMethod(objc_getClass("AVAudioSession"),sel_registerName("setActive:withOptions:error:"));
+	if (!original_options && m && method_getNumberOfArguments(m) == 5) {
+		original_options = (BOOL (*)(id,SEL,BOOL,unsigned long,id *))method_getImplementation(m);
+		method_setImplementation(m,(IMP)media_options);
+		fprintf(stderr,"poplar-inject: [d14g16] activation options armed\n");
+	}
 	if (++tries == 1 || tries == 12)
 		fprintf(stderr,"poplar-inject: [d14g15] media hooks enqueue=%d rate=%d audio=%d\n",
 		    !!original_enqueue,!!original_rate,!!original_active);
-	if (tries < 12 && (!original_enqueue || !original_rate || !original_active))
+	if (tries < 12 && (!original_enqueue || !original_rate || !original_active || !original_options))
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5LL*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,media_trace);
 }
 

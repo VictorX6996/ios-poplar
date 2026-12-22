@@ -117,6 +117,11 @@ cp -R "${SCRIPT_DIR}/poplar-drm" "${SRC}/src/poplar-drm"
 mkdir -p "${SRC}/src/compiler/air"
 cp "${SCRIPT_DIR}/air/"*.c "${SCRIPT_DIR}/air/"*.h "${SCRIPT_DIR}/air/meson.build" "${SRC}/src/compiler/air/"
 
+cc -std=gnu11 -DHAVE_STRUCT_TIMESPEC -I"${SRC}/include" -I"${SRC}/src" -I"${SCRIPT_DIR}/air" \
+	"${SCRIPT_DIR}/validate-air.c" "${SCRIPT_DIR}/air/air_bitcode.c" \
+	"${SCRIPT_DIR}/air/air_module.c" "${SCRIPT_DIR}/air/air_layout.c" "${SRC}/src/util/ralloc.c" -o "${SRC}/poplar-validate-air"
+(cd "${SCRIPT_DIR}/air" && "${SRC}/poplar-validate-air")
+
 CC_PREFIX=""
 if command -v ccache >/dev/null 2>&1; then
 	CC_PREFIX="'ccache', "

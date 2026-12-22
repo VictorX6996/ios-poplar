@@ -19,3 +19,22 @@ source = source.replace(anchor, anchor + """
       include_directories('../../drivers'),
     ]),""")
 target.write_text(source)
+
+target = Path(sys.argv[1]) / "src/freedreno/ir3/ir3_shader.c"
+source = target.read_text()
+anchor = "   int ret = ir3_compile_shader_nir(shader->compiler, shader, v);"
+if source.count(anchor) != 1:
+    raise SystemExit("IR3 compile entry changed")
+source = source.replace(anchor, """   const char *label = shader->nir->info.label;
+   bool trace_air = label && !strcmp(label, "poplar-air-test");
+   if (trace_air)
+      fprintf(stderr, "STAGE10A: IR3 compile begin %s\\n", shader->nir->info.name);
+""" + anchor)
+anchor = "   assemble_variant(v, shader->nir->info.internal);"
+if source.count(anchor) != 1:
+    raise SystemExit("IR3 assembly entry changed")
+source = source.replace(anchor, anchor + """
+   if (trace_air)
+      fprintf(stderr, "STAGE10A: IR3 compile and assembly %s %s\\n",
+              shader->nir->info.name, v->bin ? "ok" : "failed");""")
+target.write_text(source)

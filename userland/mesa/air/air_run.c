@@ -2053,9 +2053,12 @@ OSMesaPoplarAIRTest(int argc, char **argv)
    nir_shader *fs = air_to_nir(ctx, bitcode, bitcode_size, NULL, &air_options, options,
                                &info, &err);
    if (!fs) {
-      fprintf(stderr, "air_run: %s: %s\n", name, err);
+      fprintf(stderr, "STAGE10A: AIR-to-NIR failed for %s: %s\n", name, err ? err : "unknown error");
       return 1;
    }
+   fprintf(stderr, "STAGE10A: AIR-to-NIR %s entry=%s stage=%s\n",
+           name, info.entry_point, gl_shader_stage_name(info.stage));
+   fs->info.label = ralloc_strdup(fs, "poplar-air-test");
    if (info.stage == MESA_SHADER_COMPUTE)
       return dispatch_kernel(screen, &info, fs, name, how);
    if (info.stage != MESA_SHADER_FRAGMENT) {
@@ -2731,6 +2734,8 @@ OSMesaPoplarAIRTest(int argc, char **argv)
       fprintf(stderr, "STAGE10A: vertex AIR failed: %s\n", vs ? "wrong stage" : err ? err : "unknown");
       return 1;
    }
+   fprintf(stderr, "STAGE10A: AIR-to-NIR %s entry=%s stage=vertex\n", path, vs_info.entry_point);
+   vs->info.label = ralloc_strdup(vs, "poplar-air-test");
    finalize_for_gallium(vs, screen);
    void *vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = vs,

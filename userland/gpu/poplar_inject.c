@@ -1177,17 +1177,19 @@ gltest_thread(void *arg)
 		int err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
 		if (err != 0) {
 			fprintf(stderr, "poplar-inject: posix_spawn %s failed (%d)\n", POPLAR_GLTEST, err);
-			return NULL;
+			continue;
 		}
 		fprintf(stderr, "poplar-inject: spawned %s (pid=%d)\n", POPLAR_GLTEST, (int)pid);
 		int status = 0;
-		if (waitpid(pid, &status, 0) < 0) {
+		pid_t waited;
+		do {
+			waited = waitpid(pid, &status, 0);
+		} while (waited < 0 && errno == EINTR);
+		if (waited < 0) {
 			fprintf(stderr, "poplar-inject: waitpid(%d) failed (errno=%d)\n", (int)pid, errno);
-			return NULL;
 		} else {
 			fprintf(stderr, "poplar-inject: gl_test %s finished (pid=%d status=0x%x)\n", test, (int)pid, status);
 		}
-		if (status != 0) break;
 	}
 	return NULL;
 }

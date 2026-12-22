@@ -144,9 +144,21 @@ open_poplar_gpu(void)
 	return conn;
 }
 
+extern int OSMesaPoplarAIRTest(int argc, char **argv);
+extern int metal_surface_test(void);
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "--metal-render")) {
+		char *args[] = { argv[0], "--disasm", "/poplar/lib/air/tri_flat_fs.bc", NULL };
+		return OSMesaPoplarAIRTest(3, args);
+	}
+	if (argc == 2 && !strcmp(argv[1], "--metal-compute")) {
+		char *args[] = { argv[0], "--disasm", "--zero", "/poplar/lib/air/fill_id.bc", NULL };
+		return OSMesaPoplarAIRTest(4, args);
+	}
+	if (argc == 2 && !strcmp(argv[1], "--metal-surface")) return metal_surface_test();
 	static const int attribs[] = {
 		OSMESA_FORMAT, OSMESA_BGRA,
 		OSMESA_DEPTH_BITS, 24,

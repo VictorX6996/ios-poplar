@@ -1161,31 +1161,36 @@ mediaserverd_fixes(const char *args)
 static void *
 gltest_thread(void *arg)
 {
-	(void)arg;
+	const bool metal = arg != NULL;
+	const char *tests[] = { "--metal-render", "--metal-compute", "--metal-surface" };
 	sleep(2);
 	if (access(POPLAR_GLTEST, X_OK) != 0) {
 		fprintf(stderr, "poplar-inject: %s not executable (errno=%d)\n", POPLAR_GLTEST, errno);
 		return NULL;
 	}
-	char *argv[] = { (char *)POPLAR_GLTEST, (char *)"4", NULL };
-	pid_t pid = 0;
-	int err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
-	if (err != 0) {
-		fprintf(stderr, "poplar-inject: posix_spawn %s failed (%d)\n", POPLAR_GLTEST, err);
-		return NULL;
-	}
-	fprintf(stderr, "poplar-inject: spawned %s (pid=%d)\n", POPLAR_GLTEST, (int)pid);
-	int status = 0;
-	if (waitpid(pid, &status, 0) < 0) {
-		fprintf(stderr, "poplar-inject: waitpid(%d) failed (errno=%d)\n", (int)pid, errno);
-	} else {
-		fprintf(stderr, "poplar-inject: gl_test finished (pid=%d status=0x%x)\n", (int)pid, status);
+	for (unsigned i = 0; i < (metal ? 3u : 1u); i++) {
+		const char *test = metal ? tests[i] : "4";
+		char *argv[] = { (char *)POPLAR_GLTEST, (char *)test, NULL };
+		pid_t pid = 0;
+		int err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
+		if (err != 0) {
+			fprintf(stderr, "poplar-inject: posix_spawn %s failed (%d)\n", POPLAR_GLTEST, err);
+			return NULL;
+		}
+		fprintf(stderr, "poplar-inject: spawned %s (pid=%d)\n", POPLAR_GLTEST, (int)pid);
+		int status = 0;
+		if (waitpid(pid, &status, 0) < 0) {
+			fprintf(stderr, "poplar-inject: waitpid(%d) failed (errno=%d)\n", (int)pid, errno);
+		} else {
+			fprintf(stderr, "poplar-inject: gl_test %s finished (pid=%d status=0x%x)\n", test, (int)pid, status);
+		}
+		if (status != 0) break;
 	}
 	return NULL;
 }
 
 static void
-maybe_run_gltest(void)
+maybe_run_gltest(bool metal)
 {
 	static int started;
 	if (started) {
@@ -1200,7 +1205,7 @@ maybe_run_gltest(void)
 	}
 	started = 1;
 	pthread_t th;
-	if (pthread_create(&th, NULL, gltest_thread, NULL) == 0) {
+	if (pthread_create(&th, NULL, gltest_thread, metal ? &started : NULL) == 0) {
 		pthread_detach(th);
 	} else {
 		fprintf(stderr, "poplar-inject: failed to start gl_test thread\n");
@@ -1441,8 +1446,9 @@ poplar_inject_init(void)
 	}
 	IOObjectRelease(gpu);
 
-	if (bootarg_has(args, "poplar_gltest=1")) {
-		maybe_run_gltest();
+	bool metal_test = bootarg_has(args, "metal_test=1");
+	if (metal_test || bootarg_has(args, "poplar_gltest=1")) {
+		maybe_run_gltest(metal_test);
 	}
 	if (bootarg_has(args, "gl=0")) {
 		fprintf(stderr, "poplar-inject: gl=0: keeping AppleSoftwareRenderer\n");

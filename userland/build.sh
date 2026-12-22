@@ -86,9 +86,10 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-framework CoreFoundation \
 	-framework IOKit \
+	-framework IOSurface \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	-o "${OUT}/poplar/bin/gl_test" \
-	"${USERLAND_DIR}/gpu/gl_test.c"
+	"${USERLAND_DIR}/gpu/gl_test.c" "${USERLAND_DIR}/gpu/metal_surface_test.c"
 "${STRIP_BIN}" -x "${OUT}/poplar/bin/gl_test"
 /usr/bin/codesign -f -s - --entitlements "${USERLAND_DIR}/gpu/gl_test.entitlements" "${OUT}/poplar/bin/gl_test"
 
@@ -150,6 +151,8 @@ cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${STAGE}/poplar/lib/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${STAGE}/poplar/lib/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${STAGE}/poplar/lib/libpoplar-inject.dylib"
 cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
+mkdir -p "${STAGE}/poplar/lib/air"
+cp "${USERLAND_DIR}/mesa/air/"*.bc "${STAGE}/poplar/lib/air/"
 cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.driver"
 chmod 0755 "${STAGE}/poplar" "${STAGE}/poplar/lib" "${STAGE}/poplar/bin" \
 	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" \
@@ -167,6 +170,7 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/libpoplar-gl.dylib \
 	poplar/lib/libpoplar-inject.dylib \
 	poplar/bin/gl_test \
+	poplar/lib/air \
 	poplar/lib/PoplarAudio.driver
 
 cp "${OUT}/exported-gl.txt" "${DIST}/exported-gl.txt"

@@ -1,0 +1,5 @@
+HakiOS common e0a081abc507a8856b09576efbfb901dfc7497de
+Source: graphics/arcturus/tools/mesa/air and adjacent Mesa patches.
+Bitcode: graphics/arcturus/validation/fixtures/{tri_flat_vs,tri_flat_fs,fill_id}_bc.hpp.
+Only the original MIT-licensed bitcode is used.
+Poplar adapts the runner to FD540 and verifies the built-in fixtures.

@@ -94,7 +94,7 @@ if [ ! -f "${TARBALL}" ]; then
 fi
 echo "${SHA256}  ${TARBALL}" | shasum -a 256 -c -
 
-PATCH_HASH="$(cat "${SCRIPT_DIR}/osmesa-es-profile.patch" "${SCRIPT_DIR}/freedreno-darwin.patch" "${SCRIPT_DIR}/darwin-sdk.patch" | shasum -a 256 | awk '{print $1}')"
+PATCH_HASH="$(cat "${SCRIPT_DIR}/osmesa-es-profile.patch" "${SCRIPT_DIR}/freedreno-darwin.patch" "${SCRIPT_DIR}/darwin-sdk.patch" "${SCRIPT_DIR}/air/"*.patch "${SCRIPT_DIR}/integrate-air.py" | shasum -a 256 | awk '{print $1}')"
 SRC="${WORK}/mesa-${VERSION}"
 BUILD="${WORK}/build"
 
@@ -105,11 +105,17 @@ if [ ! -d "${SRC}" ] || [ "$(cat "${SRC}/.poplar-patches" 2>/dev/null || true)" 
 		echo "mk-mesa.sh: applying $(basename "$p")"
 		patch -p1 --forward --no-backup-if-mismatch -d "${SRC}" < "$p"
 	done
+	for p in "${SCRIPT_DIR}/air/"*.patch; do
+		patch -p1 --forward --no-backup-if-mismatch -d "${SRC}" < "$p"
+	done
+	python3 "${SCRIPT_DIR}/integrate-air.py" "${SRC}"
 	printf '%s\n' "${PATCH_HASH}" > "${SRC}/.poplar-patches"
 fi
 
 rm -rf "${SRC}/src/poplar-drm"
 cp -R "${SCRIPT_DIR}/poplar-drm" "${SRC}/src/poplar-drm"
+mkdir -p "${SRC}/src/compiler/air"
+cp "${SCRIPT_DIR}/air/"*.c "${SCRIPT_DIR}/air/"*.h "${SCRIPT_DIR}/air/meson.build" "${SRC}/src/compiler/air/"
 
 CC_PREFIX=""
 if command -v ccache >/dev/null 2>&1; then
@@ -201,6 +207,7 @@ test "${GL_COUNT}" -gt 300
 grep -q ' _OSMesaCreateContextAttribs$' "${WORK}/osmesa-syms.txt"
 grep -q ' _OSMesaMakeCurrent$' "${WORK}/osmesa-syms.txt"
 grep -q ' _OSMesaGetProcAddress$' "${WORK}/osmesa-syms.txt"
+grep -q ' _OSMesaPoplarAIRTest$' "${WORK}/osmesa-syms.txt"
 grep -q ' _osmesa_surface_resource$' "${WORK}/osmesa-raw-syms.txt"
 grep -q ' _poplar_drm_surface$' "${WORK}/osmesa-raw-syms.txt"
 ls -lh "${OUT_LIB}"

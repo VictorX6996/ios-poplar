@@ -639,6 +639,11 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 		return false;
 	}
 	v = property(object, address, 0, NULL);
+	static unsigned reports;
+	if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 128)
+		say("poplar-audio: [d14g16] property pid=%d obj=%u selector=%08x scope=%08x elem=%u size=%u empty=%u ticks=%llu\n",
+		    (int)client, (unsigned)object, (unsigned)address->mSelector, (unsigned)address->mScope,
+		    (unsigned)address->mElement, (unsigned)v.size, (unsigned)v.empty, (unsigned long long)mach_absolute_time());
 	if (v.size == 0 && !v.empty) {
 		unknown(object, address);
 	}

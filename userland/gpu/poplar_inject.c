@@ -199,6 +199,9 @@ poplar_crash(int sig, siginfo_t *si, void *uc_)
 	if (uc != NULL && uc->uc_mcontext != NULL) {
 		if (sig == SIGBUS || sig == SIGSEGV) {
 			const uint64_t *x = uc->uc_mcontext->__ss.__x;
+			fprintf(stderr, "poplar-crash: [d14g16] audio registers x0=%#llx x1=%#llx x2=%#llx x19=%#llx x20=%#llx x21=%#llx x23=%#llx\n",
+			    (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
+			    (unsigned long long)x[19], (unsigned long long)x[20], (unsigned long long)x[21], (unsigned long long)x[23]);
 			fprintf(stderr, "poplar-crash: [d14g14] store x3=%#llx x7=%#llx x9=%#llx x10=%#llx x11=%#llx stride=%u dst=%#llx\n",
 			    (unsigned long long)x[3], (unsigned long long)x[7], (unsigned long long)x[9],
 			    (unsigned long long)x[10], (unsigned long long)x[11], (unsigned)x[19],

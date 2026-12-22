@@ -1190,6 +1190,11 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0)) {
+		say("poplar-gl: [d14g16] frame=%u began_us=%llu ended_us=%llu work_us=%llu finish_us=%llu draws=%u targets=%u copied=%u\n",
+		    e->frames, e->began, after, after >= e->began ? after - e->began : 0,
+		    after >= before ? after - before : 0, e->draws, in_place, copied);
+	}
 	if (latency_lines) {
 		/* "tl: g FRAME began US ended US DRAWS": microseconds of mach_absolute_time (tools/latency.py) */
 		say("tl: g %u began %llu ended %llu %u\n", e->frames, e->began, after, e->draws);

@@ -1725,7 +1725,9 @@ apply_fc_values(struct air_constant_value *fc, unsigned num_fc)
    return true;
 }
 
-__attribute__((visibility("default"))) int
+__attribute__((visibility("default"))) int OSMesaPoplarAIRTest(int argc, char **argv);
+
+int
 OSMesaPoplarAIRTest(int argc, char **argv)
 {
    /* --disasm: ask ir3 to print the Adreno instructions it generates. The

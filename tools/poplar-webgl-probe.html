@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Poplar WebGL probe</title>
+<canvas width="96" height="96"></canvas>
+<pre id="result">Starting WebGL probe</pre>
+<script>
+const canvas = document.querySelector("canvas");
+const result = document.querySelector("#result");
+try {
+  const gl = canvas.getContext("webgl", { antialias: false, preserveDrawingBuffer: true });
+  if (!gl) throw new Error("WebGL context creation failed");
+  canvas.addEventListener("webglcontextlost", () => { result.textContent += "\nContext lost"; });
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER,
+    "attribute vec2 point; void main() { gl_Position = vec4(point, 0.0, 1.0); }"));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
+    "precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }"));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const vertices = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 0, 1]), gl.STATIC_DRAW);
+  const point = gl.getAttribLocation(program, "point");
+  gl.enableVertexAttribArray(point);
+  gl.vertexAttribPointer(point, 2, gl.FLOAT, false, 0, 0);
+  gl.clearColor(0, 0, 1, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const pixel = (x, y) => {
+    const rgba = new Uint8Array(4);
+    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    return rgba.join(",");
+  };
+  const center = pixel(48, 48);
+  const corner = pixel(1, 94);
+  const error = gl.getError();
+  const renderer = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = gl.getParameter(renderer ? renderer.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  const pass = center === "255,0,0,255" && corner === "0,0,255,255" && error === gl.NO_ERROR;
+  result.textContent = [pass ? "PASS" : "FAIL", name, "Center " + center, "Corner " + corner,
+    "GL error " + error, "Expected display: red triangle on blue"].join("\n");
+} catch (error) {
+  result.textContent = "FAIL " + error.message;
+}
+</script>

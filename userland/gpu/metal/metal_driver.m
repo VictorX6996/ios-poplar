@@ -1520,6 +1520,7 @@ rw_bisect_within(void)
 }
 - (BOOL)copyFromSurface:(IOSurfaceRef)surface;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
+- (BOOL)needsWriteback;
 - (void)writeBackToSurface;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
@@ -1747,7 +1748,7 @@ rw_metal_wanted_here(void)
 		if (!strcmp(arg, "metal_webgl=1")) web = YES;
 	}
 	return enabled && (!strcmp(me, "Weather") || !strcmp(me, "Maps") ||
-	    !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
+	    !strcmp(me, "com.apple.MapKit.SnapshotService") || !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -1921,6 +1922,9 @@ static NSData *rw_function_air(id function);
 	if (descriptor == nil) {
 		return [self fail:error with:@"no render pipeline descriptor"];
 	}
+	RW_AGAIN("Stage 10B.4 render pipeline label=%s vertex=%s fragment=%s\n",
+	    [[descriptor label] UTF8String] ?: "-", [[[descriptor vertexFunction] name] UTF8String] ?: "-",
+	    [[[descriptor fragmentFunction] name] UTF8String] ?: "-");
 	if (_mesa == NULL) {
 		return [self fail:error with:@"there is no GPU compiler here: either the Adreno "
 					     @"was not started (gpu=1) or libhakios-air.dylib is "
@@ -3068,8 +3072,14 @@ static NSData *rw_function_air(id function);
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	RW_AGAIN("Stage 10B.4 IOSurface request sid=%u plane=%lu size=%ux%u format=%u\n",
+	    s != NULL ? IOSurfaceGetID((IOSurfaceRef)s) : 0, p, shape.width, shape.height, shape.pixel_format);
 	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 					  &took, why, sizeof(why));
+	if (texture != NULL) {
+		RW_AGAIN("Stage 10B.4 direct import sid=%u pitch=%zu\n",
+		    IOSurfaceGetID((IOSurfaceRef)s), IOSurfaceGetBytesPerRow((IOSurfaceRef)s));
+	}
 	if (texture == NULL) {
 		/*
 		 * A surface the GPU cannot take as it is -- rows the Adreno cannot step by (480
@@ -3220,7 +3230,9 @@ static NSData *rw_function_air(id function);
  * family; here the host is this GPU, so the answer is this device's own. */
 - (BOOL)hostSupportsFamily:(MTLGPUFamily)family
 {
-	return [self supportsFamily:family];
+	BOOL supported = [self supportsFamily:family];
+	RW_AGAIN("Stage 10B.4 family %lu supported=%d\n", (unsigned long)family, supported);
+	return supported;
 }
 
 /* Mesa's renderer names for the chips this port has run on; any other is named by its number */
@@ -3751,6 +3763,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 {
 	uint32_t seed;
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
+		RW_AGAIN("Stage 10B.4 copy lock failed sid=%u\n", IOSurfaceGetID(surface));
 		return NO;
 	}
 	const void *base = IOSurfaceGetBaseAddress(surface);
@@ -3761,7 +3774,10 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 
 		if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
 			_copiedStable++;
+			RW_AGAIN("Stage 10B.4 copy unchanged sid=%u seed=%u\n", IOSurfaceGetID(surface), seed);
 		} else {
+			RW_AGAIN("Stage 10B.4 copy upload sid=%u seed=%u previous=%u pitch=%zu\n",
+			    IOSurfaceGetID(surface), seed, _copiedSeed, row);
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
 				  withBytes:base bytesPerRow:row];
 			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
@@ -3789,6 +3805,8 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
  * command buffer once its work has finished, for each copy it drew or blitted into. The surface's
  * new seed and contents are taken as the copy's, so the copy is not taken back in again.
  */
+- (BOOL)needsWriteback { return _copiedFrom != NULL || _copiedFromBuffer != nil; }
+
 - (void)writeBackToSurface
 {
 	if (_copiedFromBuffer != nil) {
@@ -5073,7 +5091,9 @@ enum {
 	/* what IOGPUMetalCommandBuffer sends to super, retained references and no debug mode.
 	 * THIS CALL BLOCKS when the queue's semaphore is empty -- see the long note above
 	 * HakiosMetalCommandQueue -- so by the time it returns, a slot is held and owed. */
+	RW_AGAIN("Stage 10B.4 command buffer init enter\n");
 	self = [super initWithQueue:queue retainedReferences:YES synchronousDebugMode:NO];
+	RW_AGAIN("Stage 10B.4 command buffer init result=%d\n", self != nil);
 	if (self == nil) {
 		return nil;
 	}
@@ -5280,6 +5300,8 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			dispatches++;
 		}
 	}
+	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
+	    draws, dispatches, blits, (unsigned long)[_work count]);
 	_status = RW_CB_COMMITTED;
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
@@ -5390,19 +5412,30 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	/* Read back each destination texture once after its final GPU work. */
 	{
+		unsigned copiedTargets = 0;
 		NSHashTable *destinations = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
 		for (HakiosMetalWork *work in _work) {
 			if (work->blit != 0) {
 				if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
-					[destinations addObject:work->blitTo];
+					if ([(HakiosMetalTexture *)work->blitTo needsWriteback]) {
+						copiedTargets++;
+						[destinations addObject:work->blitTo];
+					}
 				}
 				continue;
 			}
 			for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
 				if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
-					[destinations addObject:work->color[i]];
+					if ([(HakiosMetalTexture *)work->color[i] needsWriteback]) {
+						copiedTargets++;
+						[destinations addObject:work->color[i]];
+					}
 				}
 			}
+		}
+		if (copiedTargets != 0) {
+			RW_AGAIN("Stage 10B.4 copy writeback targets=%u unique=%lu\n",
+			    copiedTargets, (unsigned long)[destinations count]);
 		}
 		for (HakiosMetalTexture *destination in destinations) {
 			[destination writeBackToSurface];

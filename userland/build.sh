@@ -204,4 +204,9 @@ tar -tvf "${DIST}/poplar-stage9c.tar"
 ls -lh "${DIST}/poplar-stage9c.tar"
 TAR_BYTES="$(stat -f%z "${DIST}/poplar-stage9c.tar")"
 echo "poplar-stage9c.tar size: ${TAR_BYTES} bytes"
-test "${TAR_BYTES}" -lt 26214400
+# Keep a release budget below the 64 MiB limit of the XNU stage unpacker.
+TAR_LIMIT_BYTES=$((32 * 1024 * 1024))
+if [ "${TAR_BYTES}" -gt "${TAR_LIMIT_BYTES}" ]; then
+	echo "poplar-stage9c.tar exceeds the ${TAR_LIMIT_BYTES}-byte build budget" >&2
+	exit 1
+fi

@@ -38,6 +38,7 @@ cat > "${WORK}/cross-metal.ini" <<EOF
 [binaries]
 c = ['xcrun', '--sdk', 'iphoneos', 'clang']
 cpp = ['xcrun', '--sdk', 'iphoneos', 'clang++']
+objc = ['xcrun', '--sdk', 'iphoneos', 'clang']
 ar = '$(xcrun -f ar)'
 ranlib = '$(xcrun -f ranlib)'
 strip = '$(xcrun -f strip)'
@@ -46,8 +47,10 @@ pkg-config = 'false'
 [built-in options]
 c_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-mcpu=cortex-a53', '-mno-outline-atomics', '-I${USERLAND_DIR}/include']
 cpp_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-mcpu=cortex-a53', '-mno-outline-atomics', '-I${USERLAND_DIR}/include']
+objc_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-mcpu=cortex-a53', '-mno-outline-atomics', '-I${USERLAND_DIR}/include']
 c_link_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-F${WORK}/fw']
 cpp_link_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-F${WORK}/fw']
+objc_link_args = ['-target', 'arm64-apple-ios16.0', '-isysroot', '${SDK}', '-F${WORK}/fw']
 
 [host_machine]
 system = 'darwin'

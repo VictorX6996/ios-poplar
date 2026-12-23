@@ -64,6 +64,49 @@ static void zero64(uintptr_t dst, uint64_t n)
 		d[i] = 0;
 }
 
+static int lz4_decode(uint8_t *dst, uint64_t capacity, const uint8_t *src,
+    uint64_t length, uint64_t *written)
+{
+	uint64_t in = 0, out = 0;
+	while (in < length) {
+		uint8_t token = src[in++];
+		uint64_t literal = token >> 4, match = token & 15;
+		if (literal == 15) {
+			uint8_t c;
+			do {
+				if (in >= length) return 0;
+				c = src[in++];
+				if (literal > capacity || c > capacity - literal) return 0;
+				literal += c;
+			} while (c == 255);
+		}
+		if (literal > length - in || literal > capacity - out) return 0;
+		for (uint64_t i = 0; i < literal; i++) dst[out++] = src[in++];
+		if (in == length) break;
+		if (length - in < 2) return 0;
+		uint64_t offset = src[in] | ((uint64_t)src[in + 1] << 8);
+		in += 2;
+		if (!offset || offset > out) return 0;
+		if (match == 15) {
+			uint8_t c;
+			do {
+				if (in >= length) return 0;
+				c = src[in++];
+				if (match > capacity || c > capacity - match) return 0;
+				match += c;
+			} while (c == 255);
+		}
+		match += 4;
+		if (match > capacity - out) return 0;
+		for (uint64_t i = 0; i < match; i++) {
+			dst[out] = dst[out - offset];
+			out++;
+		}
+	}
+	*written = out;
+	return 1;
+}
+
 static int magic_ok(const char *m)
 {
 	static const char want[] = "SWEETXNU";
@@ -121,7 +164,7 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 		rd_start = dst;
 	}
 	const struct payload *p = (const struct payload *)rd_start;
-	if (p->version != 1 || (p->adt_off & 7) || (rd_start & 7))
+	if ((p->version != 1 && p->version != 2) || (p->adt_off & 7) || (rd_start & 7))
 		return "bad payload header";
 
 	uint64_t pa_of_va_base = p->phys_base - p->virt_base;
@@ -134,9 +177,19 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
-		copy64(dst, rd_start + s->file_off, s->file_size);
-		if (s->vmsize > s->file_size)
-			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));
+		uint64_t file_size = s->file_size;
+		if (s->file_off > rd_end - rd_start || file_size > rd_end - rd_start - s->file_off)
+			return "payload segment out of bounds";
+		if (p->version == 2 && i + 1 == p->nsegs) {
+			if (!lz4_decode((uint8_t *)dst, s->vmsize,
+			    (const uint8_t *)(rd_start + s->file_off), file_size, &file_size))
+				return "bad compressed stage";
+		} else {
+			if (file_size > s->vmsize) return "payload segment too large";
+			copy64(dst, rd_start + s->file_off, file_size);
+		}
+		if (s->vmsize > file_size)
+			zero64(dst + ((file_size + 7) & ~7UL), s->vmsize - ((file_size + 7) & ~7UL));
 	}
 	log_printf("loader: %u segments, end %lx\n", p->nsegs, p->kernel_end + pa_of_va_base);
 

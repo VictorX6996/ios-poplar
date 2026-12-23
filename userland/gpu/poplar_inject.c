@@ -52,6 +52,7 @@ get_shared_cache_range(size_t *length)
 #define POPLAR_GL               "/poplar/lib/libpoplar-gl.dylib"
 #define POPLAR_GLTEST           "/poplar/bin/gl_test"
 #define POPLAR_GLTEST_MARKER    "/tmp/.poplar_gltest_ran"
+#define POPLAR_METAL_BUILD     "Stage 10A.3"
 
 /* iPhone X iOS 16.7.16 (20H392) arm64 dyld shared cache addresses. */
 #define CACHE_BASE              0x180000000UL
@@ -1198,15 +1199,34 @@ static void
 maybe_run_gltest(bool metal)
 {
 	static int started[2];
-	const char *marker = metal ? "/tmp/.poplar_metal_test_ran" : POPLAR_GLTEST_MARKER;
-	fprintf(stderr, "poplar-inject: test requested metal=%d marker=%s started=%d\n", metal, marker, started[metal]);
 	if (started[metal]) {
 		return;
 	}
-	int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0644);
-	if (fd < 0) fprintf(stderr, "poplar-inject: test marker open failed errno=%d\n", errno);
-	if (fd < 0 && errno == EEXIST) {
-		return;
+	char boot_marker[sizeof("/tmp/.poplar_metal_test.") + 36];
+	const char *marker = POPLAR_GLTEST_MARKER;
+	if (metal) {
+		char boot_uuid[37] = {0};
+		size_t size = sizeof(boot_uuid);
+		if (sysctlbyname("kern.bootsessionuuid", boot_uuid, &size, NULL, 0) == 0 &&
+		    size == sizeof(boot_uuid) && boot_uuid[36] == '\0' &&
+		    strspn(boot_uuid, "0123456789abcdefABCDEF-") == 36 &&
+		    strpbrk(boot_uuid, "123456789abcdefABCDEF") != NULL) {
+			snprintf(boot_marker, sizeof(boot_marker), "/tmp/.poplar_metal_test.%s", boot_uuid);
+			marker = boot_marker;
+		} else {
+			fprintf(stderr, "poplar-inject: Metal boot UUID unavailable, using process guard\n");
+			marker = NULL;
+		}
+	}
+	fprintf(stderr, "poplar-inject: test requested metal=%d marker=%s\n",
+	    metal, marker ? marker : "(process only)");
+	int fd = marker ? open(marker, O_CREAT | O_EXCL | O_WRONLY, 0644) : -1;
+	if (marker && fd < 0) {
+		int error = errno;
+		fprintf(stderr, "poplar-inject: test marker open failed errno=%d\n", error);
+		if (error == EEXIST) {
+			return;
+		}
 	}
 	if (fd >= 0) {
 		close(fd);
@@ -1219,6 +1239,10 @@ maybe_run_gltest(bool metal)
 		pthread_detach(th);
 	} else {
 		fprintf(stderr, "poplar-inject: failed to start gl_test thread error=%d\n", err);
+		started[metal] = 0;
+		if (fd >= 0 && unlink(marker) != 0) {
+			fprintf(stderr, "poplar-inject: failed to release test marker errno=%d\n", errno);
+		}
 	}
 }
 
@@ -1457,6 +1481,9 @@ poplar_inject_init(void)
 	IOObjectRelease(gpu);
 
 	bool metal_test = bootarg_has(args, "metal_test=1");
+	if (metal_test) {
+		fprintf(stderr, "poplar-inject: Metal test build %s\n", POPLAR_METAL_BUILD);
+	}
 	fprintf(stderr, "poplar-inject: test bootargs metal=%d gl=%d\n", metal_test, bootarg_has(args, "poplar_gltest=1"));
 	if (metal_test || bootarg_has(args, "poplar_gltest=1")) {
 		maybe_run_gltest(metal_test);

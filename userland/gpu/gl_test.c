@@ -147,9 +147,37 @@ open_poplar_gpu(void)
 extern int OSMesaPoplarAIRTest(int argc, char **argv);
 extern int metal_surface_test(void);
 
+static int
+metal_bundle_test(void)
+{
+	CFURLRef url = CFURLCreateWithFileSystemPath(NULL,
+	    CFSTR("/poplar/lib/PoplarMetal.bundle"), kCFURLPOSIXPathStyle, true);
+	CFBundleRef bundle = url ? CFBundleCreate(NULL, url) : NULL;
+	if (url) CFRelease(url);
+	if (!bundle) {
+		fprintf(stderr, "STAGE10B: PoplarMetal.bundle missing\n");
+		return 1;
+	}
+	CFErrorRef error = NULL;
+	if (!CFBundleLoadExecutableAndReturnError(bundle, &error)) {
+		fprintf(stderr, "STAGE10B: PoplarMetal.bundle load failed code=%ld\n",
+		    error ? (long)CFErrorGetCode(error) : -1L);
+		if (error) CFRelease(error);
+		CFRelease(bundle);
+		return 1;
+	}
+	int (*probe)(void) = (int (*)(void))
+	    CFBundleGetFunctionPointerForName(bundle, CFSTR("PoplarMetalProbe"));
+	if (!probe) fprintf(stderr, "STAGE10B: PoplarMetalProbe export missing\n");
+	int result = probe ? probe() : 1;
+	CFRelease(bundle);
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "--metal-bundle")) return metal_bundle_test();
 	if (argc == 2 && !strcmp(argv[1], "--metal-render")) {
 		char *args[] = { argv[0], "/poplar/lib/air/tri_flat_fs.bc", NULL };
 		return OSMesaPoplarAIRTest(sizeof(args) / sizeof(args[0]) - 1, args);

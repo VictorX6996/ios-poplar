@@ -1163,14 +1163,14 @@ static void *
 gltest_thread(void *arg)
 {
 	const bool metal = arg != NULL;
-	const char *tests[] = { "--metal-render", "--metal-compute", "--metal-surface" };
+	const char *tests[] = { "--metal-render", "--metal-compute", "--metal-surface", "--metal-bundle" };
 	fprintf(stderr, "poplar-inject: test thread metal=%d starting\n", metal);
 	sleep(2);
 	if (access(POPLAR_GLTEST, X_OK) != 0) {
 		fprintf(stderr, "poplar-inject: %s not executable (errno=%d)\n", POPLAR_GLTEST, errno);
 		return NULL;
 	}
-	for (unsigned i = 0; i < (metal ? 3u : 1u); i++) {
+	for (unsigned i = 0; i < (metal ? sizeof(tests) / sizeof(tests[0]) : 1u); i++) {
 		const char *test = metal ? tests[i] : "4";
 		char *argv[] = { (char *)POPLAR_GLTEST, (char *)test, NULL };
 		pid_t pid = 0;

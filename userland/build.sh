@@ -110,6 +110,16 @@ chmod 0644 "${OUT}/poplar/lib/PoplarAudio.driver/Info.plist"
 xattr -cr "${OUT}/poplar/lib/PoplarAudio.driver" 2>/dev/null || true
 /usr/bin/codesign -f -s - "${OUT}/poplar/lib/PoplarAudio.driver"
 
+METAL_BUNDLE="${OUT}/poplar/lib/PoplarMetal.bundle"
+mkdir -p "${METAL_BUNDLE}"
+"${CLANG}" "${COMMON_FLAGS[@]}" -bundle \
+	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
+	-o "${METAL_BUNDLE}/PoplarMetal" "${USERLAND_DIR}/gpu/poplar_metal_probe.c"
+"${STRIP_BIN}" -x "${METAL_BUNDLE}/PoplarMetal"
+cp "${USERLAND_DIR}/gpu/poplar_metal_probe.plist" "${METAL_BUNDLE}/Info.plist"
+/usr/bin/codesign -f -s - "${METAL_BUNDLE}"
+python3 "${USERLAND_DIR}/verify_macho_armv80.py" "${METAL_BUNDLE}/PoplarMetal"
+
 chmod 0755 \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	"${OUT}/poplar/lib/libpoplar-gl.dylib" \
@@ -154,6 +164,7 @@ cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
 mkdir -p "${STAGE}/poplar/lib/air"
 cp "${USERLAND_DIR}/mesa/air/"*.bc "${STAGE}/poplar/lib/air/"
 cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.driver"
+cp -R "${METAL_BUNDLE}" "${STAGE}/poplar/lib/PoplarMetal.bundle"
 chmod 0755 "${STAGE}/poplar" "${STAGE}/poplar/lib" "${STAGE}/poplar/bin" \
 	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" \
 	"${STAGE}/poplar/lib/PoplarAudio.driver" \
@@ -171,7 +182,8 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/libpoplar-inject.dylib \
 	poplar/bin/gl_test \
 	poplar/lib/air \
-	poplar/lib/PoplarAudio.driver
+	poplar/lib/PoplarAudio.driver \
+	poplar/lib/PoplarMetal.bundle
 
 cp "${OUT}/exported-gl.txt" "${DIST}/exported-gl.txt"
 cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${DIST}/libOSMesa.8.dylib"

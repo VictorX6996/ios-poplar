@@ -52,7 +52,7 @@ get_shared_cache_range(size_t *length)
 #define POPLAR_GL               "/poplar/lib/libpoplar-gl.dylib"
 #define POPLAR_GLTEST           "/poplar/bin/gl_test"
 #define POPLAR_GLTEST_MARKER    "/tmp/.poplar_gltest_ran"
-#define POPLAR_METAL_BUILD     "Stage 10A.3"
+#define POPLAR_METAL_BUILD     "Stage 10A.4"
 
 /* iPhone X iOS 16.7.16 (20H392) arm64 dyld shared cache addresses. */
 #define CACHE_BASE              0x180000000UL

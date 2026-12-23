@@ -1,5 +1,5 @@
 /*
- * Copyright Ã‚Â© 2026 HakiOS contributors
+ * Copyright Ãƒâ€šÃ‚Â© 2026 HakiOS contributors
  * SPDX-License-Identifier: MIT
  */
 
@@ -6992,7 +6992,13 @@ build_vertex_state(const struct air_shader_info *vinfo,
    return true;
 }
 
-static double cost_now_ms(void);
+static double
+render_now_ms(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
 
 /*
  * MULTISAMPLING PRETENDED WITH ONE SAMPLE, where the screen asks for exactly that: softpipe sets
@@ -8623,11 +8629,11 @@ rwa_render_create(struct rwa_device *device,
                                              .linked = flinked, .num_linked = num_flinked,
                                              .sample_count = device->software ? 1 : shape->sample_count };
    const char *error;
-   double t_fs = cost_now_ms();
+   double t_fs = render_now_ms();
    nir_shader *fs = air_to_nir_kept(render->mem_ctx, fragment_bitcode, fragment_size,
                                     fragment_entry, &fopts, device->nir_options, &render->finfo,
                                     &error);
-   render->times_ms[0] = cost_now_ms() - t_fs;
+   render->times_ms[0] = render_now_ms() - t_fs;
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
       goto fail;
@@ -8699,10 +8705,10 @@ rwa_render_create(struct rwa_device *device,
       const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc,
                                                 .linked = vlinked, .num_linked = num_vlinked,
                                                 .stage_in = vsi };
-      double t_vs = cost_now_ms();
+      double t_vs = render_now_ms();
       vs = air_to_nir_kept(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                            device->nir_options, &render->vinfo, &error);
-      render->times_ms[1] = cost_now_ms() - t_vs;
+      render->times_ms[1] = render_now_ms() - t_vs;
       if (!vs) {
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
          goto fail;
@@ -8787,11 +8793,11 @@ rwa_render_create(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   double t_link = cost_now_ms();
+   double t_link = render_now_ms();
    if (!render->generated_vertex &&
        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
       goto fail;
-   render->times_ms[2] = cost_now_ms() - t_link;
+   render->times_ms[2] = render_now_ms() - t_link;
 
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
@@ -8801,16 +8807,16 @@ rwa_render_create(struct rwa_device *device,
     * without it, so a draw of another thread was not kept waiting behind it */
    lib_pipe_enter();
    locked = true;
-   double t_cso = cost_now_ms();
+   double t_cso = render_now_ms();
    if (device->software)
       render->sw_fbfetch = fbfetch_mask(fs);
    render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
-   render->times_ms[3] = cost_now_ms() - t_cso;
+   render->times_ms[3] = render_now_ms() - t_cso;
    if (!render->fs_cso)
       goto fail;
-   t_cso = cost_now_ms();
+   t_cso = render_now_ms();
    render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
-   render->times_ms[4] = cost_now_ms() - t_cso;
+   render->times_ms[4] = render_now_ms() - t_cso;
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
     */

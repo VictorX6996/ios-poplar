@@ -89,7 +89,8 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 	-framework IOSurface \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	-o "${OUT}/poplar/bin/gl_test" \
-	"${USERLAND_DIR}/gpu/gl_test.c" "${USERLAND_DIR}/gpu/metal_surface_test.c"
+	"${USERLAND_DIR}/gpu/gl_test.c" "${USERLAND_DIR}/gpu/metal_surface_test.c" \
+	-framework Foundation -framework Metal "${USERLAND_DIR}/gpu/metal_device_test.m"
 "${STRIP_BIN}" -x "${OUT}/poplar/bin/gl_test"
 /usr/bin/codesign -f -s - --entitlements "${USERLAND_DIR}/gpu/gl_test.entitlements" "${OUT}/poplar/bin/gl_test"
 
@@ -112,7 +113,9 @@ xattr -cr "${OUT}/poplar/lib/PoplarAudio.driver" 2>/dev/null || true
 
 METAL_BUNDLE="${OUT}/poplar/lib/PoplarMetal.bundle"
 mkdir -p "${METAL_BUNDLE}"
-"${CLANG}" "${COMMON_FLAGS[@]}" -bundle \
+"${CLANG}" "${COMMON_FLAGS[@]}" -bundle -fno-objc-arc -fblocks \
+	-framework Foundation -framework IOKit -framework Metal -framework IOSurface -lobjc \
+	-Wl,-undefined,dynamic_lookup "${USERLAND_DIR}/gpu/metal/"*.m \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	-o "${METAL_BUNDLE}/PoplarMetal" "${USERLAND_DIR}/gpu/poplar_metal_probe.c"
 "${STRIP_BIN}" -x "${METAL_BUNDLE}/PoplarMetal"

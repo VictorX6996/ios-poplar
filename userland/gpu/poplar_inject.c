@@ -52,7 +52,7 @@ get_shared_cache_range(size_t *length)
 #define POPLAR_GL               "/poplar/lib/libpoplar-gl.dylib"
 #define POPLAR_GLTEST           "/poplar/bin/gl_test"
 #define POPLAR_GLTEST_MARKER    "/tmp/.poplar_gltest_ran"
-#define POPLAR_METAL_BUILD     "Stage 10A.4"
+#define POPLAR_METAL_BUILD     "Stage 10B.1"
 
 /* iPhone X iOS 16.7.16 (20H392) arm64 dyld shared cache addresses. */
 #define CACHE_BASE              0x180000000UL
@@ -429,8 +429,8 @@ poster_method_of(const char *class_name, bool class_method, const char *selector
 static void
 posterboard_fixes(const char *args)
 {
-	if (bootarg_has(args, "metal=1") && !bootarg_has(args, "poster_collections=1")) {
-		fprintf(stderr, "poplar-inject: PosterBoard: metal=1 set, leaving initial poster alone\n");
+	if (bootarg_has(args, "poster_collections=0")) {
+		fprintf(stderr, "poplar-inject: PosterBoard: poster_collections=0 set, leaving initial poster alone\n");
 		return;
 	}
 
@@ -1163,7 +1163,7 @@ static void *
 gltest_thread(void *arg)
 {
 	const bool metal = arg != NULL;
-	const char *tests[] = { "--metal-render", "--metal-compute", "--metal-surface", "--metal-bundle" };
+	const char *tests[] = { "--metal-render", "--metal-compute", "--metal-surface", "--metal-bundle", "--metal-device" };
 	fprintf(stderr, "poplar-inject: test thread metal=%d starting\n", metal);
 	sleep(2);
 	if (access(POPLAR_GLTEST, X_OK) != 0) {
@@ -1300,7 +1300,7 @@ media_visibility(id self, SEL cmd, BOOL visible)
 static void
 media_remote_fallback(const char *args)
 {
-	if (bootarg_has(args, "metal=1") || bootarg_has(args, "mrufallback=0")) return;
+	if (bootarg_has(args, "mrufallback=0")) return;
 	const char *name = "_TtC13MediaRemoteUI34CoverSheetBackgroundViewController";
 	Class cls = objc_getClass(name), base = objc_getClass("UIViewController");
 	Class artwork = objc_getClass("MRUArtworkView"), view = objc_getClass("UIView");
@@ -1436,7 +1436,7 @@ static void
 poplar_inject_init(void)
 {
 	const char *name = getprogname();
-	char args[1024] = "";
+	char args[4096] = "";
 	size_t size = sizeof(args) - 1;
 	io_service_t gpu;
 	void *lib;
@@ -1480,6 +1480,16 @@ poplar_inject_init(void)
 	}
 	IOObjectRelease(gpu);
 
+	if (bootarg_has(args, "metal=1")) {
+		const char *path = "/System/Library/Extensions/PoplarMetal.bundle";
+		const char *target = "/poplar/lib/PoplarMetal.bundle";
+		char dest[256];
+		if (symlink(target, path) && errno != EEXIST)
+			fprintf(stderr, "STAGE10B.1: link failed errno=%d\n", errno);
+		ssize_t n = readlink(path, dest, sizeof(dest));
+		fprintf(stderr, "STAGE10B.1: bundle link verified=%d\n",
+		    n == (ssize_t)strlen(target) && !memcmp(dest, target, strlen(target)));
+	}
 	bool metal_test = bootarg_has(args, "metal_test=1");
 	if (metal_test) {
 		fprintf(stderr, "poplar-inject: Metal test build %s\n", POPLAR_METAL_BUILD);

@@ -1,0 +1,27 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -641,13 +641,22 @@
+ 	    (PE_parse_boot_argn("topaz_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0))) {
+ 		accelOn = 1;
+ 	}
++	uint32_t metalOn = 0;
++	(void)PE_parse_boot_argn("metal", &metalOn, sizeof(metalOn));
++	if (metalOn == 1) {
++		accelOn = 1;
++	}
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+ 		accel->setName("sgx");
++		if (metalOn == 1) {
++			accel->setProperty("MetalPluginName", "PoplarMetal");
++			accel->setProperty("MetalPluginClassName", "PoplarMetalDevice");
++		}
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+-			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++			IOLog("SWEET FB: IOAcceleratorES published Metal=%u\n", metalOn);
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accel);

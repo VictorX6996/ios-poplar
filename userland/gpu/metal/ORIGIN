@@ -1,0 +1,6 @@
+HakiOS 08b26a0a3c37c8408aeadc707a364cf0f48d139f (MIT)
+components/metal/src/metal_driver.m
+userland/userland/src/{drawable.m,board/drawable.h}
+components/metal/tools/mesa/air frontend and driver in ../../mesa/metal-air
+Poplar uses the FD540 OSMesa build, excludes offline shader cost profiling
+and the generic stand-in shader, and gates device creation per process.

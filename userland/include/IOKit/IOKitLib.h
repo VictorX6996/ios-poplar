@@ -51,6 +51,10 @@ typedef uint32_t IOOptionBits;
 CFMutableDictionaryRef IOServiceMatching(const char *name);
 io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
 kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
+#define IO_OBJECT_NULL MACH_PORT_NULL
+kern_return_t IOObjectRetain(io_object_t object);
+kern_return_t IOServiceClose(io_connect_t connect);
+kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *identifier);
 kern_return_t IOObjectRelease(io_object_t object);
 CFTypeRef IORegistryEntryCreateCFProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef allocator,
     IOOptionBits options);

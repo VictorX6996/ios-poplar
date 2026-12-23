@@ -11,7 +11,12 @@ source = source.replace(anchor, anchor + " idep_air,")
 anchor = "'osmesa_target.c'"
 if source.count(anchor) != 1:
     raise SystemExit("OSMesa source list changed")
-source = source.replace(anchor, anchor + ", '../../../compiler/air/air_run.c'")
+metal = sorted((Path(__file__).parent / "metal-air").glob("*.c"))
+if not metal:
+    raise SystemExit("Missing Gallium Metal sources")
+sources = ["air/air_run.c"] + ["metal-air/" + p.name for p in metal]
+source = source.replace(anchor, anchor + "".join(
+    f", '../../../compiler/{name}'" for name in sources))
 anchor = "    driver_freedreno, idep_xmlconfig, dep_libdrm, idep_air,"
 source = source.replace(anchor, anchor + """
     declare_dependency(include_directories : [

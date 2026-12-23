@@ -146,6 +146,7 @@ open_poplar_gpu(void)
 
 extern int OSMesaPoplarAIRTest(int argc, char **argv);
 extern int metal_surface_test(void);
+extern int metal_device_test(void);
 
 static int
 metal_bundle_test(void)
@@ -177,6 +178,7 @@ metal_bundle_test(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "--metal-device")) return metal_device_test();
 	if (argc == 2 && !strcmp(argv[1], "--metal-bundle")) return metal_bundle_test();
 	if (argc == 2 && !strcmp(argv[1], "--metal-render")) {
 		char *args[] = { argv[0], "/poplar/lib/air/tri_flat_fs.bc", NULL };

@@ -2598,12 +2598,11 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
-      if (import->row_bytes % 64 != 0) {
-         say(why, why_size, "IOSurface %d has %u bytes a row, which is not a multiple of "
-                            "64: this GPU lays out a row aligned to that and its import "
-                            "refuses a pitch it would have to change (the kernel's own "
-                            "surfaces are aligned to 64 already)", import->id,
-             import->row_bytes);
+      /* A5xx aligns linear imported rows to 64 pixels for GMEM resolves. */
+      const unsigned pitch_alignment = device->software ? 64 : 64 * texel;
+      if (import->row_bytes % pitch_alignment != 0) {
+         say(why, why_size, "IOSurface %d pitch %u requires %u-byte alignment",
+             import->id, import->row_bytes, pitch_alignment);
          free(texture);
          return NULL;
       }
@@ -2632,19 +2631,9 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       texture->res = device->screen->resource_from_handle(device->screen, &templ, &whandle,
                                                           PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
       if (!texture->res) {
-         /*
-          * Everything this side could check has been checked, so no reason is invented
-          * here. What is left, named as what is left: the kernel declining to hand the
-          * surface's memory over -- which it does for a surface built around memory of a
-          * process's own -- and a surface ID the kernel's table does not hold.
-          */
-         say(why, why_size, "%s would not take IOSurface %d as a %ux%u %s of %s with %u "
-                            "bytes a row from offset %u, and the pitch and the shape are "
-                            "both acceptable, so what is left is the surface itself: the "
-                            "kernel will not give the GPU a surface whose pixels are "
-                            "memory of a process's own, and it knows nothing of an ID that "
-                            "was never made shareable", rwa_device_name(device), import->id,
-             width, height, type_name, fmt->name, import->row_bytes, import->offset);
+         say(why, why_size, "%s could not import IOSurface %d (pitch %u, offset %u); "
+                             "see freedreno BO and layout diagnostics",
+             rwa_device_name(device), import->id, import->row_bytes, import->offset);
          free(texture);
          return NULL;
       }

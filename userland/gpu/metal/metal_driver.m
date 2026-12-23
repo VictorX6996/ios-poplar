@@ -1518,7 +1518,7 @@ rw_bisect_within(void)
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
 }
-- (void)copyFromSurface:(IOSurfaceRef)surface;
+- (BOOL)copyFromSurface:(IOSurfaceRef)surface;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
 @property (readonly) struct rwa_texture *mesaTexture;
@@ -3085,8 +3085,7 @@ static NSData *rw_function_air(id function);
 			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
 
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-			[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
-			if (base != NULL && row != 0) {
+			if (base != NULL && row != 0 && [(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s]) {
 				RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
 				return copy;
 			}
@@ -3748,16 +3747,19 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	return h;
 }
 
-- (void)copyFromSurface:(IOSurfaceRef)surface
+- (BOOL)copyFromSurface:(IOSurfaceRef)surface
 {
-	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+	uint32_t seed;
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) {
+		return NO;
+	}
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 
 	if (base != NULL && row != 0) {
 		uint64_t h = rw_surface_hash(surface, _shape.height, MIN(row, (size_t)_shape.width * 4));
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
 			_copiedStable++;
 		} else {
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
@@ -3767,14 +3769,16 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 			_copiedHash = h;
 		}
 	}
-	if (locked) {
-		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	if (base == NULL || row == 0) {
+		return NO;
 	}
 	if (_copiedFrom == NULL) {
 		_copiedFrom = (IOSurfaceRef)CFRetain(surface);
 	}
 	_copiedAt = mach_absolute_time();
-	_copiedSeed = IOSurfaceGetSeed(surface);
+	_copiedSeed = seed;
+	return YES;
 }
 
 /*
@@ -3801,7 +3805,10 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	if (_copiedFrom == NULL) {
 		return;
 	}
-	BOOL locked = IOSurfaceLock(_copiedFrom, 0, NULL) == kIOReturnSuccess;
+	if (IOSurfaceLock(_copiedFrom, 0, NULL) != kIOReturnSuccess) {
+		RW_AGAIN("IOSurface %u writeback lock failed\n", IOSurfaceGetID(_copiedFrom));
+		return;
+	}
 	void *base = IOSurfaceGetBaseAddress(_copiedFrom);
 	size_t row = IOSurfaceGetBytesPerRow(_copiedFrom);
 	size_t width = MIN((size_t)_shape.width, IOSurfaceGetWidth(_copiedFrom));
@@ -3811,13 +3818,10 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		[self getBytes:base bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
 		rw_say_surface_colour(_copiedFrom, base, row, width, height, false);
 	}
-	if (locked) {
-		IOSurfaceUnlock(_copiedFrom, 0, NULL);
+	if (base != NULL && row != 0 && width != 0 && height != 0) {
+		_copiedHash = rw_surface_hash(_copiedFrom, height, MIN(row, width * 4));
 	}
-	if (base != NULL && row != 0) {
-		_copiedHash = rw_surface_hash(_copiedFrom, _shape.height, MIN(row, (size_t)_shape.width * 4));
-	}
-	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
+	IOSurfaceUnlock(_copiedFrom, 0, &_copiedSeed);
 	_copiedAt = mach_absolute_time();
 }
 
@@ -5384,18 +5388,24 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		_status = RW_CB_ERROR;
 		goto done;
 	}
-	/* the surfaces this buffer drew into through copies of them, written back (-writeBackToSurface) */
-	for (HakiosMetalWork *work in _work) {
-		if (work->blit != 0) {
-			if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
-				[(HakiosMetalTexture *)work->blitTo writeBackToSurface];
+	/* Read back each destination texture once after its final GPU work. */
+	{
+		NSHashTable *destinations = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+		for (HakiosMetalWork *work in _work) {
+			if (work->blit != 0) {
+				if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
+					[destinations addObject:work->blitTo];
+				}
+				continue;
 			}
-			continue;
+			for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+				if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
+					[destinations addObject:work->color[i]];
+				}
+			}
 		}
-		for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
-			if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
-				[(HakiosMetalTexture *)work->color[i] writeBackToSurface];
-			}
+		for (HakiosMetalTexture *destination in destinations) {
+			[destination writeBackToSurface];
 		}
 	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */

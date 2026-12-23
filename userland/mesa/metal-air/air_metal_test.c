@@ -4394,6 +4394,21 @@ run_surface(int surface_id, unsigned width, unsigned height, unsigned row_bytes)
       }
    }
 
+   /* A 64-byte-aligned BGRA8 row can still be misaligned for FD540. */
+   if (!strcmp(rwa_device_name(device), "FD540")) {
+      unsigned aligned = ((width * 4 + 255) / 256) * 256;
+      why[0] = 0;
+      struct rwa_texture *texture =
+         rwa_texture_from_surface(device, &base, surface_id, 0, aligned + 64,
+                                  why, sizeof(why));
+      if (texture || !strstr(why, "requires 256-byte alignment")) {
+         printf("  WRONG: FD540 pitch validation: %s\n", why);
+         wrong++;
+      }
+      if (texture)
+         rwa_texture_destroy(texture);
+   }
+
    /* An ID of zero has a refusal of its own, and it must not be the pitch one: a caller
     * that passes a surface nobody made should be told that, not told about alignment. */
    why[0] = 0;

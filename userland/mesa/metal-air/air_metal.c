@@ -1,6 +1,5 @@
-#include "poplar_namespace.h"
 /*
- * Copyright Â© 2026 HakiOS contributors
+ * Copyright Ã‚Â© 2026 HakiOS contributors
  * SPDX-License-Identifier: MIT
  */
 

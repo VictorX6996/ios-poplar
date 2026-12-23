@@ -17,6 +17,8 @@ mkdir -p "${WORK}" "${OUT}/poplar/lib" "${OUT}/poplar/bin" "${DIST}"
 # 1. Build Mesa 25.0.7 (libOSMesa.8.dylib, exported-gl.txt, gl.xml)
 WORK="${WORK}" OUT="${OUT}" bash "${USERLAND_DIR}/mesa/mk-mesa.sh"
 
+WORK="${WORK}" OUT="${OUT}" bash "${USERLAND_DIR}/mesa/mk-metal-air.sh"
+
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 CLANG="$(xcrun --sdk iphoneos -f clang)"
 STRIP_BIN="$(xcrun -f strip)"
@@ -167,6 +169,7 @@ cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
 mkdir -p "${STAGE}/poplar/lib/air"
 cp "${USERLAND_DIR}/mesa/air/"*.bc "${STAGE}/poplar/lib/air/"
 cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.driver"
+cp "${OUT}/poplar/lib/libpoplar-metal-air.dylib" "${STAGE}/poplar/lib/"
 cp -R "${METAL_BUNDLE}" "${STAGE}/poplar/lib/PoplarMetal.bundle"
 chmod 0755 "${STAGE}/poplar" "${STAGE}/poplar/lib" "${STAGE}/poplar/bin" \
 	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" \
@@ -186,6 +189,7 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/bin/gl_test \
 	poplar/lib/air \
 	poplar/lib/PoplarAudio.driver \
+	poplar/lib/libpoplar-metal-air.dylib \
 	poplar/lib/PoplarMetal.bundle
 
 cp "${OUT}/exported-gl.txt" "${DIST}/exported-gl.txt"

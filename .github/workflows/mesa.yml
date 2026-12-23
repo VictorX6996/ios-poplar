@@ -67,6 +67,7 @@ jobs:
           grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/PoplarAudio' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/Info.plist' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libpoplar-metal-air.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarMetal.bundle/PoplarMetal' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarMetal.bundle/Info.plist' userland/.dist/tar-list.txt
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'EDRServerStartService'

@@ -786,7 +786,7 @@ mesa_available(void)
 		return mesa.handle != NULL;
 	}
 	tried = true;
-	mesa.handle = dlopen("/poplar/lib/libOSMesa.8.dylib", RTLD_NOW);
+	mesa.handle = dlopen("/poplar/lib/libpoplar-metal-air.dylib", RTLD_NOW | RTLD_LOCAL);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
 		return false;

@@ -117,19 +117,13 @@ fi
 
 rm -rf "${SRC}/src/poplar-drm"
 cp -R "${SCRIPT_DIR}/poplar-drm" "${SRC}/src/poplar-drm"
-mkdir -p "${SRC}/src/compiler/air" "${SRC}/src/compiler/metal-air"
-cp "${SCRIPT_DIR}/metal-air/"*.c "${SCRIPT_DIR}/metal-air/"*.h "${SRC}/src/compiler/metal-air/"
+mkdir -p "${SRC}/src/compiler/air"
 cp "${SCRIPT_DIR}/air/"*.c "${SCRIPT_DIR}/air/"*.h "${SCRIPT_DIR}/air/meson.build" "${SRC}/src/compiler/air/"
 
 cc -std=gnu11 -pthread -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -I"${SRC}/include" -I"${SRC}/src" -I"${SCRIPT_DIR}/air" \
 	"${SCRIPT_DIR}/validate-air.c" "${SCRIPT_DIR}/air/air_bitcode.c" \
 	"${SCRIPT_DIR}/air/air_module.c" "${SCRIPT_DIR}/air/air_layout.c" "${SRC}/src/util/ralloc.c" -o "${SRC}/poplar-validate-air"
 (cd "${SCRIPT_DIR}/air" && "${SRC}/poplar-validate-air")
-METAL_AIR="${SCRIPT_DIR}/metal-air"
-cc -std=gnu11 -pthread -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -I"${SRC}/include" -I"${SRC}/src" -I"${METAL_AIR}" \
-	-include "${METAL_AIR}/poplar_namespace.h" "${SCRIPT_DIR}/validate-air.c" "${METAL_AIR}/air_bitcode.c" \
-	"${METAL_AIR}/air_module.c" "${METAL_AIR}/air_layout.c" "${SRC}/src/util/ralloc.c" -o "${SRC}/poplar-validate-metal"
-(cd "${SCRIPT_DIR}/air" && "${SRC}/poplar-validate-metal")
 
 CC_PREFIX=""
 if command -v ccache >/dev/null 2>&1; then
@@ -211,9 +205,6 @@ install_name_tool -id /poplar/lib/libOSMesa.8.dylib "${OUT_LIB}"
 /usr/bin/codesign -f -s - "${OUT_LIB}"
 
 nm -gU "${OUT_LIB}" > "${WORK}/osmesa-syms.txt"
-for symbol in rwa_device_open rwa_render_create rwa_render_draw rwa_texture_from_surface rwa_dispatch; do
-	grep -q " _${symbol}$" "${WORK}/osmesa-syms.txt" || { echo "missing ${symbol}"; exit 1; }
-done
 nm "${RAW_LIB}" > "${WORK}/osmesa-raw-syms.txt"
 awk '$3 ~ /^_gl/ { print substr($3, 2) }' "${WORK}/osmesa-syms.txt" | sort -u > "${OUT}/exported-gl.txt"
 cp "${SRC}/src/mapi/glapi/registry/gl.xml" "${OUT}/gl.xml"

@@ -519,7 +519,7 @@ rwd_import(void)
 	static dispatch_once_t looked;
 
 	dispatch_once(&looked, ^{
-		void *library = dlopen("/poplar/lib/libOSMesa.8.dylib", RTLD_NOW | RTLD_NOLOAD);
+		void *library = dlopen("/poplar/lib/libpoplar-metal-air.dylib", RTLD_NOW | RTLD_NOLOAD);
 
 		if (library != NULL) {
 			*(void **)&import = dlsym(library, "rwa_texture_from_surface");

@@ -1,5 +1,5 @@
 /*
- * Copyright Ãƒâ€šÃ‚Â© 2026 HakiOS contributors
+ * Copyright © 2026 HakiOS contributors
  * SPDX-License-Identifier: MIT
  */
 

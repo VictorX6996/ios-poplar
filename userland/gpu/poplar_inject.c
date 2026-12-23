@@ -52,7 +52,7 @@ get_shared_cache_range(size_t *length)
 #define POPLAR_GL               "/poplar/lib/libpoplar-gl.dylib"
 #define POPLAR_GLTEST           "/poplar/bin/gl_test"
 #define POPLAR_GLTEST_MARKER    "/tmp/.poplar_gltest_ran"
-#define POPLAR_METAL_BUILD     "Stage 10B.1"
+#define POPLAR_METAL_BUILD     "Stage 10B.2"
 
 /* iPhone X iOS 16.7.16 (20H392) arm64 dyld shared cache addresses. */
 #define CACHE_BASE              0x180000000UL
@@ -1480,16 +1480,6 @@ poplar_inject_init(void)
 	}
 	IOObjectRelease(gpu);
 
-	if (bootarg_has(args, "metal=1")) {
-		const char *path = "/System/Library/Extensions/PoplarMetal.bundle";
-		const char *target = "/poplar/lib/PoplarMetal.bundle";
-		char dest[256];
-		if (symlink(target, path) && errno != EEXIST)
-			fprintf(stderr, "STAGE10B.1: link failed errno=%d\n", errno);
-		ssize_t n = readlink(path, dest, sizeof(dest));
-		fprintf(stderr, "STAGE10B.1: bundle link verified=%d\n",
-		    n == (ssize_t)strlen(target) && !memcmp(dest, target, strlen(target)));
-	}
 	bool metal_test = bootarg_has(args, "metal_test=1");
 	if (metal_test) {
 		fprintf(stderr, "poplar-inject: Metal test build %s\n", POPLAR_METAL_BUILD);

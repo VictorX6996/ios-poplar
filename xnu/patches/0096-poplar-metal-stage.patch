@@ -1,0 +1,70 @@
+diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
+--- a/bsd/kern/sweet_stage.c
++++ b/bsd/kern/sweet_stage.c
+@@ -985,6 +985,58 @@
+ 	    mobile_tmp_ok, hal_moved, poplar_audio_ok, virtual_audio_ok, aegir_disabled);
+ }
+ 
++static void
++stage_install_metal(vfs_context_t ctx)
++{
++	uint32_t metal = 0, staging = 1;
++	(void)PE_parse_boot_argn("metal", &metal, sizeof(metal));
++	(void)PE_parse_boot_argn("poplar_stage", &staging, sizeof(staging));
++	if (metal != 1 || staging == 0) {
++		return;
++	}
++
++	static const char *const dirs[] = {
++		"/System/Library/Extensions/PoplarMetal.bundle",
++		"/System/Library/Extensions/PoplarMetal.bundle/_CodeSignature",
++	};
++	int err = stage_mkdir_one(dirs[0], ctx);
++	if (err == 0) {
++		err = stage_mkdir_one(dirs[1], ctx);
++	}
++	if (err != 0) {
++		printf("STAGE10B.2: Metal bundle directories error=%d\n", err);
++		return;
++	}
++
++	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
++	if (rbuf == NULL) {
++		printf("STAGE10B.2: Metal bundle install error=%d\n", ENOMEM);
++		return;
++	}
++#define METAL_SOURCE "/poplar/lib/PoplarMetal.bundle/"
++#define METAL_TARGET "/System/Library/Extensions/PoplarMetal.bundle/"
++	static const struct {
++		const char *src;
++		const char *dst;
++		mode_t mode;
++	} files[] = {
++		{ METAL_SOURCE "Info.plist", METAL_TARGET "Info.plist", 0644 },
++		{ METAL_SOURCE "_CodeSignature/CodeResources", METAL_TARGET "_CodeSignature/CodeResources", 0644 },
++		{ METAL_SOURCE "PoplarMetal", METAL_TARGET "PoplarMetal", 0755 },
++	};
++#undef METAL_SOURCE
++#undef METAL_TARGET
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		err = stage_copy_file_if_needed(files[i].src, files[i].dst, files[i].mode, rbuf, ctx);
++		if (err != 0) {
++			printf("STAGE10B.2: Metal bundle copy error=%d path=%s\n", err, files[i].dst);
++			break;
++		}
++	}
++	kfree_data(rbuf, STAGE_READ_CHUNK);
++	printf("STAGE10B.2: Metal bundle installed=%d\n", err == 0);
++}
++
+ void
+ sweet_stage_unpack(void)
+ {
+@@ -1001,6 +1053,7 @@
+ 
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	stage_unpack_tar(ctx);
++	stage_install_metal(ctx);
+ 	stage_fix_tmp_and_audio(ctx);
+ 	stage_apps_and_ls(ctx);
+ }

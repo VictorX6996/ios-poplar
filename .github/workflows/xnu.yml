@@ -19,7 +19,12 @@ on:
         description: "1 = build the ath10k Wi-Fi driver object (wifi/lx, tools/mk-ath10k.py), 0 = bridge only"
         default: "1"
       runner:
-        description: "GitHub hosted runner label (macos-15 or macos-15-intel)"
+        description: "GitHub hosted runner label"
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
         default: "macos-15"
   push:
     branches: [main]

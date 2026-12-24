@@ -105,6 +105,14 @@ struct rwa_device {
     * outside it */
    struct pipe_sampler_view *fetch[8];
 
+   /* for a multisampled attachment, the one-sample copy such draws read, kept from draw to
+    * draw of a pass (fetch_resolved) */
+   struct {
+      struct pipe_resource *src, *copy;
+      const struct rwa_render *render;
+      unsigned level, layer, copies;
+   } resolved[8];
+
    /* The compiled stages, shared by every pipeline whose stage is the same NIR
     * (make_stage_cso). Under stage_cache_lock.
     */
@@ -1755,11 +1763,25 @@ fail:
    return NULL;
 }
 
+/* what the attachments held has changed as a whole, or the pass is over */
+static void
+fetch_resolved_drop(struct rwa_device *device, unsigned mask)
+{
+   for (unsigned i = 0; i < 8; i++) {
+      if (!(mask & (1u << i)))
+         continue;
+      pipe_resource_reference(&device->resolved[i].src, NULL);
+      pipe_resource_reference(&device->resolved[i].copy, NULL);
+      memset(&device->resolved[i], 0, sizeof(device->resolved[i]));
+   }
+}
+
 void
 rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   fetch_resolved_drop(device, 0xff);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    if (device->null_view)
@@ -4414,6 +4436,7 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   fetch_resolved_drop(device, 0xff);
    device->pipe->flush(device->pipe, &fence, 0);
    if (!fence) {
       if (!required)
@@ -5445,6 +5468,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       return -1;
    }
    struct pipe_context *pipe = any->device->pipe;
+   fetch_resolved_drop(any->device, 0xff);
    /* the smallest attachment's size, as rwa_render_draw's pass is */
    unsigned w = ~0u, h = ~0u;
    for (unsigned i = 0; i < color_count; i++) {
@@ -5572,6 +5596,8 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
                                  dst_z, src->res, src_level, &box);
       return 0;
    }
+   if (src->res->nr_samples > 1)
+      fetch_resolved_drop(src->device, 0xff);   /* the resolve that ends its pass */
    struct pipe_blit_info blit = { 0 };
    blit.src.resource = src->res;
    blit.src.format = sf;
@@ -9204,6 +9230,60 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
    return true;
 }
 
+static void
+fetch_resolve(struct pipe_context *pipe, struct pipe_resource *copy, struct pipe_resource *src,
+              unsigned level, unsigned layer)
+{
+   struct pipe_blit_info blit = { 0 };
+   blit.src.resource = src;
+   blit.src.format = blit.dst.format = src->format;
+   blit.src.level = level;
+   u_box_3d(0, 0, layer, copy->width0, copy->height0, 1, &blit.src.box);
+   blit.dst.resource = copy;
+   u_box_3d(0, 0, 0, copy->width0, copy->height0, 1, &blit.dst.box);
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &blit);
+}
+
+/*
+ * What a framebuffer fetch reads of a multisampled attachment: the average of its samples, because
+ * freedreno shades per sample on a6xx only. Each resolve stores and loads the whole attachment
+ * around the draw, and VectorKit's map has hundreds of fetching draws in one 4x pass, so the copy is
+ * taken again only when the pipeline changes and at most RWA_RESOLVES times a pass. Later draws of
+ * the same pipeline read what was there before the first of them.
+ */
+#define RWA_RESOLVES 4
+
+static struct pipe_resource *
+fetch_resolved(struct rwa_device *device, const struct rwa_render *render, unsigned i,
+               struct pipe_resource *src, unsigned level, unsigned layer, bool cleared)
+{
+   if (device->resolved[i].src != src || device->resolved[i].level != level ||
+       device->resolved[i].layer != layer)
+      fetch_resolved_drop(device, 1u << i);
+   if (!device->resolved[i].copy) {
+      struct pipe_resource tmpl = {
+         .target = PIPE_TEXTURE_2D, .format = src->format,
+         .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
+         .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      device->resolved[i].copy = device->screen->resource_create(device->screen, &tmpl);
+      if (!device->resolved[i].copy)
+         return NULL;
+      pipe_resource_reference(&device->resolved[i].src, src);
+      device->resolved[i].level = level;
+      device->resolved[i].layer = layer;
+   }
+   if (device->resolved[i].render != render && device->resolved[i].copies < RWA_RESOLVES) {
+      device->resolved[i].render = render;
+      device->resolved[i].copies++;
+      if (!cleared)   /* (one the draw clears is copied after its clear) */
+         fetch_resolve(device->pipe, device->resolved[i].copy, src, level, layer);
+   }
+   return device->resolved[i].copy;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
@@ -9667,21 +9747,35 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (framebuffer fetch, below) */
-   struct pipe_box fetch_boxes[8];
+   struct pipe_box fetch_boxes[8] = { 0 };
+   const unsigned clears = draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0;
    int rc = -1;
+   fetch_resolved_drop(device, clears);
    /* framebuffer fetch: each attachment the stage reads, copied as it is now and bound where
     * the fetch was made a texel fetch (fbfetch_instr). Only the scissor's pixels can be read. */
    for (unsigned i = 0; i < 8 && i < draw->color_count && render->fbfetch; i++) {
       if (!(render->fbfetch & (1u << i)) || !draw->color[i])
          continue;
       struct pipe_resource *src = draw->color[i]->res;
-      if (src->nr_samples > 1) {
-         say(why, why_size, "a framebuffer fetch of colour attachment %u, which has %u samples", i,
-             src->nr_samples);
-         goto unbind;
-      }
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
       unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
+      if (src->nr_samples > 1) {
+         struct pipe_resource *copy = fetch_resolved(device, render, i, src, level, layer,
+                                                     (clears & (1u << i)) != 0);
+         if (!copy) {
+            say(why, why_size, "no resolved copy of colour attachment %u, which has %u samples", i,
+                src->nr_samples);
+            goto unbind;
+         }
+         struct pipe_sampler_view vt;
+         u_sampler_view_default_template(&vt, copy, TEXFMT(draw->color[i]));
+         fetch_views[i] = pipe->create_sampler_view(pipe, copy, &vt);
+         if (!fetch_views[i]) {
+            say(why, why_size, "no view of colour attachment %u's resolved copy", i);
+            goto unbind;
+         }
+         continue;
+      }
       struct pipe_resource tmpl = {
          .target = PIPE_TEXTURE_2D, .format = src->format,
          .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
@@ -9777,9 +9871,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    /* and what a framebuffer fetch reads of an attachment this draw cleared is the clear: its
     * copy, taken before the clear for binding, taken again now */
    for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
-      if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
+      if (!fetch_views[i] || !(clears & (1u << i)))
          continue;
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
+      if (draw->color[i]->res->nr_samples > 1) {
+         fetch_resolve(pipe, fetch_views[i]->texture, draw->color[i]->res, level,
+                       draw->color_layer ? draw->color_layer[i] : 0);
+         continue;
+      }
       if (fetch_boxes[i].width && fetch_boxes[i].height)
          pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, fetch_boxes[i].x,
                                     fetch_boxes[i].y, 0, draw->color[i]->res, level, &fetch_boxes[i]);

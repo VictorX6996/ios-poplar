@@ -5444,6 +5444,37 @@ enum {
 /* One blit (HakiosMetalBlitEncoder), at the commit, in its place among the draws and dispatches. */
 enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS };
 
+static unsigned rw_draws_made, rw_draws_failed;
+
+/* What Maps' 4x frame holds once it is resolved, at five points: the map drawn black, or a black
+ * that comes later. Reading waits for the GPU, so the first eight and then ever fewer. */
+static void
+rw_say_resolved(HakiosMetalWork *w)
+{
+	static unsigned count;
+	static const uint8_t at[5][2] = { { 2, 2 }, { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } };
+	unsigned n = ++count;
+
+	if ((n > 8 && (n & (n - 1)) != 0) || mesa.texture_read == NULL || w->blitSize[0] < 1000 ||
+	    ([w->blitTo pixelFormat] != MTLPixelFormatBGRA8Unorm &&
+	     [w->blitTo pixelFormat] != MTLPixelFormatBGRA8Unorm_sRGB)) {
+		return;
+	}
+	const unsigned one[3] = { 1, 1, 1 };
+	uint32_t pixel[5] = { 0 };
+	char why[128] = { 0 };
+	int rc = 0;
+
+	for (unsigned i = 0; i < 5 && rc == 0; i++) {
+		unsigned from[3] = { w->blitSize[0] * at[i][0] / 4, w->blitSize[1] * at[i][1] / 4, 0 };
+
+		rc = MESA(texture_read, [w->blitTo mesaTexture], w->toLevel, w->toSlice, from, one, &pixel[i],
+		    sizeof(pixel[i]), why, sizeof(why));
+	}
+	rw_print("Stage 10B.9 map resolved n=%u drawn=%u failed=%u argb=%08x,%08x,%08x,%08x,%08x rc=%d %s\n", n,
+	    rw_draws_made, rw_draws_failed, pixel[0], pixel[1], pixel[2], pixel[3], pixel[4], rc, why);
+}
+
 static BOOL
 rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 {
@@ -5520,6 +5551,9 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
 				rw_print("a blit (kind %u) failed: %s\n", work->blit, why);
+			} else if (work->blit == RW_BLIT_TEXTURE && [work->blitFrom sampleCount] > 1 &&
+			    !strcmp(getprogname(), "Maps")) {
+				rw_say_resolved(work);
 			}
 			continue;
 		}
@@ -6080,6 +6114,7 @@ rw_bisect_skipped_group(void)
 		[self failWith:why];
 		return NO;
 	}
+	rw_draws_made++;
 	if (sampleGlyph) {
 		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
 		    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));
@@ -6152,6 +6187,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 {
 	static unsigned said;
 
+	rw_draws_failed++;
 	if (said++ < 64) {
 		rw_print("a draw is skipped: %s\n", reason);
 	}

@@ -1411,6 +1411,7 @@ rw_bisect_within(void)
 @public
 	unsigned _bisectGroup;          /* boot-arg metal_bisect: which group of pipelines it is in (its label's hash) */
 	char _names[128];               /* "vertex/fragment" function names, for boot-arg metal_sync's log */
+	char _traceLabel[96];           /* the descriptor's label, for the draw traces */
 }
 - (struct rwa_render *)render;
 - (void)hakiosSetLinked:(NSArray *)linked;
@@ -1733,6 +1734,117 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 	return count > 0 ? registered : nil;
 }
 
+/*
+ * Maps makes a queue and then nothing. VectorKit's frame is a display link tick,
+ * -[MetalLayer _createTexture], -nextDrawable, and only then a command buffer, so these
+ * hooks say which of those is the last one reached.
+ */
+static struct {
+	unsigned ticks, paused, resumed, sized, entered, returned, empty;
+} rw_maps;
+static void (*rw_maps_tick_orig)(id, SEL, id);
+static void (*rw_maps_pause_orig)(id, SEL, BOOL);
+static void (*rw_maps_size_orig)(id, SEL);
+static id (*rw_maps_next_orig)(id, SEL);
+
+static void
+rw_maps_tick(id self, SEL cmd, id link)
+{
+	if (__atomic_fetch_add(&rw_maps.ticks, 1, __ATOMIC_RELAXED) == 0) {
+		rw_print("Stage 10B.6 Maps first display link tick\n");
+	}
+	rw_maps_tick_orig(self, cmd, link);
+}
+
+static void
+rw_maps_pause(id self, SEL cmd, BOOL paused)
+{
+	Dl_info from = { 0 };
+
+	if (dladdr(__builtin_return_address(0), &from) != 0 && from.dli_fname != NULL &&
+	    strstr(from.dli_fname, "VectorKit") != NULL) {
+		unsigned n = __atomic_fetch_add(paused ? &rw_maps.paused : &rw_maps.resumed, 1, __ATOMIC_RELAXED);
+		if (n < 4) {
+			rw_print("Stage 10B.6 Maps display link paused=%d\n", paused);
+		}
+	}
+	rw_maps_pause_orig(self, cmd, paused);
+}
+
+static void
+rw_maps_size(id self, SEL cmd)
+{
+	rw_maps_size_orig(self, cmd);
+	if (__atomic_fetch_add(&rw_maps.sized, 1, __ATOMIC_RELAXED) < 4) {
+		CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_getUid("bounds"));
+		CGFloat scale = ((CGFloat (*)(id, SEL))objc_msgSend)(self, sel_getUid("contentsScale"));
+		CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, sel_getUid("drawableSize"));
+		rw_print("Stage 10B.6 Maps layer bounds=%.0fx%.0f scale=%.2f drawable=%.0fx%.0f device=%d\n",
+		    bounds.size.width, bounds.size.height, scale, size.width, size.height,
+		    ((id (*)(id, SEL))objc_msgSend)(self, sel_getUid("device")) != nil);
+	}
+}
+
+static id
+rw_maps_next(id self, SEL cmd)
+{
+	unsigned n = __atomic_fetch_add(&rw_maps.entered, 1, __ATOMIC_RELAXED);
+	if (n < 8) {
+		rw_print("Stage 10B.6 Maps nextDrawable %u enter class=%s\n", n, class_getName(object_getClass(self)));
+	}
+	uint64_t began = mach_absolute_time();
+	id drawable = rw_maps_next_orig(self, cmd);
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	__atomic_fetch_add(&rw_maps.returned, 1, __ATOMIC_RELAXED);
+	if (drawable == nil) {
+		__atomic_fetch_add(&rw_maps.empty, 1, __ATOMIC_RELAXED);
+	}
+	if (n < 8) {
+		rw_print("Stage 10B.6 Maps nextDrawable %u result=%d us=%llu\n", n, drawable != nil,
+		    (unsigned long long)((mach_absolute_time() - began) * tb.numer / tb.denom / 1000));
+	}
+	return drawable;
+}
+
+static void
+rw_maps_hook(const char *class_name, const char *selector, IMP hook, void **original)
+{
+	Class cls = objc_getClass(class_name);
+	Method method = cls != Nil ? class_getInstanceMethod(cls, sel_getUid(selector)) : NULL;
+
+	if (method == NULL) {
+		rw_print("Stage 10B.6 Maps trace: no -[%s %s]\n", class_name, selector);
+		return;
+	}
+	*original = (void *)method_getImplementation(method);
+	class_replaceMethod(cls, sel_getUid(selector), hook, method_getTypeEncoding(method));
+}
+
+static void
+rw_maps_trace(void)
+{
+	static dispatch_once_t once;
+
+	if (strcmp(getprogname(), "Maps") != 0) {
+		return;
+	}
+	dispatch_once(&once, ^{
+		rw_maps_hook("_GGLDisplayLinkTarget", "displayLinkFired:", (IMP)rw_maps_tick, (void **)&rw_maps_tick_orig);
+		rw_maps_hook("CADisplayLink", "setPaused:", (IMP)rw_maps_pause, (void **)&rw_maps_pause_orig);
+		rw_maps_hook("MetalLayer", "_createTexture", (IMP)rw_maps_size, (void **)&rw_maps_size_orig);
+		rw_maps_hook("CAMetalLayer", "nextDrawable", (IMP)rw_maps_next, (void **)&rw_maps_next_orig);
+		for (int seconds = 5; seconds <= 20; seconds += 5) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				rw_print("Stage 10B.6 Maps after %d s: ticks=%u paused=%u resumed=%u sized=%u "
+				    "nextDrawable=%u returned=%u nil=%u\n", seconds, rw_maps.ticks, rw_maps.paused,
+				    rw_maps.resumed, rw_maps.sized, rw_maps.entered, rw_maps.returned, rw_maps.empty);
+			});
+		}
+	});
+}
+
 @implementation PoplarMetalDevice
 
 + (void)load
@@ -1809,6 +1921,7 @@ rw_metal_wanted_here(void)
 		return nil;
 	}
 	fprintf(stderr, "STAGE10B.1: %s Gallium FD540 device opened\n", getprogname());
+	rw_maps_trace();
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on
 	 * demand: the pointer is handed out without a lock, from whichever thread a renderer
@@ -4526,6 +4639,7 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	_owner = device;
 	_render = render;
 	_info = *info;
+	snprintf(_traceLabel, sizeof(_traceLabel), "%s", [[descriptor label] UTF8String] ?: "-");
 	snprintf(_names, sizeof(_names), "%s/%s", [[[descriptor vertexFunction] name] UTF8String] ?: "-",
 	         [[[descriptor fragmentFunction] name] UTF8String] ?: "-");
 	{
@@ -5784,7 +5898,7 @@ rw_bisect_skipped_group(void)
 		rw_print("sync draw %s (%s): %u colours (formats %lu %lu %lu, the first %lux%lu), %u vertices "
 		         "x %u, clears 0x%x (%.2f %.2f %.2f %.2f), viewport %s%.0f,%.0f %.0fx%.0f, scissor %s%u,%u %ux%u, "
 		         "depth %s%s\n",
-		         [[work->pipeline label] UTF8String] ?: "?",
+		         work->render != nil ? ((HakiosMetalRenderPipeline *)work->render)->_traceLabel : "?",
 		         work->render != nil ? ((HakiosMetalRenderPipeline *)work->render)->_names : "-", work->colorCount,
 		         work->colorCount > 0 ? (unsigned long)[work->color[0] pixelFormat] : 0ul,
 		         work->colorCount > 1 ? (unsigned long)[work->color[1] pixelFormat] : 0ul,
@@ -5799,16 +5913,20 @@ rw_bisect_skipped_group(void)
 		         work->depthStencilState != nil ? " with a state" : "");
 	}
 	const char *app = getprogname();
-	const char *label = [[work->pipeline label] UTF8String] ?: "-";
-	static unsigned mapDraws, glyphDraws;
+	const char *label = work->render != nil ? ((HakiosMetalRenderPipeline *)work->render)->_traceLabel : "-";
+	static unsigned mapDraws, glyphDraws[6];
 	if ((!strcmp(app, "Maps") || !strcmp(app, "com.apple.MapKit.SnapshotService")) &&
 	    mapDraws++ < 32) {
 		rw_print("Stage 10B.5 map draw shaders=%s vertices=%u depth=%d state=%d clears=0x%x\n",
 		    ((HakiosMetalRenderPipeline *)work->render)->_names, work->vertexCount,
 		    draw.depth != NULL, draw.depth_stencil != NULL, work->clearMask);
 	}
-	BOOL sampleGlyph = !strcmp(app, "com.apple.WebKit.GPU") && strstr(label, "Ialp") != NULL &&
-	    glyphDraws++ < 8 && mesa.texture_read != NULL && work->colorCount > 0 && color[0] != NULL &&
+	/* Path shapes read their mask back, the others sample a texture. Four of each kind. */
+	static const char *const kinds[] = { "Tpbl", "Tbib", "Tcma", "Tcim", "Timg", "Ialp" };
+	unsigned kind = 0;
+	while (kind < 6 && strstr(label, kinds[kind]) == NULL) kind++;
+	BOOL sampleGlyph = !strcmp(app, "com.apple.WebKit.GPU") && kind < 6 &&
+	    glyphDraws[kind]++ < 4 && mesa.texture_read != NULL && work->colorCount > 0 && color[0] != NULL &&
 	    ([work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm ||
 	     [work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB);
 	unsigned origin[3] = { 0 };
@@ -5819,6 +5937,18 @@ rw_bisect_skipped_group(void)
 	if (sampleGlyph) {
 		origin[0] = MAX(1u, (unsigned)[work->color[0] width] >> work->colorLevel[0]) / 2;
 		origin[1] = MAX(1u, (unsigned)[work->color[0] height] >> work->colorLevel[0]) / 2;
+		if (work->hasScissor && work->scissor[2] > 0 && work->scissor[3] > 0) {
+			origin[0] = MIN(work->scissor[0] + work->scissor[2] / 2, origin[0] * 2 - 1);
+			origin[1] = MIN(work->scissor[1] + work->scissor[3] / 2, origin[1] * 2 - 1);
+		}
+		if (work->colorCount > 2 && color[2] != NULL &&
+		    [work->color[2] pixelFormat] == MTLPixelFormatR32Float) {
+			float mask = 0;
+			int rc = MESA(texture_read, color[2], work->colorLevel[2], work->colorSlice[2],
+			    origin, pixel, &mask, sizeof(mask), probeError, sizeof(probeError));
+			rw_print("Stage 10B.6 path mask %s xy=%u,%u value=%f rc=%d\n", label,
+			    origin[0], origin[1], mask, rc);
+		}
 		beforeResult = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
 		    origin, pixel, before, sizeof(before), probeError, sizeof(probeError));
 		for (unsigned i = 0; i < work->textureCount; i++) {
@@ -5832,7 +5962,7 @@ rw_bisect_skipped_group(void)
 			uint8_t sample = 0;
 			int rc = MESA(texture_read, fragment_textures[i], 0, 0, at, pixel, &sample,
 			    sizeof(sample), probeError, sizeof(probeError));
-			rw_print("Stage 10B.5 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
+			rw_print("Stage 10B.6 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
 			    i, (unsigned long)format, at[0], at[1], sample, rc);
 		}
 	}
@@ -5845,7 +5975,7 @@ rw_bisect_skipped_group(void)
 	if (sampleGlyph) {
 		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
 		    origin, pixel, after, sizeof(after), probeError, sizeof(probeError));
-		rw_print("Stage 10B.5 glyph target %s xy=%u,%u before=%u,%u,%u,%u rc=%d "
+		rw_print("Stage 10B.6 glyph target %s xy=%u,%u before=%u,%u,%u,%u rc=%d "
 		    "after=%u,%u,%u,%u rc=%d\n", label, origin[0], origin[1],
 		    before[0], before[1], before[2], before[3], beforeResult,
 		    after[0], after[1], after[2], after[3], rc);

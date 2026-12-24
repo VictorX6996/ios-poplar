@@ -100,10 +100,10 @@ struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
 
-   /* SOFTPIPE ONLY: for the draw being bound, the copies of the attachments its fragment stage
-    * reads with a framebuffer fetch (rwa_render_draw), which bind_stage binds past the
-    * shader's own textures; NULL outside it */
-   struct pipe_sampler_view *sw_fetch[8];
+   /* for the draw being bound, the copies of the attachments its fragment stage reads with a
+    * framebuffer fetch (rwa_render_draw), which bind_stage binds at fbfetch_unit; NULL
+    * outside it */
+   struct pipe_sampler_view *fetch[8];
 
    /* The compiled stages, shared by every pipeline whose stage is the same NIR
     * (make_stage_cso). Under stage_cache_lock.
@@ -1085,9 +1085,10 @@ fold_buffer_ids(nir_shader *nir, const unsigned *ids)
 }
 
 /*
- * SOFTPIPE ONLY: a framebuffer fetch (`[[color(n)]]`, load_output with fb_fetch_output) as a texel
- * fetch from a copy of the attachment taken before the draw (rwa_render_draw), at the fragment's own
- * pixel, from unit RWA_FBFETCH_UNIT + n. TGSI's interpreter has no FBFETCH -- an assertion in the
+ * A framebuffer fetch (`[[color(n)]]`, load_output with fb_fetch_output) as a texel fetch from a
+ * copy of the attachment taken before the draw (rwa_render_draw), at the fragment's own pixel, from
+ * unit fbfetch_unit(n). FD540 needs it because freedreno has a framebuffer read on a6xx and later
+ * only: ir3 would emit a bindless fetch that a5xx never binds. Softpipe needs it because TGSI's interpreter has no FBFETCH -- an assertion in the
  * host's tgsi_exec, and on the phone's build of softpipe a read of whatever its register held --
  * and CoreAnimation draws its vector shapes through one: path_rect and path_cubic add up a coverage
  * mask in an R32Float attachment, and path_blit reads it back to colour the shape. Read as garbage,
@@ -1095,31 +1096,38 @@ fold_buffer_ids(nir_shader *nir, const unsigned *ids)
  * before the draw is what one draw sees of the draws before it, which is all CoreAnimation asks:
  * the mask is written by other draws than the one that reads it.
  */
-#define RWA_FBFETCH_UNIT 16
+static unsigned
+fbfetch_unit(bool software, unsigned rt)
+{
+   /* freedreno binds 16 views, so FD540 counts down from the last one. */
+   return software ? RWA_MAX_TEXTURES + rt : RWA_MAX_TEXTURES - 1 - rt;
+}
 
 static bool
-sw_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_output || !nir_intrinsic_io_semantics(intr).fb_fetch_output)
       return false;
    unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
    if (rt >= 8)
       return false;
+   unsigned unit = fbfetch_unit(*(const bool *)data, rt);
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *pos = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
    tex->op = nir_texop_txf;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->dest_type = nir_type_float32;
-   tex->texture_index = RWA_FBFETCH_UNIT + rt;
-   tex->sampler_index = RWA_FBFETCH_UNIT + rt;
+   tex->texture_index = unit;
+   tex->sampler_index = unit;
    tex->coord_components = 2;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, pos);
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(b, &tex->instr);
-   BITSET_SET(b->shader->info.textures_used, RWA_FBFETCH_UNIT + rt);
-   BITSET_SET(b->shader->info.textures_used_by_txf, RWA_FBFETCH_UNIT + rt);
+   BITSET_SET(b->shader->info.textures_used, unit);
+   BITSET_SET(b->shader->info.textures_used_by_txf, unit);
+   b->shader->info.num_textures = MAX2(b->shader->info.num_textures, unit + 1);
    nir_def *v = nir_channels(b, &tex->def,
                              BITFIELD_MASK(intr->def.num_components) << nir_intrinsic_component(intr));
    if (intr->def.bit_size != 32)
@@ -1149,6 +1157,20 @@ fbfetch_mask(nir_shader *nir)
       }
    }
    return mask;
+}
+
+static void
+lower_fbfetch(nir_shader *nir, bool software)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   bool fetched = false;
+   NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, fbfetch_instr, nir_metadata_control_flow,
+            &software);
+   if (fetched) {
+      nir->info.fs.uses_fbfetch_output = false;
+      nir->info.outputs_read = 0;
+   }
 }
 
 /* SOFTPIPE ONLY: a texture instruction that takes no sampler -- a fetch, a size or level query -- finds
@@ -1211,16 +1233,11 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
        * luma_boost discard). A discarded fragment that keeps running only matters to the derivatives
        * of its quad after the discard; softpipe's KILL ends it, which is what it can do */
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
-      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-         bool fetched = false;
-         NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
-         if (fetched) {
-            nir->info.fs.uses_fbfetch_output = false;
-            nir->info.outputs_read = 0;
-         }
-      }
+      lower_fbfetch(nir, true);
       NIR_PASS(_, nir, scratch_to_temp_array);
       NIR_PASS(_, nir, nir_opt_dce);
+   } else if (!strcmp(screen->get_name(screen), "FD540")) {
+      lower_fbfetch(nir, false);
    }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
@@ -4976,7 +4993,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
     * an image view (air_to_nir.c, air_run.c's texture_shapes). BlitKernel_Unorm has
     * one of each, and binding only the image left its fetch reading nothing.
     */
-   /* (and past them, on softpipe, the copies a framebuffer fetch reads: device->sw_fetch) */
+   /* (and the copies a framebuffer fetch reads, on softpipe past the 16: device->fetch) */
    struct pipe_sampler_view *views[RWA_MAX_TEXTURES + 8] = { 0 };
    struct pipe_image_view images[RWA_MAX_TEXTURES] = { 0 };
    void *samplers[RWA_MAX_TEXTURES + 8] = { 0 };
@@ -5286,12 +5303,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
       }
    }
 
-   /* softpipe's framebuffer fetch: the copies rwa_render_draw made, at the units the fetch reads */
-   if (device->software && stage == MESA_SHADER_FRAGMENT) {
+   /* framebuffer fetch: the copies rwa_render_draw made, at the units the fetch reads */
+   if (stage == MESA_SHADER_FRAGMENT) {
       for (unsigned i = 0; i < 8; i++) {
-         if (device->sw_fetch[i]) {
-            views[RWA_FBFETCH_UNIT + i] = device->sw_fetch[i];
-            num_views = MAX2(num_views, RWA_FBFETCH_UNIT + i + 1);
+         if (device->fetch[i]) {
+            unsigned unit = fbfetch_unit(device->software, i);
+            views[unit] = device->fetch[i];
+            num_views = MAX2(num_views, unit + 1);
          }
       }
    }
@@ -7234,9 +7252,9 @@ struct rwa_render {
     */
    uint8_t frag_sw_pair[RWA_MAX_TEXTURES];
    uint8_t vert_sw_pair[RWA_MAX_TEXTURES];
-   /* SOFTPIPE ONLY: the attachments the fragment stage reads with a framebuffer fetch, copied
-    * before each draw for it to read (sw_fbfetch_instr) */
-   unsigned sw_fbfetch;
+   /* the attachments the fragment stage reads with a framebuffer fetch, copied
+    * before each draw for it to read (fbfetch_instr) */
+   unsigned fbfetch;
 
    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
     * compute state there is no threadgroup size to recompile for
@@ -8830,8 +8848,16 @@ rwa_render_create(struct rwa_device *device,
    lib_pipe_enter();
    locked = true;
    double t_cso = render_now_ms();
-   if (device->software)
-      render->sw_fbfetch = fbfetch_mask(fs);
+   render->fbfetch = fbfetch_mask(fs);
+   for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
+      const struct air_resource *res = &render->finfo.resources[i];
+      if (!res->unused && res->kind == AIR_RESOURCE_TEXTURE && res->index >= RWA_MAX_TEXTURES - 8 &&
+          (render->fbfetch & (1u << (RWA_MAX_TEXTURES - 1 - res->index)))) {
+         say(why, why_size, "texture %u is the unit the framebuffer fetch of attachment %u needs",
+             res->index, RWA_MAX_TEXTURES - 1 - res->index);
+         goto fail;
+      }
+   }
    render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
    render->times_ms[3] = render_now_ms() - t_cso;
    if (!render->fs_cso)
@@ -9601,15 +9627,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    pipe->set_vertex_buffers(pipe, nvb, vbs);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
-   struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (softpipe's framebuffer fetch, below) */
+   struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (framebuffer fetch, below) */
    struct pipe_box fetch_boxes[8];
    int rc = -1;
-   /* softpipe's framebuffer fetch: each attachment the stage reads, copied as it is now and
-    * bound where the fetch was made a texel fetch (sw_fbfetch_instr) */
-   for (unsigned i = 0; i < 8 && i < draw->color_count && render->sw_fbfetch; i++) {
-      if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i])
+   /* framebuffer fetch: each attachment the stage reads, copied as it is now and bound where
+    * the fetch was made a texel fetch (fbfetch_instr). Only the scissor's pixels can be read. */
+   for (unsigned i = 0; i < 8 && i < draw->color_count && render->fbfetch; i++) {
+      if (!(render->fbfetch & (1u << i)) || !draw->color[i])
          continue;
       struct pipe_resource *src = draw->color[i]->res;
+      if (src->nr_samples > 1) {
+         say(why, why_size, "a framebuffer fetch of colour attachment %u, which has %u samples", i,
+             src->nr_samples);
+         goto unbind;
+      }
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
       unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
       struct pipe_resource tmpl = {
@@ -9624,9 +9655,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       struct pipe_box box;
       u_box_3d(0, 0, layer, tmpl.width0, tmpl.height0, 1, &box);
-      pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, src, level, &box);
+      if (draw->scissor) {
+         box.x = MIN2(draw->scissor[0], w);
+         box.y = MIN2(draw->scissor[1], h);
+         box.width = MIN2(draw->scissor[2], w - box.x);
+         box.height = MIN2(draw->scissor[3], h - box.y);
+      }
+      if (box.width && box.height)
+         pipe->resource_copy_region(pipe, copy, 0, box.x, box.y, 0, src, level, &box);
       struct pipe_sampler_view vt;
-      u_sampler_view_default_template(&vt, copy, copy->format);
+      u_sampler_view_default_template(&vt, copy, TEXFMT(draw->color[i]));
       fetch_views[i] = pipe->create_sampler_view(pipe, copy, &vt);
       fetch_boxes[i] = box;
       pipe_resource_reference(&copy, NULL);
@@ -9636,12 +9674,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
 
-   memcpy(device->sw_fetch, fetch_views, sizeof(fetch_views));
+   memcpy(device->fetch, fetch_views, sizeof(fetch_views));
    int bound_fragment = bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                                    render->frag_compare_sampler, render->frag_sw_pair,
                                    &draw->fragment, draw->fragment_buffer_table,
                                    draw->fragment_buffer_table_count, fname, &fbound, why, why_size);
-   memset(device->sw_fetch, 0, sizeof(device->sw_fetch));
+   memset(device->fetch, 0, sizeof(device->fetch));
    if (bound_fragment != 0)
       goto unbind;
    if (!render->generated_vertex &&
@@ -9703,8 +9741,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
          continue;
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
-      pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res, level,
-                                 &fetch_boxes[i]);
+      if (fetch_boxes[i].width && fetch_boxes[i].height)
+         pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, fetch_boxes[i].x,
+                                    fetch_boxes[i].y, 0, draw->color[i]->res, level, &fetch_boxes[i]);
    }
 
    {

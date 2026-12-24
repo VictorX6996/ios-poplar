@@ -1,0 +1,41 @@
+name: air-sweep
+
+# The Metal shader compiler as a Windows program, for checking shaders on the PC. No Apple file
+# is used here or uploaded.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/air-sweep/**"
+      - ".github/workflows/air-sweep.yml"
+
+concurrency:
+  group: air-sweep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix \
+            g++-mingw-w64-x86-64-posix ninja-build bison flex
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson mako pyyaml packaging
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: tools/air-sweep/.work/cache
+          key: mesa-tarball-26.2.5
+      - name: Build
+        run: bash tools/air-sweep/build-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: air-sweep-windows
+          path: tools/air-sweep/.work/out/air_sweep.exe
+          if-no-files-found: error

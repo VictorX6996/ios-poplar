@@ -40,8 +40,6 @@
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
 
-#define SWEEP_MAX_UBOS 16
-
 static struct ir3_compiler *sweep_compiler;
 static bool sweep_disasm;
 
@@ -261,7 +259,7 @@ sweep_one(struct rwa_device *device, unsigned index, const struct air_metallib_f
          status = "translate";
       else if (!made || result.failed)
          status = "ir3";
-      else if (result.ubos > SWEEP_MAX_UBOS || result.textures > RWA_MAX_TEXTURES ||
+      else if (result.ubos > PIPE_MAX_CONSTANT_BUFFERS || result.textures > RWA_MAX_TEXTURES ||
                result.samplers > RWA_MAX_TEXTURES)
          status = "limit";
       for (char *p = why; *p; p++)

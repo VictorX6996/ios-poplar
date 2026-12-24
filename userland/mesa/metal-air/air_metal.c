@@ -2624,6 +2624,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       .target = target, .format = fmt->pipe,
       .width0 = width, .height0 = height, .depth0 = depth,
       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
+      .nr_storage_samples = query_samples,   /* or freedreno skips every blit of it */
       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
 
    if (import) {

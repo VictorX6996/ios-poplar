@@ -959,6 +959,36 @@ mirror_to_target(struct eagl *e, struct image *image)
 
 static void trace_blit(struct eagl *e, struct image *image);
 
+/*
+ * A screen-sized picture for the log, small: 18 x 39 points of it (the panel's shape), RRGGBB each,
+ * the top row first. For the wallpaper, whose lower part comes wrong: is it so when it gets here?
+ */
+#define PICTURE_ACROSS          18
+#define PICTURE_DOWN            39
+
+static bool
+picture_wanted(GLsizei width, GLsizei height)
+{
+	static unsigned said;
+
+	return width >= 1000 && height >= 2000 && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6;
+}
+
+static void
+say_picture(const char *what, unsigned id, const uint8_t (*points)[4], bool blue_first)
+{
+	for (unsigned y = 0; y < PICTURE_DOWN; y++) {
+		char row[PICTURE_ACROSS * 7 + 1];
+
+		for (unsigned x = 0; x < PICTURE_ACROSS; x++) {
+			const uint8_t *c = points[y * PICTURE_ACROSS + x];
+
+			snprintf(row + 7 * x, 8, " %02x%02x%02x", c[blue_first ? 2 : 0], c[1], c[blue_first ? 0 : 2]);
+		}
+		say("poplar-gl: [10C.5] picture %s %u row %02u%s\n", what, id, y, row);
+	}
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -1030,6 +1060,17 @@ target_to_surface(struct eagl *e, struct image *image)
 			}
 		}
 		read_end = now_us();
+		if (picture_wanted(image->width, image->height)) {
+			uint8_t points[PICTURE_DOWN * PICTURE_ACROSS][4];
+
+			for (unsigned i = 0; i < PICTURE_DOWN * PICTURE_ACROSS; i++) {
+				size_t x = (size_t)image->width * (2 * (i % PICTURE_ACROSS) + 1) / (2 * PICTURE_ACROSS);
+				size_t y = (size_t)image->height * (2 * (i / PICTURE_ACROSS) + 1) / (2 * PICTURE_DOWN);
+
+				memcpy(points[i], base + y * row + x * 4, 4);
+			}
+			say_picture("drawn for surface", IOSurfaceGetID(surface), points, true);
+		}
 		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 		IOSurfaceUnlock(surface, 0, NULL);
 		unlock_end = now_us();
@@ -3628,7 +3669,12 @@ my_glFlush(void *context)
 	EAGL_LEAVE(e, 0x2d8);
 }
 
-/* APPLE_fence: wait for one object to be done with. Everything is done with after glFinish. */
+/*
+ * APPLE_fence: wait for one object to be done with. Everything is done with after glFinish.
+ * CoreAnimation waits so in the middle of a picture as well (for a layer's surface), and that is not
+ * the end of a frame: handed on then, the display's surface held a picture half drawn, its menus
+ * missing. Only what it waits for is handed on; the rest is when the frame ends.
+ */
 static void
 my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 {
@@ -3642,14 +3688,27 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	e->finishing += elapsed;
 	if (elapsed > 10000) say("poplar-gl: [d14g17] glFinishObjectAPPLE frame=%u draws=%u object=%x name=%d us=%llu\n",
 	    e->frames+1, e->draws, object, name, (unsigned long long)elapsed);
+	struct image *image = object == GL_TEXTURE ? image_of(e, (GLuint)name) : NULL;
 	if (object == GL_TEXTURE && elapsed > 10000) {
-		struct image *image = image_of(e, (GLuint)name);
 		say("poplar-gl: [d14g18] texture wait frame=%u name=%d sid=%u dst=%u bound=%u,%u,%u target=%d shared=%d mirror=%u dirty=%d\n",
 		    e->frames+1, name, image ? IOSurfaceGetID(image->surface) : 0, e->colour,
 		    e->bound[0], e->bound[1], e->bound[2], image && image->target,
 		    image && image->shared, image ? image->mirror : 0, image && image->drawn);
 	}
-	frame_end(e, true);
+	if (object != GL_TEXTURE || (image != NULL && image->target && image->drawn)) {
+		frame_end(e, true);
+	} else {
+		static __thread unsigned kept;
+		unsigned unfinished = 0;
+
+		for (unsigned i = 0; i < e->image_count; i++) {
+			unfinished += e->images[i].target && e->images[i].drawn;
+		}
+		if (unfinished != 0 && (++kept <= 12 || kept % 240 == 0)) {
+			say("poplar-gl: [10C.5] a wait inside frame %u after %u draws: %u unfinished pictures kept back, count=%u\n",
+			    e->frames + 1, e->draws, unfinished, kept);
+		}
+	}
 	EAGL_LEAVE(e, 0xeb8);
 }
 
@@ -3895,6 +3954,80 @@ probe_astc(const uint8_t blocks[64], GLsizei width, GLsizei height)
 	for (int i=0;i<6;i++) if (enabled[i]) glEnable(caps[i]);
 }
 
+/* The compressed picture that is bound, as the GPU reads it, for the log. Everything set is set back. */
+static void
+say_compressed(void)
+{
+	GLint pack = 0, length = 0, row = 0, skip = 0, sampler = 0, active = 0, old = 0, draw = 0, read = 0, program = 0, view[4];
+	const GLenum caps[] = { GL_SCISSOR_TEST, GL_BLEND, 0x0b44, 0x0b71, 0x0b90, 0x0bd0 };
+	uint8_t points[PICTURE_DOWN * PICTURE_ACROSS][4];
+	GLboolean enabled[sizeof(caps) / sizeof(caps[0])], mask[4];
+	GLuint shader, target = 0, framebuffer = 0;
+
+	glGetIntegerv(0x88ed, &pack);           /* PIXEL_PACK_BUFFER_BINDING, PACK_ROW_LENGTH, _SKIP_ROWS, _SKIP_PIXELS */
+	glGetIntegerv(0x0d02, &length);
+	glGetIntegerv(0x0d03, &row);
+	glGetIntegerv(0x0d04, &skip);
+	glGetIntegerv(0x8919, &sampler);
+	if (pack != 0 || length != 0 || row != 0 || skip != 0 || sampler != 0 || glIsEnabled(0x8c89)) {
+		return;
+	}
+	glGetIntegerv(0x84e0, &active);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &old);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(0x8b8d, &program);
+	glGetIntegerv(GL_VIEWPORT, view);
+	shader = vblur_program(
+	    "#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}",
+	    "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D src;out highp vec4 c;\n"
+	    "void main(){c=texelFetch(src,textureSize(src,0)*(2*ivec2(gl_FragCoord.xy)+1)/ivec2(36,78),0);}",
+	    "a small copy for the log");
+	if (shader == 0) {
+		return;
+	}
+	glGetBooleanv(0x0c23, mask);
+	for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+		enabled[i] = glIsEnabled(caps[i]);
+		glDisable(caps[i]);
+	}
+	glColorMask(1, 1, 1, 1);
+	glGenTextures(1, &target);
+	glGenFramebuffers(1, &framebuffer);
+	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	glBindTexture(GL_TEXTURE_2D, target);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, PICTURE_ACROSS, PICTURE_DOWN, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)old);
+	glUseProgram(shader);
+	glUniform1i(glGetUniformLocation(shader, "src"), active - GL_TEXTURE0);
+	glViewport(0, 0, PICTURE_ACROSS, PICTURE_DOWN);
+	/* (its own sampler: whatever the texture asks for, levels it has not got are not looked for) */
+	glGenSamplers(1, (GLuint *)&sampler);
+	glSamplerParameteri((GLuint)sampler, GL_TEXTURE_MIN_FILTER, 0x2600);
+	glSamplerParameteri((GLuint)sampler, GL_TEXTURE_MAG_FILTER, 0x2600);
+	glBindSampler((GLuint)(active - GL_TEXTURE0), (GLuint)sampler);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	memset(points, 0, sizeof(points));
+	glReadPixels(0, 0, PICTURE_ACROSS, PICTURE_DOWN, GL_RGBA, GL_UNSIGNED_BYTE, points);
+	glBindSampler((GLuint)(active - GL_TEXTURE0), 0);
+	glDeleteSamplers(1, (GLuint *)&sampler);
+	glUseProgram((GLuint)program);
+	glDeleteProgram(shader);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glDeleteFramebuffers(1, &framebuffer);
+	glDeleteTextures(1, &target);
+	glViewport(view[0], view[1], view[2], view[3]);
+	glColorMask(mask[0], mask[1], mask[2], mask[3]);
+	for (unsigned i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+		if (enabled[i]) {
+			glEnable(caps[i]);
+		}
+	}
+	say_picture("compressed, texture", (unsigned)old, points, false);
+}
+
 static void
 my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum internal, GLsizei width, GLsizei height,
     GLint border, GLsizei size, const void *data)
@@ -3948,6 +4081,9 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 				if (target == GL_TEXTURE_2D && astcReports <= 3) probe_astc(blocks,width,height);
 				say("gl-at: [d14g14] ASTC blocks %08x,%08x,%08x,%08x\n", sum[0],sum[1],sum[2],sum[3]);
 			}
+		}
+		if (target == GL_TEXTURE_2D && picture_wanted(width, height)) {
+			say_compressed();
 		}
 		note_format("compressed", internal, 0, 0, width, height);
 	}

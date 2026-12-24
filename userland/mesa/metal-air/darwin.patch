@@ -763,10 +763,14 @@ diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softp
 diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
-@@ -24,6 +24,143 @@
+@@ -23,6 +23,152 @@
+ #include "fd5_gmem.h"
  #include "fd5_program.h"
  #include "fd5_zsa.h"
- 
++
++/* (poplar) four times Mesa's: nothing checks for one that is full, and Maps bins 18 tiles to a pipe */
++#define VSC_PIPE_SIZE 0x80000
++
 +#ifdef __APPLE__
 +#include <fcntl.h>
 +#include <stdio.h>
@@ -827,11 +831,17 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
 +   if (count > 24 && count % 64 && (US(total) < 250000 || (++slow > 32 && slow % 32)))
 +      return;
 +
-+   char line[480];
++   /* the most any pipe's visibility took, of the last binning: near the buffer's size, draws go missing */
++   const uint32_t *took = fd_bo_map(fd5_context(pass_ctx)->vsc_size_mem);
++   uint32_t most = 0;
++   for (unsigned i = 0; took && i < 16; i++)
++      most = MAX2(most, took[i]);
++
++   char line[520];
 +   int n = snprintf(line, sizeof(line),
-+                    "Stage 10C.4 pass n=%u %s us: total=%llu bin=%llu load=%llu draw=%llu store=%llu "
-+                    "worst_tile=%llu\n", count, p->what, US(total), US(bin), US(load), US(draw),
-+                    US(store), US(worst));
++                    "Stage 10C.5 pass n=%u %s us: total=%llu bin=%llu load=%llu draw=%llu store=%llu "
++                    "worst_tile=%llu vsc=%u/%u\n", count, p->what, US(total), US(bin), US(load), US(draw),
++                    US(store), US(worst), most, VSC_PIPE_SIZE - 32);
 +#undef US
 +   int fd = open("/dev/console", O_WRONLY);
 +   if (fd >= 0) {
@@ -903,11 +913,19 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
 +#define pass_stamp(batch, slot) do { } while (0)
 +#define pass_end(batch) do { } while (0)
 +#endif
-+
+ 
  static void
  emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
-          struct pipe_surface *bufs, const struct fd_gmem_stateobj *gmem)
-@@ -381,6 +518,7 @@
+@@ -305,7 +451,7 @@
+    for (i = 0; i < 16; i++) {
+       if (!ctx->vsc_pipe_bo[i]) {
+          ctx->vsc_pipe_bo[i] = fd_bo_new(
+-            ctx->dev, 0x20000, 0, "vsc_pipe[%u]", i);
++            ctx->dev, VSC_PIPE_SIZE, 0, "vsc_pipe[%u]", i);
+       }
+       OUT_RELOC(ring, ctx->vsc_pipe_bo[i], 0, 0,
+                 0); /* VSC_PIPE_DATA_ADDRESS[i].LO/HI */
+@@ -381,6 +527,7 @@
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
  
     fd5_emit_restore(batch, ring);
@@ -915,7 +933,16 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  
     if (batch->prologue)
        fd5_emit_ib(ring, batch->prologue);
-@@ -427,6 +565,7 @@
+@@ -412,6 +559,8 @@
+    OUT_RING(ring, 0);
+ 
+    if (use_hw_binning(batch)) {
++      /* (poplar) as fd6 does: a triangle is to be binned by the samples it is drawn with */
++      emit_msaa(ring, pfb->samples);
+       emit_binning_pass(batch);
+ 
+       /* Disable stream output after binning, since each VS output should get
+@@ -427,6 +576,7 @@
     }
  
     fd5_set_render_mode(batch->ctx, ring, GMEM);
@@ -923,7 +950,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  
     /* XXX If we're in gmem mode but not doing HW binning, then after the first
      * tile we should disable stream output (fd6_gmem.c doesn't do that either).
-@@ -602,6 +741,9 @@
+@@ -602,6 +752,9 @@
     emit_zs(ring, &pfb->zsbuf, gmem);
     emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, gmem);
     emit_msaa(ring, pfb->samples);
@@ -933,7 +960,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  }
  
  /*
-@@ -661,6 +803,9 @@
+@@ -661,6 +814,9 @@
     const struct fd_gmem_stateobj *gmem = batch->gmem_state;
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
  
@@ -943,7 +970,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
     if (batch->resolve & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) {
        struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
  
-@@ -681,6 +826,9 @@
+@@ -681,6 +837,9 @@
                              BLIT_MRT0 + i);
        }
     }
@@ -953,7 +980,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  }
  
  static void
-@@ -695,6 +843,7 @@
+@@ -695,6 +854,7 @@
  
     fd5_cache_flush(batch, ring);
     fd5_set_render_mode(batch->ctx, ring, BYPASS);
@@ -961,7 +988,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  }
  
  static void
-@@ -704,6 +853,7 @@
+@@ -704,6 +864,7 @@
     struct fd_ringbuffer *ring = batch->gmem;
  
     fd5_emit_restore(batch, ring);
@@ -969,7 +996,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  
     fd5_emit_lrz_flush(batch, ring);
  
-@@ -776,6 +926,7 @@
+@@ -776,6 +937,7 @@
  
     fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
     fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
@@ -977,3 +1004,31 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
  }
  
  void
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -313,6 +313,24 @@
+       while ((DIV_ROUND_UP(gmem->nbins_y, tpp_y) *
+               DIV_ROUND_UP(gmem->nbins_x, tpp_x)) > npipes)
+          tpp_x += 1;
++
++      /* (poplar) That makes pipes one tile high and as wide as it takes, and a5xx does not bin with
++       * one over 15 tiles wide or 32 in all (use_hw_binning()): every tile then runs every draw. Maps'
++       * 18x16 tiles were such. Another shape that does fit, the fewest tiles to a pipe, if there is one.
++       */
++      if (is_a5xx(screen) && (tpp_x > 15 || tpp_x * tpp_y > 32)) {
++         uint32_t best = 33;
++
++         for (uint32_t y = 1; y <= 15; y++) {
++            for (uint32_t x = 1; x <= 15 && x * y < best; x++) {
++               if (DIV_ROUND_UP(gmem->nbins_y, y) * DIV_ROUND_UP(gmem->nbins_x, x) <= npipes) {
++                  best = x * y;
++                  tpp_x = x;
++                  tpp_y = y;
++               }
++            }
++         }
++      }
+    }
+ 
+ #if MESA_DEBUG

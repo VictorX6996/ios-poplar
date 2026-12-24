@@ -5476,9 +5476,43 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
        MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
+      unsigned dst_z = layer_or_z(dst, dst_slice, dst_origin[2]);
+      if (src->res == dst->res && src_level == dst_level &&
+          llabs((int64_t)box.x - dst_origin[0]) < box.width &&
+          llabs((int64_t)box.y - dst_origin[1]) < box.height &&
+          llabs((int64_t)box.z - dst_z) < box.depth) {
+         if ((unsigned)box.x == dst_origin[0] && (unsigned)box.y == dst_origin[1] &&
+             (unsigned)box.z == dst_z)
+            return 0;
+
+         /* Snapshot the source before writing the overlapping destination. */
+         struct pipe_resource templ = {
+            .target = box.depth > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
+            .format = sf,
+            .width0 = box.width,
+            .height0 = box.height,
+            .depth0 = 1,
+            .array_size = box.depth,
+            .nr_samples = src->res->nr_samples,
+            .nr_storage_samples = src->res->nr_storage_samples,
+            .bind = src->res->bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET |
+                                      PIPE_BIND_DEPTH_STENCIL),
+            .usage = PIPE_USAGE_DEFAULT,
+         };
+         struct pipe_resource *scratch = pipe->screen->resource_create(pipe->screen, &templ);
+         if (!scratch) {
+            say(why, why_size, "allocating scratch texture for overlapping copy");
+            return -1;
+         }
+         pipe->resource_copy_region(pipe, scratch, 0, 0, 0, 0, src->res, src_level, &box);
+         u_box_3d(0, 0, 0, box.width, box.height, box.depth, &box);
+         pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+                                    dst_z, scratch, 0, &box);
+         pipe_resource_reference(&scratch, NULL);
+         return 0;
+      }
       pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
-                                 layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
-                                 src_level, &box);
+                                 dst_z, src->res, src_level, &box);
       return 0;
    }
    struct pipe_blit_info blit = { 0 };
@@ -6371,6 +6405,8 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
 struct rwa_depth_stencil {
    struct rwa_device *device;
    void *cso;
+   bool depth_enabled;
+   bool stencil_enabled;
 };
 
 /* MTLCompareFunction, spelled out so a refusal names what the caller passed. */
@@ -6509,13 +6545,8 @@ rwa_depth_stencil_create(struct rwa_device *device,
                                     "depthCompareFunction", why, why_size))
       return NULL;
 
-   /* depth_enabled is on whenever a state exists, and the compare function carries the
-    * whole meaning. Metal has no enable bit: MTLCompareFunctionAlways with no write IS
-    * its off state, and PIPE_FUNC_ALWAYS with depth_writemask 0 is the same thing to
-    * both drivers here. One fewer derived flag is one fewer place for the two to
-    * disagree.
-    */
-   dsa.depth_enabled = 1;
+   /* Always with writes disabled is Metal's no-op depth state. */
+   dsa.depth_enabled = func != PIPE_FUNC_ALWAYS || state->depth_write_enabled;
    dsa.depth_func = func;
    dsa.depth_writemask = state->depth_write_enabled ? 1 : 0;
 
@@ -6541,6 +6572,8 @@ rwa_depth_stencil_create(struct rwa_device *device,
       return NULL;
    }
    ds->device = device;
+   ds->depth_enabled = dsa.depth_enabled;
+   ds->stencil_enabled = dsa.stencil[0].enabled;
    ds->cso = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
    if (!ds->cso) {
       say(why, why_size, "%s would not make a depth/stencil state of %s%s",
@@ -9142,6 +9175,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                                   : "the pass has no depth attachment",
           zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
       return -1;
+   }
+
+   if (draw->depth_stencil) {
+      enum pipe_format format = draw->depth ? draw->depth->res->format : PIPE_FORMAT_NONE;
+      if ((draw->depth_stencil->depth_enabled &&
+           (format == PIPE_FORMAT_NONE || !format_has_depth(format))) ||
+          (draw->depth_stencil->stencil_enabled &&
+           (format == PIPE_FORMAT_NONE || !format_has_stencil(format)))) {
+         say(why, why_size, "active depth/stencil test has no matching attachment aspect");
+         return -1;
+      }
    }
 
    enum mesa_prim prim;

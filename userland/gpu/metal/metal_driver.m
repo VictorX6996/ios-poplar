@@ -642,6 +642,12 @@ rw_tolerant_signature(id self, SEL _cmd, SEL selector)
 	char types[64] = "q@:";
 	const char *name = sel_getName(selector);
 
+	static unsigned traced;
+	if (!strcmp(getprogname(), "com.apple.WebKit.GPU") &&
+	    __atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 32) {
+		rw_print("Stage 10B.5 forwarding signature class=%s selector=%s inherited=%d\n",
+		    class_getName(object_getClass(self)), name, sig != nil);
+	}
 	if (sig != nil) {
 		return sig;
 	}
@@ -671,8 +677,10 @@ rw_tolerant_forward(id self, SEL _cmd, NSInvocation *invocation)
 	[said addObject:name];
 	os_unfair_lock_unlock(&lock);
 	if (first) {
-		rw_print("not implemented: -[%s], answered with 0 (the first time it was sent)\n",
-		    name.UTF8String);
+		NSMethodSignature *signature = invocation.methodSignature;
+		rw_print("Stage 10B.5 forwarded %s return=%s bytes=%zu args=%lu\n",
+		    name.UTF8String, signature.methodReturnType, (size_t)signature.methodReturnLength,
+		    (unsigned long)signature.numberOfArguments);
 	}
 	if (invocation.methodSignature.methodReturnLength <= sizeof(zero)) {
 		[invocation setReturnValue:&zero];
@@ -5790,10 +5798,57 @@ rw_bisect_skipped_group(void)
 		         work->scissor[2], work->scissor[3], work->depth != nil ? "yes" : "no",
 		         work->depthStencilState != nil ? " with a state" : "");
 	}
+	const char *app = getprogname();
+	const char *label = [[work->pipeline label] UTF8String] ?: "-";
+	static unsigned mapDraws, glyphDraws;
+	if ((!strcmp(app, "Maps") || !strcmp(app, "com.apple.MapKit.SnapshotService")) &&
+	    mapDraws++ < 32) {
+		rw_print("Stage 10B.5 map draw shaders=%s vertices=%u depth=%d state=%d clears=0x%x\n",
+		    ((HakiosMetalRenderPipeline *)work->render)->_names, work->vertexCount,
+		    draw.depth != NULL, draw.depth_stencil != NULL, work->clearMask);
+	}
+	BOOL sampleGlyph = !strcmp(app, "com.apple.WebKit.GPU") && strstr(label, "Ialp") != NULL &&
+	    glyphDraws++ < 8 && mesa.texture_read != NULL && work->colorCount > 0 && color[0] != NULL &&
+	    ([work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm ||
+	     [work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB);
+	unsigned origin[3] = { 0 };
+	const unsigned pixel[3] = { 1, 1, 1 };
+	uint8_t before[4] = { 0 }, after[4] = { 0 };
+	char probeError[128] = { 0 };
+	int beforeResult = -1;
+	if (sampleGlyph) {
+		origin[0] = MAX(1u, (unsigned)[work->color[0] width] >> work->colorLevel[0]) / 2;
+		origin[1] = MAX(1u, (unsigned)[work->color[0] height] >> work->colorLevel[0]) / 2;
+		beforeResult = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
+		    origin, pixel, before, sizeof(before), probeError, sizeof(probeError));
+		for (unsigned i = 0; i < work->textureCount; i++) {
+			id texture = work->textures[i];
+			NSUInteger format = [texture pixelFormat];
+			if (fragment_textures[i] == NULL ||
+			    (format != MTLPixelFormatA8Unorm && format != MTLPixelFormatR8Unorm)) {
+				continue;
+			}
+			unsigned at[3] = { (unsigned)[texture width] / 2, (unsigned)[texture height] / 2, 0 };
+			uint8_t sample = 0;
+			int rc = MESA(texture_read, fragment_textures[i], 0, 0, at, pixel, &sample,
+			    sizeof(sample), probeError, sizeof(probeError));
+			rw_print("Stage 10B.5 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
+			    i, (unsigned long)format, at[0], at[1], sample, rc);
+		}
+	}
+
 	if (MESA(render_draw, [work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
 		[self failWith:why];
 		return NO;
+	}
+	if (sampleGlyph) {
+		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
+		    origin, pixel, after, sizeof(after), probeError, sizeof(probeError));
+		rw_print("Stage 10B.5 glyph target %s xy=%u,%u before=%u,%u,%u,%u rc=%d "
+		    "after=%u,%u,%u,%u rc=%d\n", label, origin[0], origin[1],
+		    before[0], before[1], before[2], before[3], beforeResult,
+		    after[0], after[1], after[2], after[3], rc);
 	}
 	if (sync && mesa.finish != NULL && MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
 		rw_print("sync: the draw did not finish: %s\n", why);

@@ -3537,7 +3537,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    /* resources */
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
-      md_key_int(node, "air.address_space", &as);
+      /* AIR 2.3 may describe the address space only in the pointer type. */
+      if (!md_key_int(node, "air.address_space", &as) && t->kind == AIR_TYPE_POINTER)
+         as = t->addrspace;
       md_key_int(node, "air.location_index", &index);
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;

@@ -1751,7 +1751,7 @@ static void
 rw_maps_tick(id self, SEL cmd, id link)
 {
 	if (__atomic_fetch_add(&rw_maps.ticks, 1, __ATOMIC_RELAXED) == 0) {
-		rw_print("Stage 10B.6 Maps first display link tick\n");
+		rw_print("Stage 10B.7 Maps first display link tick\n");
 	}
 	rw_maps_tick_orig(self, cmd, link);
 }
@@ -1765,7 +1765,7 @@ rw_maps_pause(id self, SEL cmd, BOOL paused)
 	    strstr(from.dli_fname, "VectorKit") != NULL) {
 		unsigned n = __atomic_fetch_add(paused ? &rw_maps.paused : &rw_maps.resumed, 1, __ATOMIC_RELAXED);
 		if (n < 4) {
-			rw_print("Stage 10B.6 Maps display link paused=%d\n", paused);
+			rw_print("Stage 10B.7 Maps display link paused=%d\n", paused);
 		}
 	}
 	rw_maps_pause_orig(self, cmd, paused);
@@ -1779,7 +1779,7 @@ rw_maps_size(id self, SEL cmd)
 		CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_getUid("bounds"));
 		CGFloat scale = ((CGFloat (*)(id, SEL))objc_msgSend)(self, sel_getUid("contentsScale"));
 		CGSize size = ((CGSize (*)(id, SEL))objc_msgSend)(self, sel_getUid("drawableSize"));
-		rw_print("Stage 10B.6 Maps layer bounds=%.0fx%.0f scale=%.2f drawable=%.0fx%.0f device=%d\n",
+		rw_print("Stage 10B.7 Maps layer bounds=%.0fx%.0f scale=%.2f drawable=%.0fx%.0f device=%d\n",
 		    bounds.size.width, bounds.size.height, scale, size.width, size.height,
 		    ((id (*)(id, SEL))objc_msgSend)(self, sel_getUid("device")) != nil);
 	}
@@ -1790,7 +1790,7 @@ rw_maps_next(id self, SEL cmd)
 {
 	unsigned n = __atomic_fetch_add(&rw_maps.entered, 1, __ATOMIC_RELAXED);
 	if (n < 8) {
-		rw_print("Stage 10B.6 Maps nextDrawable %u enter class=%s\n", n, class_getName(object_getClass(self)));
+		rw_print("Stage 10B.7 Maps nextDrawable %u enter class=%s\n", n, class_getName(object_getClass(self)));
 	}
 	uint64_t began = mach_absolute_time();
 	id drawable = rw_maps_next_orig(self, cmd);
@@ -1801,7 +1801,7 @@ rw_maps_next(id self, SEL cmd)
 		__atomic_fetch_add(&rw_maps.empty, 1, __ATOMIC_RELAXED);
 	}
 	if (n < 8) {
-		rw_print("Stage 10B.6 Maps nextDrawable %u result=%d us=%llu\n", n, drawable != nil,
+		rw_print("Stage 10B.7 Maps nextDrawable %u result=%d us=%llu\n", n, drawable != nil,
 		    (unsigned long long)((mach_absolute_time() - began) * tb.numer / tb.denom / 1000));
 	}
 	return drawable;
@@ -1814,11 +1814,87 @@ rw_maps_hook(const char *class_name, const char *selector, IMP hook, void **orig
 	Method method = cls != Nil ? class_getInstanceMethod(cls, sel_getUid(selector)) : NULL;
 
 	if (method == NULL) {
-		rw_print("Stage 10B.6 Maps trace: no -[%s %s]\n", class_name, selector);
+		rw_print("Stage 10B.7 Maps trace: no -[%s %s]\n", class_name, selector);
 		return;
 	}
 	*original = (void *)method_getImplementation(method);
 	class_replaceMethod(cls, sel_getUid(selector), hook, method_getTypeEncoding(method));
+}
+
+/* The map view, and what md::MapEngine::canRender and updateRunLoopStatus read (VectorKit 16.7.16) */
+static id rw_maps_view;
+static void (*rw_maps_bounds_orig)(id, SEL, CGRect);
+static void (*rw_maps_hidden_orig)(id, SEL, BOOL);
+static void (*rw_maps_layout_orig)(id, SEL);
+static void (*rw_maps_background_orig)(id, SEL);
+static void (*rw_maps_foreground_orig)(id, SEL);
+
+static void
+rw_maps_say_engine(id view, const char *when)
+{
+	void *engine = NULL;
+
+	object_getInstanceVariable(view, "_mapEngine", &engine);
+	if (engine == NULL) {
+		rw_print("Stage 10B.7 Maps %s: view=%p with no engine\n", when, view);
+		return;
+	}
+	const uint8_t *e = engine;
+	id canvas = *(id *)(e + 0x90);
+	CGSize size = canvas != nil ? ((CGSize (*)(id, SEL))objc_msgSend)(canvas, sel_getUid("size")) : CGSizeZero;
+	CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_getUid("bounds"));
+	rw_print("Stage 10B.7 Maps %s: view=%p bounds=%.0fx%.0f superlayer=%d canvas=%s %.0fx%.0f hidden=%u "
+	    "background=%u rendersInBackground=%u blocked=%u needsTick=%u reasons=0x%llx\n", when, view,
+	    bounds.size.width, bounds.size.height,
+	    ((id (*)(id, SEL))objc_msgSend)(view, sel_getUid("superlayer")) != nil,
+	    canvas != nil ? class_getName(object_getClass(canvas)) : "-", size.width, size.height,
+	    e[0x130], e[0x131], e[0x132], e[0x135], e[0x133], *(const unsigned long long *)(e + 0x1b8));
+}
+
+static void
+rw_maps_event(id view, const char *what)
+{
+	static unsigned events;
+
+	objc_storeWeak(&rw_maps_view, view);
+	if (__atomic_fetch_add(&events, 1, __ATOMIC_RELAXED) < 24) {
+		rw_maps_say_engine(view, what);
+	}
+}
+
+static void
+rw_maps_bounds(id self, SEL cmd, CGRect bounds)
+{
+	rw_maps_bounds_orig(self, cmd, bounds);
+	rw_maps_event(self, "setBounds");
+}
+
+static void
+rw_maps_hidden(id self, SEL cmd, BOOL hidden)
+{
+	rw_maps_hidden_orig(self, cmd, hidden);
+	rw_maps_event(self, hidden ? "setHidden:YES" : "setHidden:NO");
+}
+
+static void
+rw_maps_layout(id self, SEL cmd)
+{
+	rw_maps_layout_orig(self, cmd);
+	objc_storeWeak(&rw_maps_view, self);
+}
+
+static void
+rw_maps_background(id self, SEL cmd)
+{
+	rw_maps_background_orig(self, cmd);
+	rw_maps_event(self, "didEnterBackground");
+}
+
+static void
+rw_maps_foreground(id self, SEL cmd)
+{
+	rw_maps_foreground_orig(self, cmd);
+	rw_maps_event(self, "willEnterForeground");
 }
 
 static void
@@ -1834,10 +1910,25 @@ rw_maps_trace(void)
 		rw_maps_hook("CADisplayLink", "setPaused:", (IMP)rw_maps_pause, (void **)&rw_maps_pause_orig);
 		rw_maps_hook("MetalLayer", "_createTexture", (IMP)rw_maps_size, (void **)&rw_maps_size_orig);
 		rw_maps_hook("CAMetalLayer", "nextDrawable", (IMP)rw_maps_next, (void **)&rw_maps_next_orig);
+		rw_maps_hook("VKMapView", "setBounds:", (IMP)rw_maps_bounds, (void **)&rw_maps_bounds_orig);
+		rw_maps_hook("VKMapView", "setHidden:", (IMP)rw_maps_hidden, (void **)&rw_maps_hidden_orig);
+		rw_maps_hook("VKMapView", "setNeedsLayout", (IMP)rw_maps_layout, (void **)&rw_maps_layout_orig);
+		rw_maps_hook("VKMapView", "didEnterBackground", (IMP)rw_maps_background, (void **)&rw_maps_background_orig);
+		rw_maps_hook("VKMapView", "willEnterForeground", (IMP)rw_maps_foreground, (void **)&rw_maps_foreground_orig);
 		for (int seconds = 5; seconds <= 20; seconds += 5) {
+			/* (no "main queue" line: the main thread is stuck) */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC),
+			    dispatch_get_main_queue(), ^{
+				id view = objc_loadWeak(&rw_maps_view);
+				if (view != nil) {
+					rw_maps_say_engine(view, "main queue");
+				} else {
+					rw_print("Stage 10B.7 Maps main queue: no map view\n");
+				}
+			});
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC),
 			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-				rw_print("Stage 10B.6 Maps after %d s: ticks=%u paused=%u resumed=%u sized=%u "
+				rw_print("Stage 10B.7 Maps after %d s: ticks=%u paused=%u resumed=%u sized=%u "
 				    "nextDrawable=%u returned=%u nil=%u\n", seconds, rw_maps.ticks, rw_maps.paused,
 				    rw_maps.resumed, rw_maps.sized, rw_maps.entered, rw_maps.returned, rw_maps.empty);
 			});
@@ -5921,7 +6012,7 @@ rw_bisect_skipped_group(void)
 		    ((HakiosMetalRenderPipeline *)work->render)->_names, work->vertexCount,
 		    draw.depth != NULL, draw.depth_stencil != NULL, work->clearMask);
 	}
-	/* Path shapes read their mask back, the others sample a texture. Four of each kind. */
+	/* How many pixels each kind of draw changes, and for paths what the mask holds. Four of each. */
 	static const char *const kinds[] = { "Tpbl", "Tbib", "Tcma", "Tcim", "Timg", "Ialp" };
 	unsigned kind = 0;
 	while (kind < 6 && strstr(label, kinds[kind]) == NULL) kind++;
@@ -5929,28 +6020,43 @@ rw_bisect_skipped_group(void)
 	    glyphDraws[kind]++ < 4 && mesa.texture_read != NULL && work->colorCount > 0 && color[0] != NULL &&
 	    ([work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm ||
 	     [work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB);
-	unsigned origin[3] = { 0 };
-	const unsigned pixel[3] = { 1, 1, 1 };
-	uint8_t before[4] = { 0 }, after[4] = { 0 };
+	const unsigned origin[3] = { 0 }, pixel[3] = { 1, 1, 1 };
+	unsigned whole[3] = { 0, 0, 1 };
+	uint32_t *before = NULL, *after = NULL;
+	size_t bytes = 0;
 	char probeError[128] = { 0 };
-	int beforeResult = -1;
 	if (sampleGlyph) {
-		origin[0] = MAX(1u, (unsigned)[work->color[0] width] >> work->colorLevel[0]) / 2;
-		origin[1] = MAX(1u, (unsigned)[work->color[0] height] >> work->colorLevel[0]) / 2;
-		if (work->hasScissor && work->scissor[2] > 0 && work->scissor[3] > 0) {
-			origin[0] = MIN(work->scissor[0] + work->scissor[2] / 2, origin[0] * 2 - 1);
-			origin[1] = MIN(work->scissor[1] + work->scissor[3] / 2, origin[1] * 2 - 1);
-		}
-		if (work->colorCount > 2 && color[2] != NULL &&
+		whole[0] = MAX(1u, (unsigned)[work->color[0] width] >> work->colorLevel[0]);
+		whole[1] = MAX(1u, (unsigned)[work->color[0] height] >> work->colorLevel[0]);
+		bytes = (size_t)whole[0] * whole[1] * 4;
+		before = malloc(bytes);
+		after = malloc(bytes);
+		sampleGlyph = before != NULL && after != NULL;
+	}
+	if (sampleGlyph) {
+		if (kind == 0 && work->colorCount > 2 && color[2] != NULL &&
 		    [work->color[2] pixelFormat] == MTLPixelFormatR32Float) {
-			float mask = 0;
+			const float *mask = (const float *)after;
 			int rc = MESA(texture_read, color[2], work->colorLevel[2], work->colorSlice[2],
-			    origin, pixel, &mask, sizeof(mask), probeError, sizeof(probeError));
-			rw_print("Stage 10B.6 path mask %s xy=%u,%u value=%f rc=%d\n", label,
-			    origin[0], origin[1], mask, rc);
+			    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));
+			unsigned set = 0, x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+			float low = 0, high = 0;
+			for (size_t i = 0; rc == 0 && i < bytes / 4; i++) {
+				if (mask[i] == 0) continue;
+				unsigned x = i % whole[0], y = i / whole[0];
+				set++;
+				low = MIN(low, mask[i]);
+				high = MAX(high, mask[i]);
+				x0 = MIN(x0, x), x1 = MAX(x1, x), y0 = MIN(y0, y), y1 = MAX(y1, y);
+			}
+			rw_print("Stage 10B.7 path mask %s rc=%d set=%u min=%f max=%f box=%u,%u-%u,%u\n", label,
+			    rc, set, low, high, set ? x0 : 0, set ? y0 : 0, x1, y1);
 		}
-		beforeResult = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
-		    origin, pixel, before, sizeof(before), probeError, sizeof(probeError));
+		if (MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0], origin, whole,
+		    before, (size_t)whole[0] * 4, probeError, sizeof(probeError)) != 0) {
+			memset(before, 0, bytes);
+			rw_print("Stage 10B.7 glyph target unreadable: %s\n", probeError);
+		}
 		for (unsigned i = 0; i < work->textureCount; i++) {
 			id texture = work->textures[i];
 			NSUInteger format = [texture pixelFormat];
@@ -5962,24 +6068,28 @@ rw_bisect_skipped_group(void)
 			uint8_t sample = 0;
 			int rc = MESA(texture_read, fragment_textures[i], 0, 0, at, pixel, &sample,
 			    sizeof(sample), probeError, sizeof(probeError));
-			rw_print("Stage 10B.6 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
+			rw_print("Stage 10B.7 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
 			    i, (unsigned long)format, at[0], at[1], sample, rc);
 		}
 	}
 
 	if (MESA(render_draw, [work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
+		free(before);
+		free(after);
 		[self failWith:why];
 		return NO;
 	}
 	if (sampleGlyph) {
 		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
-		    origin, pixel, after, sizeof(after), probeError, sizeof(probeError));
-		rw_print("Stage 10B.6 glyph target %s xy=%u,%u before=%u,%u,%u,%u rc=%d "
-		    "after=%u,%u,%u,%u rc=%d\n", label, origin[0], origin[1],
-		    before[0], before[1], before[2], before[3], beforeResult,
-		    after[0], after[1], after[2], after[3], rc);
+		    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));
+		unsigned changed = 0;
+		for (size_t i = 0; rc == 0 && i < bytes / 4; i++) changed += before[i] != after[i];
+		rw_print("Stage 10B.7 glyph target %s %ux%u vertices=%u instances=%u changed=%u rc=%d\n", label,
+		    whole[0], whole[1], work->vertexCount, work->instanceCount, changed, rc);
 	}
+	free(before);
+	free(after);
 	if (sync && mesa.finish != NULL && MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
 		rw_print("sync: the draw did not finish: %s\n", why);
 	}

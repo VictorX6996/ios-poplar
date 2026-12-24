@@ -1193,6 +1193,28 @@ sw_samplerless_units(nir_shader *nir)
    }
 }
 
+/*
+ * FD540 ONLY: freedreno gives a5xx storage buffers in the fragment and compute stages alone, so a
+ * vertex stage read zeros from every `device` buffer (CoreAnimation's path_rect, path_cubic and
+ * buffer_image_blit find their quads in one). A constant buffer there is a 64-bit address and ldg,
+ * with no size limit, and Metal numbers both kinds of buffer together, so the index is free.
+ * bind_stage binds them to match. A vertex stage's writes still go nowhere.
+ */
+static bool
+vertex_ssbo_to_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa,
+                             intr->src[1].ssa, .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr), .range_base = 0,
+                             .range = ~0);
+   nir_def_replace(&intr->def, v);
+   b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, b->shader->info.num_ssbos);
+   return true;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -1237,6 +1259,14 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, scratch_to_temp_array);
       NIR_PASS(_, nir, nir_opt_dce);
    } else if (!strcmp(screen->get_name(screen), "FD540")) {
+      /* a5xx's ldgb and stgb are emitted as dwords whatever the access asked for */
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
+               &(nir_lower_mem_access_bit_sizes_options){
+                  .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+                  .may_lower_unaligned_stores_to_atomics = true });
+      if (nir->info.stage == MESA_SHADER_VERTEX)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, vertex_ssbo_to_ubo,
+                  nir_metadata_control_flow, NULL);
       lower_fbfetch(nir, false);
    }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
@@ -5329,8 +5359,17 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
       num_samplers = MAX2(num_samplers, i + 1);
    }
 
-   if (num_ssbo)
+   if (!device->software && stage == MESA_SHADER_VERTEX) {
+      /* (vertex_ssbo_to_ubo) */
+      for (unsigned i = 0; i < num_ssbo; i++) {
+         if (sb[i].buffer)
+            pipe->set_constant_buffer(pipe, stage, i, &(struct pipe_constant_buffer){
+               .buffer = sb[i].buffer, .buffer_offset = sb[i].buffer_offset,
+               .buffer_size = sb[i].buffer_size });
+      }
+   } else if (num_ssbo) {
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+   }
    for (unsigned i = 0; i < num_copies; i++)
       pipe_resource_reference(&copies[i], NULL);
    if (num_views)

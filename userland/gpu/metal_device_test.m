@@ -17,15 +17,22 @@ static NSString *const fetch_source =
     "vertex float4 fetch_vs(uint i [[vertex_id]]) {\n"
     "	return float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0.0, 1.0); }\n"
     "fragment out add_fs() { return { float4(0.0), 0.25 }; }\n"
-    "fragment out read_fs(float mask [[color(1)]]) { return { float4(mask, 0.0, 0.0, 1.0), 0.0 }; }\n";
+    "fragment out read_fs(float mask [[color(1)]]) { return { float4(mask, 0.0, 0.0, 1.0), 0.0 }; }\n"
+    /* buffer_image_blit in small: quads from a device buffer, pixels from a device byte buffer */
+    "struct rect { float x0, y0, x1, y1; };\n"
+    "vertex float4 rect_vs(ushort i [[vertex_id]], ushort n [[instance_id]],\n"
+    "    const device rect *r [[buffer(1)]]) {\n"
+    "	return float4(i & 1 ? r[n].x1 : r[n].x0, i & 2 ? r[n].y1 : r[n].y0, 0.0, 1.0); }\n"
+    "fragment out byte_fs(float4 p [[position]], const device uchar *b [[buffer(0)]]) {\n"
+    "	return { float4(float(b[uint(p.y) * 64 + uint(p.x)]) / 255.0, 0.0, 0.0, 1.0), 0.0 }; }\n";
 
 static id<MTLRenderPipelineState>
-fetch_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *fragment, BOOL add)
+fetch_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *vertex, NSString *fragment, BOOL add)
 {
 	MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor new] autorelease];
 	NSError *error = nil;
 
-	d.vertexFunction = [[library newFunctionWithName:@"fetch_vs"] autorelease];
+	d.vertexFunction = [[library newFunctionWithName:vertex] autorelease];
 	d.fragmentFunction = [[library newFunctionWithName:fragment] autorelease];
 	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
 	d.colorAttachments[0].writeMask = add ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
@@ -59,8 +66,8 @@ fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue)
 		fprintf(stderr, "STAGE10B.6: fetch test inconclusive, no shader library\n");
 		return 1;
 	}
-	id<MTLRenderPipelineState> add = fetch_pipeline(device, library, @"add_fs", YES);
-	id<MTLRenderPipelineState> read = fetch_pipeline(device, library, @"read_fs", NO);
+	id<MTLRenderPipelineState> add = fetch_pipeline(device, library, @"fetch_vs", @"add_fs", YES);
+	id<MTLRenderPipelineState> read = fetch_pipeline(device, library, @"fetch_vs", @"read_fs", NO);
 	if (!add || !read)
 		return 1;
 
@@ -107,7 +114,39 @@ fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue)
 	BOOL ok = commands.status == MTLCommandBufferStatusCompleted && wrong == 0;
 	fprintf(stderr, "STAGE10B.6: framebuffer fetch %s status=%lu wrong=%u left=%u,%u right=%u,%u (want 0,255 128,255)\n",
 	    ok ? "PASS" : "FAIL", (unsigned long)commands.status, wrong, left[0], left[3], right[0], right[3]);
-	return !ok;
+
+	/* Two instances from base instance 1, bound 16 bytes in: the upper half, then the lower. */
+	static const float rects[][4] = { { 9, 9, 9, 9 }, { 9, 9, 9, 9 }, { -1, 0, 1, 1 }, { -1, -1, 1, 0 } };
+	uint8_t bytes[SIDE * SIDE];
+	for (int i = 0; i < SIDE * SIDE; i++)
+		bytes[i] = i * 7 + i / SIDE;
+	id<MTLRenderPipelineState> blit = fetch_pipeline(device, library, @"rect_vs", @"byte_fs", NO);
+	id<MTLBuffer> quads = [[device newBufferWithBytes:rects length:sizeof(rects) options:0] autorelease];
+	id<MTLBuffer> image = [[device newBufferWithBytes:bytes length:sizeof(bytes) options:0] autorelease];
+	if (!blit || !quads || !image)
+		return 1;
+	commands = [queue commandBuffer];
+	encoder = [commands renderCommandEncoderWithDescriptor:pass];
+	[encoder setRenderPipelineState:blit];
+	[encoder setVertexBuffer:quads offset:16 atIndex:1];
+	[encoder setFragmentBuffer:image offset:0 atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2 baseInstance:1];
+	[encoder endEncoding];
+	[commands commit];
+	[commands waitUntilCompleted];
+
+	unsigned missing = 0;
+	wrong = 0;
+	[color getBytes:pixels bytesPerRow:SIDE * 4 fromRegion:MTLRegionMake2D(0, 0, SIDE, SIDE) mipmapLevel:0];
+	for (int i = 0; i < SIDE * SIDE; i++) {
+		missing += pixels[i * 4 + 3] != 255;
+		wrong += abs(pixels[i * 4] - bytes[i]) > 1;
+	}
+	BOOL drawn = commands.status == MTLCommandBufferStatusCompleted && wrong == 0 && missing == 0;
+	fprintf(stderr, "STAGE10B.7: device buffers %s status=%lu undrawn=%u wrong=%u first=%u,%u,%u,%u (want %u,%u,%u,%u)\n",
+	    drawn ? "PASS" : "FAIL", (unsigned long)commands.status, missing, wrong, pixels[0], pixels[4],
+	    pixels[8], pixels[12], bytes[0], bytes[1], bytes[2], bytes[3]);
+	return !(ok && drawn);
 }
 
 int

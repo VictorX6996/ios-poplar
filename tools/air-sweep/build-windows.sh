@@ -39,8 +39,10 @@ executable(
   files('../compiler/air/air_sweep.c'),
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys_sw,
                          inc_gallium_winsys, inc_gallium_drivers, inc_freedreno],
-  dependencies : [dep_m, idep_air, idep_nir, idep_mesautil, idep_libir3decode, driver_softpipe],
-  link_with : [libgallium, libws_null, libfreedreno_ir3, libfreedreno_common],
+  dependencies : [dep_m, idep_air, idep_nir, idep_mesautil, idep_libir3decode],
+  c_args : ['-DGALLIUM_SOFTPIPE'],
+  # (users before what they use: the linker reads each archive once)
+  link_with : [libfreedreno_ir3, libfreedreno_common, libsoftpipe, libws_null, libgallium],
   link_args : ['-static', '-Wl,--stack,67108864'],
   build_by_default : false,
 )

@@ -1841,7 +1841,7 @@ rw_maps_say_engine(id view, const char *when)
 	}
 	const uint8_t *e = engine;
 	id canvas = *(id *)(e + 0x90);
-	CGSize size = canvas != nil ? ((CGSize (*)(id, SEL))objc_msgSend)(canvas, sel_getUid("size")) : CGSizeZero;
+	CGSize size = canvas != nil ? ((CGSize (*)(id, SEL))objc_msgSend)(canvas, sel_getUid("size")) : (CGSize){ 0, 0 };
 	CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_getUid("bounds"));
 	rw_print("Stage 10B.7 Maps %s: view=%p bounds=%.0fx%.0f superlayer=%d canvas=%s %.0fx%.0f hidden=%u "
 	    "background=%u rendersInBackground=%u blocked=%u needsTick=%u reasons=0x%llx\n", when, view,

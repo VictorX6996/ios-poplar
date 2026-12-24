@@ -6,6 +6,7 @@
  * B line before each function and one R line after it, so a crash names its function.
  *
  *   air_sweep [-f FIRST] [-n NAME] [-c 0|1|u] [-d] FILE
+ *   air_sweep -t       rwa_half_test on softpipe: whether the test itself is right
  *
  * -c: function constants all 0 (default), all 1, or not given. -d: print the ir3 disassembly.
  */
@@ -276,9 +277,32 @@ sweep_one(struct rwa_device *device, unsigned index, const struct air_metallib_f
    ralloc_free(mem);
 }
 
+static int
+sweep_test(void)
+{
+   static struct rwa_device device;
+   static char out[8192];
+   glsl_type_singleton_init_or_ref();
+   struct pipe_screen *screen = softpipe_create_screen(null_sw_create());
+   device.screen = screen;
+   device.pipe = screen ? screen->context_create(screen, NULL, 0) : NULL;
+   if (!device.pipe)
+      return 2;
+   device.software = true;
+   device.nir_options = screen->nir_options[MESA_SHADER_COMPUTE];
+   device.max_threads_per_group = 1024;
+   device.thread_execution_width = 1;
+   device.ubo_offset_align = device.ssbo_offset_align = 64;
+   int rc = rwa_half_test(&device, out, sizeof(out));
+   printf("%s\nrc=%d bytes=%zu\n", out, rc, strlen(out));
+   return rc != 0;
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "-t"))
+      return sweep_test();
    unsigned first = 0;
    const char *only = NULL, *path = NULL;
    char mode = '0';

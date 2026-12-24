@@ -634,8 +634,10 @@ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_l
 		     const unsigned src_origin[3], const unsigned size[3],
 		     struct rwa_texture *dst, unsigned dst_slice, unsigned dst_level,
 		     const unsigned dst_origin[3], char *why, size_t why_size);
-/* Stage 10C.1: whether half-precision texture writes land, a line for each case in `out` */
+/* Stage 10C.2: what a texture write does with each type of value, a line for each case in `out` */
 int rwa_half_test(struct rwa_device *device, char *out, size_t out_size);
+/* a pass keeps nothing of its depth/stencil texture: not written back to memory. 0: it had to be kept */
+int rwa_texture_discard(struct rwa_texture *texture);
 int rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
 		    size_t dst_offset, size_t size, char *why, size_t why_size);
 int rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t value, char *why,

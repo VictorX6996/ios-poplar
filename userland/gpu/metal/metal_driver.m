@@ -749,6 +749,7 @@ static struct {
 	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3], const unsigned[3],
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3], char *, size_t);
 	int (*half_test)(struct rwa_device *, char *, size_t);
+	int (*texture_discard)(struct rwa_texture *);
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, uint8_t, char *, size_t);
 	int (*buffer_texture_copy)(struct rwa_buffer *, size_t, size_t, size_t, struct rwa_texture *, unsigned,
@@ -832,6 +833,7 @@ mesa_available(void)
 	*(void **)&mesa.clear_pass_levels = dlsym(mesa.handle, "rwa_clear_pass_levels");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.half_test = dlsym(mesa.handle, "rwa_half_test");
+	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
 	*(void **)&mesa.buffer_texture_copy = dlsym(mesa.handle, "rwa_buffer_texture_copy");
@@ -5444,7 +5446,8 @@ enum {
 - (void)enqueue { }
 
 /* One blit (HakiosMetalBlitEncoder), at the commit, in its place among the draws and dispatches. */
-enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS };
+enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS,
+	RW_BLIT_DISCARD /* blitTo is the depth/stencil texture of a pass that keeps neither */ };
 
 static unsigned rw_draws_made, rw_draws_failed;
 
@@ -5483,7 +5486,7 @@ static void
 rw_test_half(HakiosMetalWork *w, struct rwa_device *device)
 {
 	static BOOL done;
-	char out[1536] = { 0 };
+	static char out[8192];
 
 	if (done || mesa.half_test == NULL || w->colorCount == 0 || [w->color[0] width] < 1000 ||
 	    strcmp(getprogname(), "Maps") != 0) {
@@ -5493,7 +5496,7 @@ rw_test_half(HakiosMetalWork *w, struct rwa_device *device)
 	int rc = MESA(half_test, device, out, sizeof(out));
 
 	for (char *next = out, *line; (line = strsep(&next, "\n")) != NULL;) {
-		rw_print("Stage 10C.1 half test rc=%d %s\n", rc, line);
+		rw_print("Stage 10C.2 half test rc=%d %s\n", rc, line);
 	}
 }
 
@@ -5502,6 +5505,14 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 {
 	static unsigned said[8];
 
+	if (w->blit == RW_BLIT_DISCARD) {
+		int dropped = mesa.texture_discard != NULL && MESA(texture_discard, [w->blitTo mesaTexture]);
+
+		RW_AGAIN("Stage 10C.2 depth %s %lux%lu samples=%lu format=%lu\n", dropped ? "not stored" : "kept",
+		    (unsigned long)[w->blitTo width], (unsigned long)[w->blitTo height],
+		    (unsigned long)[w->blitTo sampleCount], (unsigned long)[w->blitTo pixelFormat]);
+		return YES;
+	}
 	/* the first few of each kind, with what they move: which of them the window server uses, and on what */
 	if (w->blit < 8 && said[w->blit]++ < 6) {
 		id from = w->blitFrom, to = w->blitTo;
@@ -5558,6 +5569,9 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	uint64_t t0 = mach_absolute_time();
 	unsigned draws = 0, dispatches = 0, blits = 0;
 	for (HakiosMetalWork *work in _work) {
+		if (work->blit == RW_BLIT_DISCARD) {
+			continue;
+		}
 		if (work->blit != 0) {
 			blits++;
 		} else if (work->render != nil) {
@@ -6402,6 +6416,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	float _clearDepth;
 	unsigned _clearStencil;
 	BOOL _clearsDepth, _clearsStencil;
+	BOOL _hasDepth, _hasStencil;    /* which of the two attachments _depth was given as */
+	NSUInteger _depthStore, _stencilStore;
 	unsigned _stencilReference[2];
 	float _depthRange[2];
 	BOOL _hasDepthRange;
@@ -6505,6 +6521,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		         "pass is encoded with neither\n");
 	} else {
 		_depth = ztex != nil ? ztex : stex;
+		_hasDepth = ztex != nil;
+		_hasStencil = stex != nil;
+		_depthStore = [za storeAction];
+		_stencilStore = [sa storeAction];
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
 			_clearsDepth = YES;
@@ -7096,21 +7116,16 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 }
 
 /*
- * We always store what was drawn, so these record nothing; saying it here is cheaper than
- * leaving the next reader to wonder whether a discarded attachment would be honoured.
- *
- * That is now also true of the depth attachment, and there it is more than tidiness: the
- * only thing MTLStoreActionDontCare permits that storing does not is leaving the contents
- * undefined, so keeping them is a superset of every store action Metal has. A pass whose
- * depth the next pass reads back therefore works whichever action it asked for -- and the
- * depth test inside one pass never depended on this at all.
+ * What was drawn is always stored, except a depth/stencil texture neither half of which the pass keeps
+ * (endEncoding): writing Maps' 4x one back is 55 MB a pass. For everything else storing is a superset
+ * of every store action Metal has.
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
 	(void)action; (void)index;
 }
-- (void)setDepthStoreAction:(NSUInteger)action                 { (void)action; }
-- (void)setStencilStoreAction:(NSUInteger)action               { (void)action; }
+- (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
+- (void)setStencilStoreAction:(NSUInteger)action               { _stencilStore = action; }
 - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
 {
 	(void)options; (void)index;
@@ -7828,6 +7843,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  */
 - (void)endEncoding
 {
+	BOOL recorded = _drew;          /* some work of this pass holds its textures */
+
 	/* a pass that drew nothing still clears what it said it clears */
 	if (!_drew && (_clearMask != 0 || _clearsDepth || _clearsStencil)) {
 		HakiosMetalWork *work = [[HakiosMetalWork alloc] init];
@@ -7850,6 +7867,29 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[work release];
 		_clearMask = 0;
 		_clearsDepth = _clearsStencil = NO;
+		recorded = YES;
+	}
+	/* before the resolves: they read the colour, and that is what sends the pass to the GPU.
+	 * MTLPixelFormatDepth24Unorm_Stencil8 (255) and Depth32Float_Stencil8 (260) hold both halves, and
+	 * a pass given one of them says nothing about the other. */
+	if (recorded && _depth != nil) {
+		NSUInteger format = [_depth pixelFormat];
+		BOOL both = format == 255 || format == 260;
+
+		if ((_hasDepth ? _depthStore == MTLStoreActionDontCare : !both) &&
+		    (_hasStencil ? _stencilStore == MTLStoreActionDontCare : !both)) {
+			HakiosMetalWork *w = [[HakiosMetalWork alloc] init];
+
+			w->blit = RW_BLIT_DISCARD;
+			w->blitTo = _depth;
+			[_commandBuffer recordWork:w];
+			[w release];
+		} else {
+			RW_AGAIN("Stage 10C.2 depth stored by request %lux%lu depth=%d/%lu stencil=%d/%lu\n",
+			    (unsigned long)[_depth width], (unsigned long)[_depth height], _hasDepth,
+			    (unsigned long)_depthStore, _hasStencil, (unsigned long)_stencilStore);
+		}
+		_depth = nil;
 	}
 	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
 		id from = _color[i], to = _resolveTo[i];

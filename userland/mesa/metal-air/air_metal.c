@@ -24,6 +24,7 @@
  * reason in an NSError that an application will show a person.
  */
 
+#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -63,6 +64,7 @@
 #include "util/blob.h"
 #include "util/mesa-blake3.h"
 #include "nir_serialize.h"
+#include "half_test_bc.h"
 #include "util/xmlconfig.h"
 #include <xf86drm.h>
 #endif
@@ -1223,6 +1225,28 @@ vertex_ssbo_to_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * FD540 ONLY: a texture write of 16-bit values as one of 32-bit values. Qualcomm's own driver never
+ * gives this GPU's image instructions half registers (ir3_nir.c, "pixel 2's ldib or stib").
+ * raw_image_stores leaves them alone, for rwa_half_test to see what the GPU does with them.
+ */
+static bool raw_image_stores;
+
+static bool
+widen_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_store || nir_src_bit_size(intr->src[3]) != 16)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+   nir_def *v = intr->src[3].ssa;
+   v = base == nir_type_float ? nir_f2f32(b, v) : base == nir_type_int ? nir_i2i32(b, v)
+                                                                       : nir_u2u32(b, v);
+   nir_src_rewrite(&intr->src[3], v);
+   nir_intrinsic_set_src_type(intr, base | 32);
+   return true;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -1276,6 +1300,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, vertex_ssbo_to_ubo,
                   nir_metadata_control_flow, NULL);
       lower_fbfetch(nir, false);
+      if (!raw_image_stores)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_image_store,
+                  nir_metadata_control_flow, NULL);
    }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
@@ -9316,10 +9343,18 @@ probe_clear(struct pipe_context *pipe, struct pipe_resource *res, struct pipe_re
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
 }
 
-/* The kernel of rwa_half_test: 16x16 colours made from the pixel's place, stored as Metal's
- * write() of a half4 (bits 16) or a float4 (bits 32) is (air_intrinsics.c). */
+/* What rwa_half_test's own kernel writes at a pixel: no channel is 0, 1 or like another. */
+static void
+half_test_wants(unsigned x, unsigned y, float c[4])
+{
+   c[0] = (17 + 2 * x) / 255.0f;
+   c[1] = (81 + 2 * y) / 255.0f;
+   c[2] = (145 + x + y) / 255.0f;
+   c[3] = (201 + x) / 255.0f;
+}
+
 static nir_shader *
-half_test_kernel(const nir_shader_compiler_options *options, unsigned bits)
+half_test_kernel(const nir_shader_compiler_options *options, nir_alu_type type)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "half_test");
    b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
@@ -9327,52 +9362,115 @@ half_test_kernel(const nir_shader_compiler_options *options, unsigned bits)
    b.shader->info.num_images = 1;
    BITSET_SET(b.shader->info.images_used, 0);
    nir_def *at = nir_load_local_invocation_id(&b);
-   nir_def *x = nir_u2f32(&b, nir_channel(&b, at, 0)), *y = nir_u2f32(&b, nir_channel(&b, at, 1));
-   nir_def *c = nir_vec4(&b, nir_fmul_imm(&b, nir_fadd(&b, nir_fmul_imm(&b, y, 16), x), 1 / 255.0),
-                         nir_fmul_imm(&b, x, 1 / 15.0), nir_fmul_imm(&b, y, 1 / 15.0),
-                         nir_imm_float(&b, 1));
-   if (bits == 16)
+   nir_def *x = nir_channel(&b, at, 0), *y = nir_channel(&b, at, 1);
+   nir_def *n = nir_vec4(&b, nir_iadd_imm(&b, nir_imul_imm(&b, x, 2), 17),
+                         nir_iadd_imm(&b, nir_imul_imm(&b, y, 2), 81),
+                         nir_iadd_imm(&b, nir_iadd(&b, x, y), 145), nir_iadd_imm(&b, x, 201));
+   nir_def *c = nir_fmul_imm(&b, nir_u2f32(&b, n), 1 / 255.0);
+   if (nir_alu_type_get_type_size(type) == 16)
       c = nir_f2f16(&b, c);
    nir_image_store(&b, nir_imm_int(&b, 0), nir_pad_vector(&b, nir_trim_vector(&b, at, 2), 4),
                    nir_imm_int(&b, 0), c, nir_imm_int(&b, 0),
                    .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
-                   .access = ACCESS_NON_READABLE, .src_type = nir_type_uint | bits);
+                   .access = ACCESS_NON_READABLE, .src_type = type);
    return b.shader;
 }
 
+/* One line on what the 16x16 texture holds: the wrong pixels in each channel, and three pixels'
+ * own bytes. `kind`: 0 the background, 1 half_test_wants, 2 tex_fill_h. Whether all is right. */
+static bool
+half_test_say(struct rwa_device *device, struct pipe_resource *res, const char *label, int kind,
+              const char *failed, char *out, size_t out_size, size_t *used)
+{
+   static const unsigned shown[3][2] = { { 0, 0 }, { 5, 3 }, { 15, 15 } };
+   struct pipe_context *pipe = device->pipe;
+   const unsigned size = res ? util_format_get_blocksize(res->format) : 0;
+   const unsigned channels = res ? util_format_get_nr_components(res->format) : 0;
+   const bool fine = res && util_format_get_component_bits(res->format, UTIL_FORMAT_COLORSPACE_RGB, 0) == 8;
+   unsigned wrong[4] = { 0 }, bad = 0;
+   char raw[3][20] = { "", "", "" };
+   struct pipe_transfer *xfer = NULL;
+   struct pipe_box box;
+
+   u_box_2d(0, 0, 16, 16, &box);
+   const uint8_t *map = res && !failed ? pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &xfer)
+                                       : NULL;
+   for (unsigned y = 0; map && y < 16; y++) {
+      const uint8_t *row = map + y * (size_t)xfer->stride;
+      float px[16][4];
+      util_format_unpack_rgba(res->format, px, row, 16);
+      for (unsigned x = 0; x < 16; x++) {
+         float want[4] = { 0.25f, 0.25f, 0.25f, 1.0f };
+         if (kind == 1)
+            half_test_wants(x, y, want);
+         else if (kind == 2)
+            want[0] = x / 64.0f, want[1] = y / 32.0f, want[2] = 0.5f, want[3] = 1.0f;
+         for (unsigned k = 0; k < channels; k++)
+            wrong[k] += !(fabsf(px[x][k] - want[k]) <= (fine ? 1.01f / 255 : 1.0f / 1024));
+         for (unsigned p = 0; p < 3; p++)
+            for (unsigned at = 0; shown[p][0] == x && shown[p][1] == y && at < size && at < 8; at++)
+               snprintf(raw[p] + 2 * at, 3, "%02x", row[x * size + at]);
+      }
+   }
+   if (map)
+      pipe->texture_unmap(pipe, xfer);
+   for (unsigned k = 0; k < 4; k++)
+      bad += wrong[k];
+   int n = snprintf(out + *used, out_size - *used, "%s%s %s: %s wrong=%u,%u,%u,%u of 256 raw=%s,%s,%s %.80s",
+                    *used ? "\n" : "", res ? util_format_short_name(res->format) : "-", label,
+                    !map ? "NOT RUN" : bad ? "FAIL" : "PASS", wrong[0], wrong[1], wrong[2], wrong[3],
+                    raw[0], raw[1], raw[2], failed ? failed : "");
+   if (n > 0)
+      *used = MIN2(*used + (size_t)n, out_size - 1);
+   return map && !bad;
+}
+
 /*
- * Whether a texture write of half-precision values lands as one of full-precision values does:
- * ir3 stores 976 of iOS's shaders' pixels with a 16-bit stib, and Mesa's only a5xx example of that
- * instruction is a 32-bit one. One line for each format and width: how many of the 256 pixels are
- * wrong, and the first of those. The texture holds quarters first, so a store that did nothing is
- * told from one that wrote zeros. Returns the lines' worst: 0 right, 1 wrong pixels, -1 not run.
+ * What this GPU's texture write does with each type its value can be called (Stage 10C.2). Four
+ * formats, each cleared, and then written as uint and as float, 32 and 16 bits, with nothing widened;
+ * "nothing" is the clear alone. Last, a texture2d<half, write> kernel through the whole of this
+ * compiler, which is what applications get. A line for each. 0 when the lines that must be right are
+ * (the clear, f32 and the whole path), 1 otherwise.
  */
 int
 rwa_half_test(struct rwa_device *device, char *out, size_t out_size)
 {
-   static const enum pipe_format formats[] = { PIPE_FORMAT_R8G8B8A8_UNORM,
-                                               PIPE_FORMAT_R16G16B16A16_FLOAT };
+   static const enum pipe_format formats[] = { PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+                                               PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R32_FLOAT };
+   static const struct { const char *name; nir_alu_type type; bool must; } runs[] = {
+      { "nothing", nir_type_invalid, true }, { "u32", nir_type_uint32, false },
+      { "u16", nir_type_uint16, false }, { "f32", nir_type_float32, true },
+      { "f16", nir_type_float16, false },
+   };
    struct pipe_context *pipe = device->pipe;
    struct pipe_screen *screen = device->screen;
    size_t used = 0;
    int rc = 0;
 
    out[0] = 0;
-   for (unsigned run = 0; run < 4; run++) {
-      const enum pipe_format format = formats[run / 2];
-      const unsigned bits = run % 2 ? 16 : 32;
-      char why[256] = { 0 };
-      unsigned wrong = 0, first = 0;
-      float got[4] = { 0 }, want[4] = { 0 };
-      bool ran = false;
+   for (unsigned run = 0; run < ARRAY_SIZE(formats) * ARRAY_SIZE(runs); run++) {
+      const enum pipe_format format = formats[run / ARRAY_SIZE(runs)];
+      const unsigned r = run % ARRAY_SIZE(runs);
+      char why[256] = "";
+      void *cso = NULL;
       struct pipe_resource *res = probe_make(screen, format, 16, 16, 0,
          PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET);
-      nir_shader *nir = half_test_kernel(screen->nir_options[MESA_SHADER_COMPUTE], bits);
-      finalize_for_gallium(nir, screen);
-      void *cso = pipe->create_compute_state(pipe, &(struct pipe_compute_state){
-         .ir_type = PIPE_SHADER_IR_NIR, .prog = nir });
-      if (res && cso) {
+      if (!res) {
+         snprintf(why, sizeof(why), "no texture");
+      } else {
          probe_clear(pipe, res, NULL, 0.25f, 0.25f, 0.25f);
+         if (runs[r].type != nir_type_invalid) {
+            nir_shader *nir = half_test_kernel(screen->nir_options[MESA_SHADER_COMPUTE], runs[r].type);
+            raw_image_stores = true;
+            finalize_for_gallium(nir, screen);
+            raw_image_stores = false;
+            cso = pipe->create_compute_state(pipe, &(struct pipe_compute_state){
+               .ir_type = PIPE_SHADER_IR_NIR, .prog = nir });
+            if (!cso)
+               snprintf(why, sizeof(why), "not compiled");
+         }
+      }
+      if (cso) {
          struct pipe_image_view view = {
             .resource = res, .format = format, .access = PIPE_IMAGE_ACCESS_WRITE,
             .shader_access = PIPE_IMAGE_ACCESS_WRITE,
@@ -9381,48 +9479,58 @@ rwa_half_test(struct rwa_device *device, char *out, size_t out_size)
          pipe->bind_compute_state(pipe, cso);
          pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 1, 0, &view);
          pipe->launch_grid(pipe, &grid);
-         ran = finish_or_say_why(device, true, "half test", why, sizeof(why)) == 0;
+      }
+      if (!why[0] && finish_or_say_why(device, true, "half test", why, sizeof(why)) != 0 && !why[0])
+         snprintf(why, sizeof(why), "not finished");
+      if (cso)
          pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
-      }
-      struct pipe_box box;
-      struct pipe_transfer *xfer = NULL;
-      u_box_2d(0, 0, 16, 16, &box);
-      const uint8_t *map = ran ? pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &xfer) : NULL;
-      for (unsigned i = 0; map && i < 256; i++) {
-         const float is[4] = { i / 255.0f, i % 16 / 15.0f, i / 16 / 15.0f, 1 };
-         const uint8_t *row = map + i / 16 * (size_t)xfer->stride;
-         float px[4];
-         bool off = false;
-         for (unsigned k = 0; k < 4; k++) {
-            px[k] = run < 2 ? row[i % 16 * 4 + k] / 255.0f
-                            : _mesa_half_to_float(((const uint16_t *)row)[i % 16 * 4 + k]);
-            off |= !(fabsf(px[k] - is[k]) <= (run < 2 ? 1.01f / 255 : 1.0f / 1024));
-         }
-         if (off && wrong++ == 0) {
-            first = i;
-            memcpy(got, px, sizeof(got));
-            memcpy(want, is, sizeof(want));
-         }
-      }
-      if (map)
-         pipe->texture_unmap(pipe, xfer);
-      int n = snprintf(out + used, out_size - used,
-                       "%s%s %u-bit write: %s wrong=%u of 256 first=%u got=%.3f,%.3f,%.3f,%.3f "
-                       "want=%.3f,%.3f,%.3f,%.3f %.80s", run ? "\n" : "",
-                       util_format_short_name(format), bits,
-                       !map ? "NOT RUN" : wrong ? "FAIL" : "PASS", wrong, first, got[0], got[1],
-                       got[2], got[3], want[0], want[1], want[2], want[3], why);
-      if (n > 0)
-         used = MIN2(used + (size_t)n, out_size - 1);
-      if (!map)
-         rc = -1;
-      else if (wrong && rc == 0)
+      if (!half_test_say(device, res, runs[r].name, r != 0, why[0] ? why : NULL, out, out_size, &used) &&
+          runs[r].must)
          rc = 1;
       if (cso)
          delete_compute_state(device, cso);
       pipe_resource_reference(&res, NULL);
    }
+
+   static const unsigned mtl[] = { 70, 115 };   /* MTLPixelFormatRGBA8Unorm, RGBA16Float */
+   for (unsigned i = 0; i < ARRAY_SIZE(mtl); i++) {
+      static const unsigned one[3] = { 1, 1, 1 }, block[3] = { 16, 16, 1 };
+      const struct rwa_texture_shape shape = {
+         .pixel_format = mtl[i], .type = 2 /* 2D */, .width = 16, .height = 16, .depth = 1,
+         .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3 /* read, write */,
+      };
+      struct rwa_compute_info info;
+      char why[256] = "";
+      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
+      struct rwa_compute *k = t ? rwa_compute_create(device, tex_fill_h_bc, sizeof(tex_fill_h_bc),
+                                                     "tex_fill_h", &info, why, sizeof(why)) : NULL;
+      const struct rwa_bindings bind = { .textures = &t, .texture_count = 1 };
+      const bool ran = k && rwa_dispatch(k, &bind, one, block, why, sizeof(why)) == 0 &&
+                       finish_or_say_why(device, true, "half test", why, sizeof(why)) == 0;
+      if (!half_test_say(device, t ? t->res : NULL, "Metal half4 kernel", 2,
+                         ran ? NULL : why[0] ? why : "not finished", out, out_size, &used))
+         rc = 1;
+      if (k)
+         rwa_compute_destroy(k);
+      if (t)
+         rwa_texture_destroy(t);
+   }
    return rc;
+}
+
+/* The end of a pass that keeps neither its depth nor its stencil (MTLStoreActionDontCare): what is
+ * drawn and not yet flushed is not written back to memory, nor read in again. Gallium forgets the
+ * whole texture, so one with other levels or slices is left alone. Whether it was forgotten. */
+int
+rwa_texture_discard(struct rwa_texture *texture)
+{
+   struct pipe_resource *res = texture ? texture->res : NULL;
+   struct pipe_context *pipe = texture ? texture->device->pipe : NULL;
+
+   if (!res || !pipe->invalidate_resource || res->last_level || res->array_size > 1 || res->depth0 > 1)
+      return 0;
+   pipe->invalidate_resource(pipe, res);
+   return 1;
 }
 
 int

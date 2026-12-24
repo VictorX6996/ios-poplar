@@ -2969,6 +2969,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
       if (!coord)
          return false;
+      /* the store's type is the value's: the call returns void, so dest_type says uint, and a
+       * typed store of a float's bits as an integer is wrong pixels (Stage 10C.1) */
+      nir_alu_type src_type = tex_dest_type(c, in->operands[arg]->type, n);
       nir_def *value = air_get_ssa(c, in->operands[arg++]);
       if (!value)
          return false;
@@ -2997,7 +3000,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
                       .image_dim = t.dim, .image_array = t.is_array,
-                      .src_type = dest_type);
+                      .src_type = src_type);
       return true;
    }
 

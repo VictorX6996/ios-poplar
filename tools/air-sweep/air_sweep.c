@@ -26,7 +26,14 @@
 #include "util/mesa-blake3.h"
 #include "util/simple_mtx.h"
 #include "nir_serialize.h"
+/* (surfaces of other processes: compiled, never called here) */
+#ifndef DRM_FORMAT_MOD_LINEAR
+#define DRM_FORMAT_MOD_LINEAR 0
+#endif
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wint-conversion"
 #include "compiler/air/air_metal.c"
+#pragma GCC diagnostic pop
 
 #include "freedreno_dev_info.h"
 #include "ir3/ir3_compiler.h"
@@ -50,7 +57,7 @@ static struct ir3_shader_variant *
 sweep_variant(struct ir3_shader *shader, struct ir3_shader_key key, bool binning)
 {
    ir3_key_clear_unused(&key, shader);
-   return ir3_shader_get_variant(shader, &key, binning, sweep_disasm, NULL, NULL);
+   return ir3_shader_get_variant(shader, &key, binning, false, NULL, NULL);
 }
 
 /* ir3_shader_state_create, create_initial_variants and the compute pair, less the uploads */
@@ -96,8 +103,8 @@ sweep_compile(nir_shader *nir, unsigned shared)
    result.samplers = v->num_samp;
    result.loops = v->loops;
    result.stp = v->info.stp_count + v->info.ldp_count;
-   if (sweep_disasm && v->disasm_info.disasm)
-      puts(v->disasm_info.disasm);
+   if (sweep_disasm)
+      ir3_shader_disasm(v, v->bin, stdout);
    if (stage == MESA_SHADER_VERTEX) {
       v = sweep_variant(shader, key, true);
       if (v)
@@ -154,7 +161,7 @@ sweep_open(struct rwa_device *device)
       return false;
    screen->get_name = sweep_name;
    screen->finalize_nir = NULL;
-   screen->caps.fs_position_is_sysval = true;
+   ((struct pipe_caps *)&screen->caps)->fs_position_is_sysval = true;
    pipe->create_vs_state = sweep_create_stage;
    pipe->create_fs_state = sweep_create_stage;
    pipe->create_compute_state = sweep_create_compute;

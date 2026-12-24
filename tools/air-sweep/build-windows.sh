@@ -29,6 +29,9 @@ cp "${AIR}/"*.{c,h} "${AIR}/meson.build" "${HERE}/air_sweep.c" "${SRC}/src/compi
 sed -i 's/^#ifdef __APPLE__/#if defined(__APPLE__) || defined(_WIN32)/' "${SRC}/src/freedreno/ir3/ir3_disk_cache.c"
 sed -i "/freedreno_rd_output\.c/d; /freedreno_uuid\.c/d" "${SRC}/src/freedreno/common/meson.build"
 sed -i '0,/^#include/s//#include "util\/strndup.h"\n#include/' "${SRC}/src/compiler/isaspec/isaspec_decode_impl.c"
+cp "${HERE}/windows_compat.h" "${SRC}/src/"
+sed -i '1i #include "windows_compat.h"' "${SRC}/src/freedreno/ir3/ir3_shader.c" "${SRC}/src/freedreno/ir3/ir3_parser_support.c"
+sed -i '0,/^%{/s//%{\n#include "windows_compat.h"/' "${SRC}/src/freedreno/ir3/ir3_lexer.l"
 cat >> "${SRC}/src/gallium/meson.build" <<'EOF'
 
 executable(

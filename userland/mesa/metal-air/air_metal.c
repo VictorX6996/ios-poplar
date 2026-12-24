@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "air_metal.h"
+#include "half_test_bc.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -64,7 +65,6 @@
 #include "util/blob.h"
 #include "util/mesa-blake3.h"
 #include "nir_serialize.h"
-#include "half_test_bc.h"
 #include "util/xmlconfig.h"
 #include <xf86drm.h>
 #endif

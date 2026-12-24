@@ -1,0 +1,468 @@
+poplar Stage 10C.3: show each display layer once the GPU has done what drew it when it was
+given, not whatever has named it since, and keep a client waiting while its frame is on the
+way, so that it does not draw over a buffer still to be shown. Ask the RPM for the memory
+at its top rate when the GPU starts (ddr_khz=0 not to), and time memory before and after.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -39,7 +39,7 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_cpufreq_frame_boost(void);        /* bsd/dev/sweet_cpufreq.c */
+-bool poplar_surface_drawn(SweetSurface *surface, uint64_t milliseconds);
++bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -89,6 +89,9 @@
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+ #define SWEET_FB_LAYERS                 4
++/* A record as kept here: the swap, and then the fence each layer was drawn by when it was given. */
++#define SWEET_FB_FENCES                 SWEET_FB_SWAP_REC_SIZE
++#define SWEET_FB_KEPT_REC_SIZE          (SWEET_FB_FENCES + 4 * SWEET_FB_LAYERS)
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+@@ -298,7 +301,7 @@
+ 	uint32_t      fPendingSwapID;
+ 	uint32_t      fPresentedSwapID;
+ 	bool          fConsolePaused;
+-	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fPending[SWEET_FB_KEPT_REC_SIZE];     /* latest swap, not yet shown */
+ 	SweetSurface *fPendHold[SWEET_FB_LAYERS];           /* in-use holds for fPending */
+ 	SweetSurface *fLayerHold[SWEET_FB_LAYERS];          /* ... while several layers show, until replaced */
+ 	bool          fDirty;
+@@ -815,7 +818,7 @@
+ void
+ AppleCLCD::presenter(void)
+ {
+-	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_KEPT_REC_SIZE);
+ 	SweetSurface *taken[SWEET_FB_LAYERS];
+ 	uint32_t tries = 0, lateFrames = 0;
+ 
+@@ -841,7 +844,7 @@
+ 			}
+ 			IOLockSleep(fLock, &fDirty, THREAD_UNINT);
+ 		}
+-		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++		memcpy(rec, fPending, SWEET_FB_KEPT_REC_SIZE);
+ 		memcpy(taken, fPendHold, sizeof(taken));
+ 		bzero(fPendHold, sizeof(fPendHold));
+ 		uint32_t doneID = fPendingSwapID;
+@@ -930,9 +933,9 @@
+ 	SweetSurface *taken[SWEET_FB_LAYERS] = {};
+ 	uint32_t doneID = 0;
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++		rec = (uint8_t *)IOMallocData(SWEET_FB_KEPT_REC_SIZE);
+ 		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++			memcpy(rec, fb->fPending, SWEET_FB_KEPT_REC_SIZE);
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+ 			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 			doneID = fb->fPendingSwapID;
+@@ -942,7 +945,7 @@
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+ 		bool shown = fb->present(rec, doneID);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		IOFreeData(rec, SWEET_FB_KEPT_REC_SIZE);
+ 		if (shown || !fb->keepLate(taken)) {
+ 			sweet_hold_release(taken);
+ 		}
+@@ -1013,9 +1016,9 @@
+ AppleCLCD::swap(const uint8_t *given)
+ {
+ 	static const struct { uint32_t at, size; } parts[] = {
+-		{ 0x54, 4 }, { 0x64, 16 }, { 0xa4, 4 }, { 0xc4, 16 },
++		{ 0x54, 4 }, { 0x64, 16 }, { 0xa4, 4 }, { 0xc4, 16 }, { SWEET_FB_FENCES, 4 },
+ 	};
+-	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++	uint8_t rec[SWEET_FB_KEPT_REC_SIZE] = {};
+ 	static uint64_t sweet_fb_fps_since;
+ 	static uint64_t sweet_fb_prev_swap;
+ 	static uint64_t sweet_fb_active_ns;
+@@ -1036,7 +1039,7 @@
+ 		sweet_cpufreq_frame_boost();
+ 	}
+ 	uint32_t reqID = get32(given, 0x50);
+-	memcpy(rec, given, sizeof(rec));
++	memcpy(rec, given, SWEET_FB_SWAP_REC_SIZE);
+ 	IOLockLock(fLock);
+ 	mask = (set | cleared | get32(fPending, 0x104)) & ((1u << SWEET_FB_LAYERS) - 1u);
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+@@ -1056,6 +1059,9 @@
+ 		uint32_t sid = get32(rec, 0x54 + 4 * i);
+ 		if ((mask & (1u << i)) && sid != 0) {
+ 			SweetSurface *s = sweet_surface_copy(sid);
++			if (s != NULL && (set & (1u << i)) != 0u) {
++				memcpy(rec + SWEET_FB_FENCES + 4 * i, &s->drawn, sizeof(s->drawn));
++			}
+ 			if (s != NULL && s != fSurface) {
+ 				sweet_hold(s, true);
+ 				held[i] = s;
+@@ -1075,7 +1081,7 @@
+ 	if (arrivals <= 16 || arrivals % 120 == 0)
+ 		IOLog("SWEET FB: [d14g15] arrivals=%u busy=%u outstanding=%u queued=%u presented=%u\n",
+ 		    arrivals, busyArrivals, fOutstanding, fQueuedSwapID, fPresentedSwapID);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	memcpy(fPending, rec, SWEET_FB_KEPT_REC_SIZE);
+ 	memcpy(dropped, fPendHold, sizeof(dropped));
+ 	memcpy(fPendHold, held, sizeof(held));
+ 	memcpy(replaced, fLayerHold, sizeof(replaced));
+@@ -1192,13 +1198,20 @@
+ 		}
+ 		uint64_t before = mach_absolute_time();
+ 		if (!t.firstSurface) t.firstSurface = s->id;
+-		bool ready = poplar_surface_drawn(s, 100);
++		uint32_t fence = get32(rec, SWEET_FB_FENCES + 4 * layer);
++		bool ready = poplar_surface_drawn(s, fence, 100);
+ 		t.gpu += mach_absolute_time() - before;
+ 		if (!ready) {
+ 			t.gpuTimeout = true;
+ 			s->release();
+ 			return false;
+ 		}
++		static uint32_t again;
++		uint32_t latest = s->drawn;
++		if (latest != fence && (++again <= 24u || again % 240u == 0u)) {
++			IOLog("SWEET FB: [10C.3] swap=%u layer=%u id=%u fence=%u, submitted again before the copy: %u count=%u\n",
++			    get32(rec, 0x50), layer, id, fence, latest, again);
++		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -1843,8 +1856,11 @@
+ 		break;
+ 	case kSweetFBSwapWait: {
+ 		uint64_t waitStart = mach_absolute_time();
+-		AbsoluteTime deadline = 0;
++		AbsoluteTime deadline = 0, giveUp = 0;
+ 		clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++		/* A client let go early draws over a buffer that is still to be shown, so it waits as
++		 * long as a frame is on its way: past the 3 s after which a hung GPU is reset. */
++		clock_interval_to_deadline(4000, kMillisecondScale, &giveUp);
+ 		IOLockLock(fFB->fLock);
+ 		uint32_t entryQueued = fFB->fQueuedSwapID, entryPresented = fFB->fPresentedSwapID;
+ 		if (args->scalarInputCount >= 1 && args->scalarInput[0] != 0) {
+@@ -1854,6 +1870,10 @@
+ 			    (int32_t)(fFB->fQueuedSwapID - want) >= 0) {
+ 				if (IOLockSleepDeadline(fFB->fLock, &fFB->fPresentedSwapID,
+ 				    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					if ((fFB->fDirty || fFB->fPresenting) && mach_absolute_time() < giveUp) {
++						clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++						continue;
++					}
+ 					ret = kIOReturnTimeout;
+ 					break;
+ 				}
+@@ -1864,6 +1884,10 @@
+ 			    fFB->fPresentedSwapID == prev) {
+ 				if (IOLockSleepDeadline(fFB->fLock, &fFB->fPresentedSwapID,
+ 				    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					if ((fFB->fDirty || fFB->fPresenting) && mach_absolute_time() < giveUp) {
++						clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++						continue;
++					}
+ 					ret = kIOReturnTimeout;
+ 					break;
+ 				}
+@@ -1873,7 +1897,10 @@
+ 		IOLockUnlock(fFB->fLock);
+ 		static uint32_t calls;
+ 		uint32_t seq = OSIncrementAtomic((volatile SInt32 *)&calls);
+-		if (seq <= 16 || seq % 120 == 0 || ret == kIOReturnTimeout) {
++		static uint32_t slow;
++		bool late = sweet_frame_us(mach_absolute_time() - waitStart) > 120000u;
++		if (seq <= 16 || seq % 120 == 0 || ret == kIOReturnTimeout ||
++		    (late && (++slow <= 48u || slow % 60u == 0u))) {
+ 			IOLog("SWEET FB: [d14g15] swapwait n=%u want=%u entry=%u/%u queued=%u done=%u us=%llu ret=%x\n",
+ 			    seq, args->scalarInputCount ? (uint32_t)args->scalarInput[0] : 0,
+ 			    entryQueued, entryPresented, queued, presented, sweet_frame_us(mach_absolute_time() - waitStart), ret);
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -24,7 +24,7 @@
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+ 
+-bool poplar_surface_drawn(SweetSurface *surface, uint64_t milliseconds);
++bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
+ 
+ extern "C" {
+ bool poplar_gpu_ready(void);
+@@ -352,13 +352,14 @@
+ 	return false;
+ }
+ 
++/* Waits for `fence`, which was surface->drawn when the frame was given. Not for what drawn is
++ * by now: Mesa calls every buffer it submits written, so a reader moves it on too. */
+ bool
+-poplar_surface_drawn(SweetSurface *surface, uint64_t milliseconds)
++poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds)
+ {
+-	uint32_t fence = surface != NULL ? surface->drawn : 0u;
+ 	bool done = true;
+ 
+-	if (fence != 0u && gGPULock != NULL) {
++	if (surface != NULL && fence != 0u && gGPULock != NULL) {
+ 		uint64_t start = mach_absolute_time();
+ 		IOLockLock(gGPULock);
+ 		uint64_t locked = mach_absolute_time();
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -57,6 +57,7 @@
+ void sweet_dcache_clean(vm_offset_t addr, unsigned length);
+ void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++bool poplar_rpm_ddr(uint32_t khz);
+ 
+ void poplar_adreno_init(void);
+ bool poplar_gpu_ready(void);
+@@ -1318,6 +1319,45 @@
+ 	gpu_rmw(0xa880u, 0u, 1u);    /* CNTL_IP_CLK_ENABLE = 1 */
+ }
+ 
++/* How fast memory is to this CPU: a copy too big for its caches, and loads that each need the
++ * one before. The best of four, as the thread may be moved or its clock be raised meanwhile. */
++static void
++ddr_time(const char *when)
++{
++	const uint32_t half = 8u << 20, lines = 2u * half / 64u, steps = 20000u;
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut, 2u * half, PAGE_SIZE);
++	uint64_t copy = ~0ULL, load = ~0ULL, ns = 0;
++	uint32_t at = 0;
++
++	if (md == NULL) {
++		return;
++	}
++	uint8_t *p = (uint8_t *)md->getBytesNoCopy();
++	bzero(p, 2u * half);
++	for (unsigned n = 0; n < 4u; n++) {
++		uint64_t start = mach_absolute_time();
++		memcpy(p + half, p, half);
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		copy = ns < copy ? ns : copy;
++	}
++	/* every line once, in an order no prefetcher follows (a full-period congruence) */
++	for (uint32_t i = 0; i < lines; i++) {
++		*(volatile uint32_t *)(p + 64u * (uint64_t)i) = (i * 100005u + 12345u) % lines;
++	}
++	for (unsigned n = 0; n < 4u; n++) {
++		uint64_t start = mach_absolute_time();
++		for (uint32_t i = 0; i < steps; i++) {
++			at = *(volatile uint32_t *)(p + 64u * (uint64_t)at);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		load = ns < load ? ns : load;
++	}
++	IOLog("SWEET GPU: [10C.3] memory %s: copy %llu MB/s, load %llu ns\n", when,
++	    copy != 0u ? (uint64_t)half * 1000ULL / copy : 0ULL, load / steps);
++	md->release();
++}
++
+ static bool
+ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
+ {
+@@ -1975,6 +2015,7 @@
+ 	uint32_t use_gpll0 = 0u;
+ 	uint32_t smmu_impl = 1u;
+ 	uint32_t boot_resume = 0u;
++	uint32_t ddr_khz = 1804800u;    /* the top rate, as Sony's GPU levels from 504 MHz up ask for */
+ 
+ 	(void)PE_parse_boot_argn("adreno_step", &max_step, sizeof(max_step));
+ 	(void)PE_parse_boot_argn("adreno_delay_ms", &delay_ms, sizeof(delay_ms));
+@@ -1984,6 +2025,7 @@
+ 	(void)PE_parse_boot_argn("adreno_gpll0", &use_gpll0, sizeof(use_gpll0));
+ 	(void)PE_parse_boot_argn("adreno_smmu_impl", &smmu_impl, sizeof(smmu_impl));
+ 	(void)PE_parse_boot_argn("adreno_boot_resume", &boot_resume, sizeof(boot_resume));
++	(void)PE_parse_boot_argn("ddr_khz", &ddr_khz, sizeof(ddr_khz));
+ 	if (max_step > 5u) {
+ 		max_step = 5u;
+ 	}
+@@ -2038,6 +2080,12 @@
+ 		}
+ 		goto done;
+ 	}
++	if (ddr_khz != 0u) {
++		ddr_time("before the vote");
++		bool voted = poplar_rpm_ddr(ddr_khz);
++		IOSleep(5);
++		ddr_time(voted ? "after the vote" : "after a vote that failed");
++	}
+ 	if (!step3_smmu_and_buffers(&fw, smmu_impl != 0u) || max_step < 4u) {
+ 		if (max_step < 4u) {
+ 			IOLog("SWEET GPU: [d14g14] stopped after step 3\n");
+diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
+--- a/bsd/dev/sweet_poplar_touch.c
++++ b/bsd/dev/sweet_poplar_touch.c
+@@ -32,6 +32,7 @@
+ bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
+ bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
+ bool poplar_rpm_mss_proxy_votes(void);
++bool poplar_rpm_ddr(uint32_t khz);
+ bool poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv);
+ 
+ /*
+@@ -373,6 +374,61 @@
+ 	return acked && !err;
+ }
+ 
++/* One active-set request to the RPM, and its answer. The caller has the channel open. */
++static bool
++rpm_vote(const char *name, uint32_t resource, uint32_t rsc_id, const uint32_t *kvps, uint32_t size)
++{
++	uint32_t id = ++rpm.msg_id;
++	uint32_t w[20] = {
++		CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
++		0x00716572u, 20u + size, id, 0u, resource, rsc_id, size,
++	};
++	memcpy(w + 11, kvps, size);
++	rpm.resp_ready = false;
++	if (!rpm_send(w, 44u + size)) {
++		printf("SWEET RPM: %s: send failed\n", name);
++		return false;
++	}
++
++	bool acked = false, error = false;
++	for (unsigned t = 0; t < 1000 && !acked; t++) {
++		while (rpm_rx_one()) {
++			if (!rpm.resp_ready) {
++				continue;
++			}
++			rpm.resp_ready = false;
++			if (rpm.resp_len < 8u) {
++				continue;
++			}
++			uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
++			for (uint32_t i = 2; bytes >= 8u;) {
++				uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
++				if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
++					break;
++				}
++				if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
++					acked = true;
++				} else if (type == 0x00727265u) {
++					error = true;
++				}
++				uint32_t span = 8u + ((len + 3u) & ~3u);
++				i += span / 4u;
++				bytes -= span;
++			}
++			if (acked) {
++				break;
++			}
++			error = false;
++		}
++		if (!acked) {
++			delay(1000);
++		}
++	}
++	printf("SWEET RPM: %s: %s\n", name,
++	    !acked ? "no matching ACK" : error ? "RPM rejected" : "ACK");
++	return acked && !error;
++}
++
+ bool
+ poplar_rpm_mss_proxy_votes(void)
+ {
+@@ -382,11 +438,11 @@
+ 		uint32_t kvps[9];
+ 	} votes[] = {
+ 		/* pil_mss_make_proxy_votes() enables MX before the Q6 proxy votes. */
+-		{ "MX", 0x786d7772u, 0u, 24u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u } },
+-		{ "XO", 0x306b6c63u, 0u, 12u, { 0x62616e45u, 4u, 1u } },
++		{ "MSS proxy MX", 0x786d7772u, 0u, 24u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u } },
++		{ "MSS proxy XO", 0x306b6c63u, 0u, 12u, { 0x62616e45u, 4u, 1u } },
+ 		/* QDSS is a rate clock: Android RPM handoff rounds INT_MAX Hz up to kHz. */
+-		{ "QDSS", 0x306b6c63u, 1u, 12u, { 0x54415453u, 4u, (0x7fffffffu + 999u) / 1000u } },
+-		{ "CX", 0x78637772u, 0u, 36u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u,
++		{ "MSS proxy QDSS", 0x306b6c63u, 1u, 12u, { 0x54415453u, 4u, (0x7fffffffu + 999u) / 1000u } },
++		{ "MSS proxy CX", 0x78637772u, 0u, 36u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u,
+ 		    0x0000616du, 4u, 100u } },
+ 	};
+ 
+@@ -397,57 +453,7 @@
+ 	}
+ 
+ 	for (unsigned v = 0; v < sizeof(votes) / sizeof(votes[0]); v++) {
+-		uint32_t id = ++rpm.msg_id;
+-		uint32_t size = votes[v].size;
+-		uint32_t w[20] = {
+-			CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
+-			0x00716572u, 20u + size, id, 0u, votes[v].resource, votes[v].id, size,
+-		};
+-		memcpy(w + 11, votes[v].kvps, size);
+-		rpm.resp_ready = false;
+-		if (!rpm_send(w, 44u + size)) {
+-			printf("SWEET RPM: MSS proxy %s: send failed\n", votes[v].name);
+-			rpm_release();
+-			return false;
+-		}
+-
+-		bool acked = false, error = false;
+-		for (unsigned t = 0; t < 1000 && !acked; t++) {
+-			while (rpm_rx_one()) {
+-				if (!rpm.resp_ready) {
+-					continue;
+-				}
+-				rpm.resp_ready = false;
+-				if (rpm.resp_len < 8u) {
+-					continue;
+-				}
+-				uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
+-				for (uint32_t i = 2; bytes >= 8u;) {
+-					uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
+-					if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
+-						break;
+-					}
+-					if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
+-						acked = true;
+-					} else if (type == 0x00727265u) {
+-						error = true;
+-					}
+-					uint32_t span = 8u + ((len + 3u) & ~3u);
+-					i += span / 4u;
+-					bytes -= span;
+-				}
+-				if (acked) {
+-					break;
+-				}
+-				error = false;
+-			}
+-			if (!acked) {
+-				delay(1000);
+-			}
+-		}
+-		printf("SWEET RPM: MSS proxy %s: %s\n", votes[v].name,
+-		    !acked ? "no matching ACK" : error ? "RPM rejected" : "ACK");
+-		if (!acked || error) {
++		if (!rpm_vote(votes[v].name, votes[v].resource, votes[v].id, votes[v].kvps, votes[v].size)) {
+ 			rpm_release();
+ 			return false;
+ 		}
+@@ -456,6 +462,19 @@
+ 	return true;
+ }
+ 
++/* The memory's own rate (Sony's bimc_clk: "clk2" 0, key "KHz"). The RPM takes the highest any
++ * processor asks for and sees to the voltage; the modem alone asks for 37000 when idle. */
++bool
++poplar_rpm_ddr(uint32_t khz)
++{
++	const uint32_t kvps[] = { 0x007a484bu, 4u, khz };
++
++	rpm_acquire();
++	bool ok = poplar_rpm_open() && rpm_vote("DDR", 0x326b6c63u, 0u, kvps, sizeof(kvps));
++	rpm_release();
++	return ok;
++}
++
+ bool
+ poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv)
+ {

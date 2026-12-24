@@ -355,6 +355,8 @@ struct rwa_compute {
     * per index, as the first index bound to it, and the offset each is bound at, two words
     * an index; and what the compiled state was folded from */
    unsigned buffer_ids[64], cso_buffer_ids[64];
+   /* the images the next dispatch writes that are BGRA (swap_bgra_store), and the state's */
+   uint64_t bgra_images, cso_bgra_images;
 };
 
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
@@ -1244,6 +1246,23 @@ widen_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                                                        : nir_u2u32(b, v);
    nir_src_rewrite(&intr->src[3], v);
    nir_intrinsic_set_src_type(intr, base | 32);
+   return true;
+}
+
+/* An A5xx image store has no component order (A5XX_SSBO_1 holds a format and a size): a BGRA
+ * texture gets its bytes as R, G, B, A. `data`: the images bound to one, whose stores hand over
+ * red and blue the other way round. Loads go through the texture unit, which knows the order. */
+static bool
+swap_bgra_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const uint64_t images = *(const uint64_t *)data;
+
+   if (intr->intrinsic != nir_intrinsic_image_store || !nir_src_is_const(intr->src[0]) ||
+       nir_src_as_uint(intr->src[0]) >= 64 || !(images & (1ull << nir_src_as_uint(intr->src[0]))) ||
+       nir_src_num_components(intr->src[3]) != 4)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[3], nir_swizzle(b, intr->src[3].ssa, (unsigned[]){ 2, 1, 0, 3 }, 4));
    return true;
 }
 
@@ -4347,7 +4366,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    bool bases = compute->info.threadgroup_buffers & ~1u;
    if (compute->cso && compute->cso_block[0] == block[0] &&
        compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
-       compute->cso_guarded == guarded &&
+       compute->cso_guarded == guarded && compute->cso_bgra_images == compute->bgra_images &&
        (!compute->info.compares_buffers ||
         !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
        (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
@@ -4374,6 +4393,9 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    fold_buffer_ids(cs, compute->buffer_ids);
    if (guarded)
       guard_grid(cs, (unsigned)grid_slot);
+   if (compute->bgra_images)
+      NIR_PASS(_, cs, nir_shader_intrinsics_pass, swap_bgra_store, nir_metadata_control_flow,
+               &compute->bgra_images);
 
    finalize_for_gallium(cs, device->screen);
 
@@ -4417,6 +4439,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    compute->cso_block[2] = block[2];
    memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
    compute->cso_guarded = guarded;
+   compute->cso_bgra_images = compute->bgra_images;
    memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
    return cso;
 }
@@ -5881,6 +5904,27 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
             break;
          }
       }
+   }
+
+   compute->bgra_images = 0;
+   for (unsigned i = 0; !device->software && i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      struct rwa_texture *t = NULL;
+      struct rwa_buffer *b = NULL;
+      struct rwa_sampler *sm = NULL;
+      size_t offset = 0;
+
+      if (r->kind != AIR_RESOURCE_IMAGE || r->unused || !r->write || r->index >= 64)
+         continue;
+      if (r->argbuf_set != ~0u) {
+         if (argbuf_member(r, table, table_count, name, &b, &offset, &t, &sm, why, why_size) != 0)
+            return -1;
+      } else {
+         unsigned src = r->alias ? r->alias_of : r->index;
+         t = src < bindings->texture_count ? bindings->textures[src] : NULL;
+      }
+      if (t && util_format_description(TEXFMT(t))->swizzle[0] == PIPE_SWIZZLE_Z)
+         compute->bgra_images |= 1ull << r->index;
    }
 
    void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
@@ -9485,14 +9529,14 @@ rwa_half_test(struct rwa_device *device, char *out, size_t out_size)
       if (cso)
          pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
       if (!half_test_say(device, res, runs[r].name, r != 0, why[0] ? why : NULL, out, out_size, &used) &&
-          runs[r].must)
+          runs[r].must && format != PIPE_FORMAT_B8G8R8A8_UNORM) /* (not swapped here: below) */
          rc = 1;
       if (cso)
          delete_compute_state(device, cso);
       pipe_resource_reference(&res, NULL);
    }
 
-   static const unsigned mtl[] = { 70, 115 };   /* MTLPixelFormatRGBA8Unorm, RGBA16Float */
+   static const unsigned mtl[] = { 70, 80, 115 };   /* MTLPixelFormatRGBA8Unorm, BGRA8Unorm, RGBA16Float */
    for (unsigned i = 0; i < ARRAY_SIZE(mtl); i++) {
       static const unsigned one[3] = { 1, 1, 1 }, block[3] = { 16, 16, 1 };
       const struct rwa_texture_shape shape = {

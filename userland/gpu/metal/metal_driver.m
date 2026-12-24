@@ -5496,7 +5496,7 @@ rw_test_half(HakiosMetalWork *w, struct rwa_device *device)
 	int rc = MESA(half_test, device, out, sizeof(out));
 
 	for (char *next = out, *line; (line = strsep(&next, "\n")) != NULL;) {
-		rw_print("Stage 10C.2 half test rc=%d %s\n", rc, line);
+		rw_print("Stage 10C.3 half test rc=%d %s\n", rc, line);
 	}
 }
 

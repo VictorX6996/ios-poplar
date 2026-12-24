@@ -4,13 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "GitHub hosted runner label"
+        description: "Runner label"
         type: choice
         options:
+          - groundbox-macos-6vcpu
+          - groundbox-macos
           - macos-15
           - macos-15-intel
           - macos-26
-        default: "macos-15"
+        default: "groundbox-macos-6vcpu"
   push:
     branches: [main]
     paths:
@@ -30,7 +32,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'groundbox-macos-6vcpu' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

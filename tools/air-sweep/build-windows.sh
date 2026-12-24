@@ -28,6 +28,7 @@ cp "${AIR}/"*.{c,h} "${AIR}/meson.build" "${HERE}/air_sweep.c" "${SRC}/src/compi
 # ir3 needs neither to compile
 sed -i 's/^#ifdef __APPLE__/#if defined(__APPLE__) || defined(_WIN32)/' "${SRC}/src/freedreno/ir3/ir3_disk_cache.c"
 sed -i "/freedreno_rd_output\.c/d; /freedreno_uuid\.c/d" "${SRC}/src/freedreno/common/meson.build"
+sed -i '0,/^#include/s//#include "util\/strndup.h"\n#include/' "${SRC}/src/compiler/isaspec/isaspec_decode_impl.c"
 cat >> "${SRC}/src/gallium/meson.build" <<'EOF'
 
 executable(
@@ -52,7 +53,9 @@ windres = 'x86_64-w64-mingw32-windres'
 pkg-config = 'false'
 
 [built-in options]
-c_args = ['-DO_NOCTTY=0']
+# (bitfields laid out as on the phone)
+c_args = ['-DO_NOCTTY=0', '-mno-ms-bitfields']
+cpp_args = ['-mno-ms-bitfields']
 
 [host_machine]
 system = 'windows'
@@ -71,6 +74,6 @@ meson setup "${BUILD}" "${SRC}" --cross-file "${WORK}/cross.ini" --wrap-mode=nof
 	-Dopengl=false -Dzlib=disabled -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled \
 	-Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled \
 	-Dvideo-codecs= -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
-ninja -C "${BUILD}" src/gallium/air_sweep.exe
+ninja -k 0 -C "${BUILD}" src/gallium/air_sweep.exe
 cp "${BUILD}/src/gallium/air_sweep.exe" "${OUT}/"
 sha256sum "${OUT}/air_sweep.exe"

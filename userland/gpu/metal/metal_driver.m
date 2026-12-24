@@ -748,6 +748,8 @@ static struct {
 				 const unsigned *, char *, size_t);
 	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3], const unsigned[3],
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3], char *, size_t);
+	int (*msaa_read)(struct rwa_texture *, unsigned, unsigned, uint32_t[5], char *, size_t);
+	int (*msaa_test)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, uint8_t, char *, size_t);
 	int (*buffer_texture_copy)(struct rwa_buffer *, size_t, size_t, size_t, struct rwa_texture *, unsigned,
@@ -830,6 +832,8 @@ mesa_available(void)
 	*(void **)&mesa.clear_pass = dlsym(mesa.handle, "rwa_clear_pass");
 	*(void **)&mesa.clear_pass_levels = dlsym(mesa.handle, "rwa_clear_pass_levels");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
+	*(void **)&mesa.msaa_read = dlsym(mesa.handle, "rwa_msaa_read");
+	*(void **)&mesa.msaa_test = dlsym(mesa.handle, "rwa_msaa_test");
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
 	*(void **)&mesa.buffer_texture_copy = dlsym(mesa.handle, "rwa_buffer_texture_copy");
@@ -5475,6 +5479,81 @@ rw_say_resolved(HakiosMetalWork *w)
 	    rw_draws_made, rw_draws_failed, pixel[0], pixel[1], pixel[2], pixel[3], pixel[4], rc, why);
 }
 
+/* Stage 10B.10: which of Maps' 4x draws to look at: the first four, then two of each kind of shape */
+static BOOL
+rw_probes_map_draw(HakiosMetalWork *w, const char *names)
+{
+	static const char *const kinds[] = { "PolygonFill::", "PolygonSolidFill::", "SolidRibbon::" };
+	static unsigned first, said[3];
+
+	if (mesa.msaa_read == NULL || w->colorCount == 0 || [w->color[0] width] < 1000 ||
+	    [w->color[0] sampleCount] <= 1 || strcmp(getprogname(), "Maps") != 0) {
+		return NO;
+	}
+	if (first < 4) {
+		first++;
+		return YES;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (strncmp(names, kinds[i], strlen(kinds[i])) == 0) {
+			return said[i]++ < 2;
+		}
+	}
+	return NO;
+}
+
+/* what the draw was given and what the attachment holds after it */
+static void
+rw_say_map_draw(HakiosMetalWork *w, const char *names)
+{
+	uint32_t px[5] = { 0 };
+	char why[128] = { 0 };
+
+	for (int stage = 0; stage < 2; stage++) {
+		unsigned n = stage == 0 ? w->vertexBufferCount : w->count;
+
+		for (unsigned i = 0; i < n && i < 8; i++) {
+			id b = stage == 0 ? w->vertexBuffers[i] : w->buffers[i];
+			size_t off = stage == 0 ? w->vertexBufferOffsets[i] : w->bufferOffsets[i];
+			uint32_t v[8] = { 0 };
+
+			if (b == nil || ![b respondsToSelector:@selector(contents)] || [b contents] == NULL ||
+			    [b length] <= off) {
+				continue;
+			}
+			memcpy(v, (const uint8_t *)[b contents] + off, MIN(sizeof(v), [b length] - off));
+			rw_print("Stage 10B.10 map input %s%u len=%lu off=%zu: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    stage == 0 ? "v" : "f", i, (unsigned long)[b length], off, v[0], v[1], v[2], v[3], v[4],
+			    v[5], v[6], v[7]);
+		}
+	}
+	int rc = MESA(msaa_read, [w->color[0] mesaTexture], w->colorLevel[0], w->colorSlice[0], px, why, sizeof(why));
+
+	rw_print("Stage 10B.10 map draw %s n=%u indexed=%d clears=%x view=%g,%g,%g,%g scissor=%d:%u,%u,%u,%u "
+	         "cull=%u winding=%u range=%d:%g,%g after=%08x,%08x,%08x,%08x,%08x rc=%d %s\n", names,
+	    w->vertexCount, w->indexBuffer != nil, w->clearMask, w->viewport[0], w->viewport[1], w->viewport[2],
+	    w->viewport[3], w->hasScissor, w->scissor[0], w->scissor[1], w->scissor[2], w->scissor[3], w->cullMode,
+	    w->winding, w->hasDepthRange, w->depthRange[0], w->depthRange[1], px[0], px[1], px[2], px[3], px[4], rc, why);
+}
+
+/* once, before Maps' first resolve: a 4x texture drawn and resolved with no shader of Maps' */
+static void
+rw_test_msaa(id like, id depth)
+{
+	static BOOL done;
+	char out[768] = { 0 };
+
+	if (done || mesa.msaa_test == NULL || like == nil) {
+		return;
+	}
+	done = YES;
+	int rc = MESA(msaa_test, [like mesaTexture], [depth mesaTexture], out, sizeof(out));
+
+	for (char *next = out, *line; (line = strsep(&next, "\n")) != NULL;) {
+		rw_print("Stage 10B.10 msaa test rc=%d %s\n", rc, line);
+	}
+}
+
 static BOOL
 rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 {
@@ -6107,6 +6186,20 @@ rw_bisect_skipped_group(void)
 		}
 	}
 
+	const char *names = work->render != nil ? ((HakiosMetalRenderPipeline *)work->render)->_names : "-";
+	BOOL probesMap = rw_probes_map_draw(work, names);
+	static BOOL marked;
+	if (probesMap && !marked && mesa.clear_pass_levels != NULL) {
+		/* magenta, once: left after the draw, the draw did not land; zero, its shader wrote zero */
+		const float magenta[8][4] = { { 1, 0, 1, 1 } };
+
+		marked = YES;
+		if (MESA(clear_pass_levels, color, work->colorLevel, work->colorSlice, work->colorCount, 1, magenta,
+			 NULL, NULL, NULL, probeError, sizeof(probeError)) != 0) {
+			rw_print("Stage 10B.10 no magenta: %s\n", probeError);
+		}
+		rw_test_msaa(work->color[0], work->depth);
+	}
 	if (MESA(render_draw, [work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
 		free(before);
@@ -6115,6 +6208,9 @@ rw_bisect_skipped_group(void)
 		return NO;
 	}
 	rw_draws_made++;
+	if (probesMap) {
+		rw_say_map_draw(work, names);
+	}
 	if (sampleGlyph) {
 		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
 		    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));

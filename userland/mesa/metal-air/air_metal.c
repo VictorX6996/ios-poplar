@@ -9284,6 +9284,169 @@ fetch_resolved(struct rwa_device *device, const struct rwa_render *render, unsig
    return device->resolved[i].copy;
 }
 
+/* Stage 10B.10: whether a multisample attachment is drawn into and resolved at all. */
+static struct pipe_resource *
+probe_make(struct pipe_screen *screen, enum pipe_format format, unsigned w, unsigned h,
+           unsigned samples, unsigned bind)
+{
+   struct pipe_resource tmpl = {
+      .target = PIPE_TEXTURE_2D, .format = format, .width0 = w, .height0 = h, .depth0 = 1,
+      .array_size = 1, .nr_samples = samples, .nr_storage_samples = samples, .bind = bind,
+   };
+   return screen->resource_create(screen, &tmpl);
+}
+
+static void
+probe_clear(struct pipe_context *pipe, struct pipe_resource *res, struct pipe_resource *zs,
+            float r, float g, float b)
+{
+   struct pipe_framebuffer_state fb = { .width = res->width0, .height = res->height0,
+                                        .nr_cbufs = 1, .samples = MAX2(res->nr_samples, 1) };
+   union pipe_color_union color = { .f = { r, g, b, 1.0f } };
+   fb.cbufs[0].texture = res;
+   fb.cbufs[0].format = res->format;
+   if (zs) {
+      fb.zsbuf.texture = zs;
+      fb.zsbuf.format = zs->format;
+   }
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0 | (zs ? PIPE_CLEAR_DEPTH : 0), 0xffffffff, 0xff, NULL,
+               &color, 1.0, 0);
+   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+}
+
+/* One column short of the whole, so that what was there is not thrown away first and a blit that
+ * writes nothing leaves it to be seen. The scissor keeps a one-sample copy off the 2D engine. */
+static void
+probe_blit(struct pipe_context *pipe, struct pipe_resource *dst, struct pipe_resource *src,
+           unsigned level, unsigned layer)
+{
+   struct pipe_blit_info blit = { 0 };
+   blit.src.resource = src;
+   blit.dst.resource = dst;
+   blit.src.format = blit.dst.format = src->format;
+   blit.src.level = level;
+   u_box_3d(0, 0, layer, dst->width0 - 1, dst->height0, 1, &blit.src.box);
+   u_box_3d(0, 0, 0, dst->width0 - 1, dst->height0, 1, &blit.dst.box);
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   blit.scissor_enable = true;
+   blit.scissor.maxx = dst->width0 - 1;
+   blit.scissor.maxy = dst->height0;
+   pipe->blit(pipe, &blit);
+}
+
+/* the middle, then the four quarters */
+static bool
+probe_read(struct pipe_context *pipe, struct pipe_resource *res, uint32_t pixels[5])
+{
+   static const uint8_t at[5][2] = { { 2, 2 }, { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } };
+   for (unsigned i = 0; i < 5; i++) {
+      struct pipe_box box;
+      struct pipe_transfer *xfer = NULL;
+      u_box_2d(res->width0 * at[i][0] / 4, res->height0 * at[i][1] / 4, 1, 1, &box);
+      const void *map = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &xfer);
+      if (!map)
+         return false;
+      memcpy(&pixels[i], map, sizeof(pixels[i]));
+      pipe->texture_unmap(pipe, xfer);
+   }
+   return true;
+}
+
+/* Five pixels of a four-byte multisample texture, resolved. Red is a resolve that wrote nothing. */
+int
+rwa_msaa_read(struct rwa_texture *texture, unsigned level, unsigned layer, uint32_t pixels[5],
+              char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *src = texture->res;
+   if (util_format_get_blocksize(src->format) != 4 || level > src->last_level) {
+      say(why, why_size, "not a four-byte texture of that level");
+      return -1;
+   }
+   struct pipe_resource *copy = probe_make(texture->device->screen, src->format,
+                                           u_minify(src->width0, level),
+                                           u_minify(src->height0, level), 0,
+                                           PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET);
+   if (!copy) {
+      say(why, why_size, "no copy to resolve into");
+      return -1;
+   }
+   probe_clear(pipe, copy, NULL, 1, 0, 0);
+   probe_blit(pipe, copy, src, level, layer);
+   bool read = probe_read(pipe, copy, pixels);
+   pipe_resource_reference(&copy, NULL);
+   if (!read)
+      say(why, why_size, "the resolved copy would not map");
+   return read ? 0 : -1;
+}
+
+/*
+ * Clears and draws a multisample texture of this one's format, size and count with no shader of the
+ * application's, and resolves it. One line for each of: 64x64, this size, this size with a depth
+ * attachment like `depth`. In each, blue is right for `plain` (a one-sample 3D blit) and `draw` (a
+ * one-sample texture drawn into the multisample one), green for `clear`. Red is a blit that wrote
+ * nothing; green in `draw` is a draw that did not land; zero is a multisample read of nothing.
+ */
+int
+rwa_msaa_test(struct rwa_texture *like, struct rwa_texture *depth, char *out, size_t out_size)
+{
+   struct pipe_context *pipe = like->device->pipe;
+   struct pipe_screen *screen = like->device->screen;
+   enum pipe_format format = like->res->format;
+   const unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+   size_t used = 0;
+   int rc = 0;
+
+   out[0] = 0;
+   if (util_format_get_blocksize(format) != 4 || like->res->nr_samples <= 1)
+      return -1;
+   for (unsigned run = 0; run < 3; run++) {
+      const bool with_depth = run == 2;
+      unsigned w = run ? like->res->width0 : 64, h = run ? like->res->height0 : 64;
+      if (with_depth && !depth)
+         break;
+      struct pipe_resource *ms = probe_make(screen, format, w, h, like->res->nr_samples, bind);
+      struct pipe_resource *from = probe_make(screen, format, w, h, 0, bind);
+      struct pipe_resource *to = probe_make(screen, format, w, h, 0, bind);
+      struct pipe_resource *zs = with_depth
+         ? probe_make(screen, depth->res->format, w, h, depth->res->nr_samples,
+                      PIPE_BIND_DEPTH_STENCIL) : NULL;
+      uint32_t plain[5] = { 0 }, clear[5] = { 0 }, draw[5] = { 0 };
+      bool ok = ms && from && to && (zs || !with_depth);
+      if (ok) {
+         probe_clear(pipe, from, NULL, 0, 0, 1);
+         probe_clear(pipe, to, NULL, 1, 0, 0);
+         probe_blit(pipe, to, from, 0, 0);
+         ok &= probe_read(pipe, to, plain);
+
+         probe_clear(pipe, ms, zs, 0, 1, 0);
+         probe_clear(pipe, to, NULL, 1, 0, 0);
+         probe_blit(pipe, to, ms, 0, 0);
+         ok &= probe_read(pipe, to, clear);
+
+         probe_blit(pipe, ms, from, 0, 0);
+         probe_clear(pipe, to, NULL, 1, 0, 0);
+         probe_blit(pipe, to, ms, 0, 0);
+         ok &= probe_read(pipe, to, draw);
+      }
+      int n = snprintf(out + used, out_size - used,
+                       "%s%ux%u depth=%s ok=%d plain=%08x,%08x clear=%08x,%08x draw=%08x,%08x",
+                       run ? "\n" : "", w, h, zs ? util_format_short_name(zs->format) : "none", ok,
+                       plain[0], plain[4], clear[0], clear[4], draw[0], draw[4]);
+      if (n > 0)
+         used = MIN2(used + (size_t)n, out_size - 1);
+      if (!ok)
+         rc = -1;
+      pipe_resource_reference(&ms, NULL);
+      pipe_resource_reference(&from, NULL);
+      pipe_resource_reference(&to, NULL);
+      pipe_resource_reference(&zs, NULL);
+   }
+   return rc;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)

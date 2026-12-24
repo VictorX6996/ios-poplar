@@ -1,0 +1,351 @@
+poplar Stage 10B.8: wall clock at boot from the PM8998 RTC and a saved offset,
+turbo (> 1805 MHz) as a 4 s budget, locationd and dasd injected, and
+locationd, coreduetd, vmd and Maps as the default sampler targets.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index b3e07e5..648ea56 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -119,6 +119,14 @@ extern bool sweet_cpu_idle_time(int cpu_id, uint64_t *idle_out);
+ #define CPUFREQ_SAT_TURBO_PCT   92u
+ #define CPUFREQ_SAT_NOM_PCT     82u
+ #define CPUFREQ_TURBO_HYST      3u      /* 3 * 20 ms = 60 ms before MX->APCC jump */
++/*
++ * Turbo (APCC rail, > 1805 MHz) is a budget, not a steady state: 4 s of it,
++ * earned back at one tick in six. Held longer it takes about twice the power of
++ * 1805 MHz and only trips the thermal cap, over and over.
++ */
++#define CPUFREQ_TURBO_CREDIT    200u    /* 200 * 20 ms = 4 s */
++#define CPUFREQ_TURBO_REARM     50u     /* 1 s earned before the next burst */
++#define CPUFREQ_TURBO_EARN      6u
+ #define CPUFREQ_DOWN_HYST       2u      /* 2 * 20 ms = 40 ms */
+ #define CPUFREQ_VERBOSE_SEC     30u
+ 
+@@ -606,7 +614,7 @@ cpufreq_update_thermal_locked(int temp_deci_c)
+ {
+ 	static const uint32_t stage_cap_mhz[5] = { 0xffffffffu, 1805u, 1651u, 1344u, 1056u };
+ 	static const int up_thresh[4] = { 720, 760, 820, 900 };
+-	static const int down_thresh[4] = { 680, 720, 770, 850 };
++	static const int down_thresh[4] = { 640, 720, 770, 850 };
+ 	unsigned stage = cpufreq_therm_stage;
+ 
+ 	while (stage < 4u && temp_deci_c >= up_thresh[stage]) {
+@@ -681,6 +689,9 @@ cpufreq_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 	unsigned down_ticks = 0u;
+ 	unsigned down_want = 0u;
+ 	unsigned turbo_ticks = 0u;
++	unsigned turbo_credit = CPUFREQ_TURBO_CREDIT;
++	unsigned turbo_earn = 0u;
++	bool turbo_armed = true;
+ 	unsigned ticks = 0u;
+ 	bool announced = false;
+ 
+@@ -763,7 +774,21 @@ cpufreq_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			cpufreq_update_thermal_locked(temp);
+ 		}
+ 		unsigned eff_top = cpufreq_eff_top_opp;
+-		unsigned sched_top = (turbo_ticks >= CPUFREQ_TURBO_HYST || eff_top <= cpufreq_mx_top_opp) ?
++		if (cpufreq_cur_opp > cpufreq_mx_top_opp) {
++			turbo_earn = 0u;
++			if (turbo_credit > 0u && --turbo_credit == 0u) {
++				turbo_armed = false;
++			}
++		} else if (++turbo_earn >= CPUFREQ_TURBO_EARN) {
++			turbo_earn = 0u;
++			if (turbo_credit < CPUFREQ_TURBO_CREDIT) {
++				turbo_credit++;
++			}
++			if (turbo_credit >= CPUFREQ_TURBO_REARM) {
++				turbo_armed = true;
++			}
++		}
++		unsigned sched_top = ((turbo_ticks >= CPUFREQ_TURBO_HYST && turbo_armed) || eff_top <= cpufreq_mx_top_opp) ?
+ 		    eff_top : cpufreq_mx_top_opp;
+ 		unsigned want = cpufreq_choose_opp(cpufreq_cur_opp, sched_top, max_busy, touched || framed);
+ 		if (cpufreq_cur_opp > eff_top) {
+@@ -807,9 +832,10 @@ cpufreq_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			int tcur = poplar_cpu_temp_deci_c;
+ 			int tabs = (tcur < 0) ? -tcur : tcur;
+ 			last_log = now;
+-			printf("SWEET CPUFREQ: [d13c] now=%u MHz %umV apm=%u temp=%d.%uC busy=%u%% touched=%u switches=%u\n",
++			printf("SWEET CPUFREQ: [d13c] now=%u MHz %umV apm=%u temp=%d.%uC busy=%u%% touched=%u switches=%u turbo=%u/%u\n",
+ 			    cur_mhz, cur_mv, cur_apm, tcur / 10, (unsigned)(tabs % 10),
+-			    max_busy, touched ? 1u : 0u, poplar_cpu_switches);
++			    max_busy, touched ? 1u : 0u, poplar_cpu_switches,
++			    turbo_credit, CPUFREQ_TURBO_CREDIT);
+ 		}
+ 	}
+ }
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..ffe570a 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -3,7 +3,7 @@
+  *
+  * The phone has no debugger and daemons log nowhere readable. Every
+  * interval a kernel thread prints, for each process named in boot-arg
+- * sweetsample (comma separated, default "SpringBoard,backboardd"; "-" = off)
++ * sweetsample (comma separated, default SWEET_SAMPLE_DEFAULT; "-" = off)
+  * and for each of its threads, the user pc/lr/sp and a frame-pointer
+  * backtrace as "SMP name[pid] tN pc ... lr ... bt ..." (header line with the
+  * shared region slide and the main binary's mach header, to symbolicate
+@@ -24,6 +24,8 @@ extern task_t proc_task(proc_t);
+ extern int hz;
+ extern void sweet_sample_start(void);
+ 
++#define SWEET_SAMPLE_DEFAULT "locationd,coreduetd,vmd,Maps"
++
+ static char sweet_sample_names[128];
+ 
+ static bool
+@@ -65,7 +67,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	static int chan;
+ 	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
+-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
++		strlcpy(sweet_sample_names, SWEET_SAMPLE_DEFAULT, sizeof(sweet_sample_names));
+ 	}
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 4fae671..dc23997 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -24,6 +24,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ #define SP_POPLAR_SID    2u
+ #define SP_PMI8998_USR_SID 3u
+ #define SP_PM8998_SID    1u
++#define SP_PM8998_RTC_SID 0u
+ #define SP_PM8005_SID    5u
+ #define SP_NO_APID       0xffffu
+ 
+@@ -52,6 +53,7 @@ static struct sp_slot_entry sp_slots[] = {
+ 	{ 2u, 0x41u, false, SP_NO_APID, 7u, false, 0, 0 }, /* fg-batt-info@4100 */
+ 	{ 2u, 0x42u, false, SP_NO_APID, 7u, false, 0, 0 }, /* bcl@4200 */
+ 	{ 2u, 0x45u, false, SP_NO_APID, 7u, false, 0, 0 }, /* rradc@4500 */
++	{ 0u, 0x60u, false, SP_NO_APID, 7u, false, 0, 0 }, /* pm8998_rtc@6000 (RTC_RW, read only) */
+ 	{ 1u, 0x38u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pm8998_s13@3800 (vdd-perfcl, Gold FTSMPS426) */
+ 	{ 5u, 0x14u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pm8005_s1@1400 (vdd-gfx, Adreno 540 FTSMPS426) */
+ 	{ 3u, 0xd8u, true,  SP_NO_APID, 7u, false, 0, 0 }, /* pmi8998 wled-ctrl@d800 */
+@@ -231,10 +233,11 @@ sweet_spmi_slot_info(unsigned sid, unsigned periph, uint16_t *apid_out, uint8_t
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Allow PMI8998 SID 2, SID 3 WLED (0xd8/0xd9), PM8998 SID 1 S13 (0x38), and PM8005 SID 5 S1 (0x14). */
++	/* Allow PM8998 SID 0 RTC (0x60), PMI8998 SID 2, SID 3 WLED (0xd8/0xd9), PM8998 SID 1 S13 (0x38), and PM8005 SID 5 S1 (0x14). */
+ 	unsigned periph = (addr >> 8) & 0xffu;
+ 	if (!sp_ready || !out || addr > 0xffffu ||
+ 	    !(sid == SP_POPLAR_SID || (sid == SP_PM8998_SID && periph == 0x38u) ||
++	    (sid == SP_PM8998_RTC_SID && periph == 0x60u) ||
+ 	    (sid == SP_PM8005_SID && periph == 0x14u) ||
+ 	    (sid == SP_PMI8998_USR_SID && (periph == 0xd8u || periph == 0xd9u)))) {
+ 		return -1;
+@@ -272,6 +275,40 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	return -1;
+ }
+ 
++/*
++ * qpnp-rtc: subtype 0x01 at 0x05, enable in bit 7 of 0x46, count at 0x48..0x4b
++ * (LSB first). The bytes are not latched together, so reread the low byte and
++ * start again when it wrapped in between.
++ */
++int
++sweet_spmi_rtc_seconds(uint32_t *out)
++{
++	uint8_t subtype = 0u, ctrl = 0u;
++	uint8_t b[4], again;
++
++	if (!out ||
++	    sweet_spmi_read(SP_PM8998_RTC_SID, 0x6005u, &subtype) || subtype != 0x01u ||
++	    sweet_spmi_read(SP_PM8998_RTC_SID, 0x6046u, &ctrl) || !(ctrl & 0x80u)) {
++		return -1;
++	}
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		for (unsigned i = 0; i < 4; ++i) {
++			if (sweet_spmi_read(SP_PM8998_RTC_SID, 0x6048u + i, &b[i])) {
++				return -1;
++			}
++		}
++		if (sweet_spmi_read(SP_PM8998_RTC_SID, 0x6048u, &again)) {
++			return -1;
++		}
++		if (again >= b[0]) {
++			*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++			    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++			return 0;
++		}
++	}
++	return -1;
++}
++
+ int
+ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val)
+ {
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index cfa189d..6f6c6d7 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -9,6 +9,8 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; PMI8998 SID 2 + PM8998 SID 1 0x38 (S13) + PM8005 SID 5 0x14 (S1 VDD_GFX). */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* PM8998 SID 0 RTC_RW (0x6000): seconds since the counter last started. Read only. */
++int sweet_spmi_rtc_seconds(uint32_t *out);
+ /* Restricted to EE-0-owned PMI8998 SID 2 SMB2 charger blocks (0x10,0x11,0x13,0x16,0x17). */
+ int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
+ /* Atomic 2-byte EXT_WRITEL strictly for EE-0-owned PM8998 SID 1 S13 (0x3840..0x3841, 568..1050 mV, 4 mV step). */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 10c4cff..492aed6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -40,6 +40,8 @@
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+ 
++#include "sweet_spmi.h"
++
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -49,6 +51,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
++static void sweet_clock_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+@@ -763,6 +766,7 @@ sweet_ufs_init(void)
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	sweet_clock_start();    /* reads the record that the log thread rewrites */
+ 	sweet_log_start();
+ 	sweet_sample_start();
+ 	sweet_cpufreq_init();
+@@ -858,6 +862,104 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++/*
++ * Wall clock at boot. The PM8998 RTC only counts seconds and is never set, and
++ * without a time source iOS starts in 1970 until timed has Wi-Fi. The log
++ * header block therefore also holds the last known time and its distance from
++ * the RTC count (offset SWEET_CLOCK_OFF, unused by tools/sweet-log.py).
++ */
++#define SWEET_CLOCK_OFF         64
++#define SWEET_CLOCK_FLOOR       1798070400ll    /* 2026-12-24 00:00:00 UTC */
++#define SWEET_CLOCK_MAX_OFF     (10ll * 365 * 86400)
++
++struct sweet_clock_record {
++	char magic[8];
++	int64_t epoch;          /* calendar time of the last log flush */
++	int64_t rtc_offset;     /* calendar time minus RTC count */
++	uint32_t has_rtc;
++	uint32_t check;
++};
++
++static const char sweet_clock_magic[8] = { 'S', 'W', 'C', 'L', 'O', 'C', 'K', '1' };
++
++static uint32_t
++sweet_clock_check(const struct sweet_clock_record *r)
++{
++	uint64_t v = (uint64_t)r->epoch * 31 + (uint64_t)r->rtc_offset * 7 + r->has_rtc;
++	return (uint32_t)(v ^ (v >> 32)) ^ 0x53574b31u;
++}
++
++/* Latest of the floor, the saved time and RTC count + saved offset. */
++static int64_t
++sweet_clock_pick(const struct sweet_clock_record *r, bool rtc_ok, uint32_t rtc, const char **from)
++{
++	int64_t best = SWEET_CLOCK_FLOOR;
++
++	*from = "floor";
++	if (memcmp(r->magic, sweet_clock_magic, sizeof(r->magic)) != 0 ||
++	    r->check != sweet_clock_check(r)) {
++		return best;
++	}
++	if (r->epoch > best) {
++		best = r->epoch;
++		*from = "saved time";
++	}
++	if (rtc_ok && r->has_rtc) {
++		int64_t now = r->rtc_offset + (int64_t)rtc;
++		if (now >= best && now - best <= SWEET_CLOCK_MAX_OFF) {
++			best = now;
++			*from = "RTC";
++		}
++	}
++	return best;
++}
++
++static void
++sweet_clock_start(void)
++{
++	struct sweet_clock_record r = { .epoch = 0 };
++	const char *from;
++	uint32_t rtc = 0;
++	clock_sec_t secs;
++	clock_usec_t usecs;
++	bool rtc_ok = sweet_spmi_init() == 0 && sweet_spmi_rtc_seconds(&rtc) == 0;
++
++	if (su.nblocks >= 2 * SWEET_LOG_BLOCKS) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		if (ufs_read_blocks(su.first_block + su.nblocks - SWEET_LOG_BLOCKS, 1) == 0) {
++			memcpy(&r, (const char *)(su.dma + DMA_BOUNCE) + SWEET_CLOCK_OFF, sizeof(r));
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++	int64_t to = sweet_clock_pick(&r, rtc_ok, rtc, &from);
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((int64_t)secs < to) {
++		clock_set_calendar_microtime((clock_sec_t)to, 0);
++	}
++	printf("SWEET CLOCK: STAGE10B.8 rtc=%s count=%u was=%lld now=%lld from %s\n",
++	    rtc_ok ? "ok" : "none", rtc, (long long)secs, (long long)to, from);
++}
++
++static void
++sweet_clock_save(void *block)
++{
++	struct sweet_clock_record r = { .epoch = 0 };
++	uint32_t rtc = 0;
++	clock_sec_t secs;
++	clock_usec_t usecs;
++
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((int64_t)secs < SWEET_CLOCK_FLOOR) {
++		return;
++	}
++	memcpy(r.magic, sweet_clock_magic, sizeof(r.magic));
++	r.epoch = (int64_t)secs;
++	r.has_rtc = sweet_spmi_rtc_seconds(&rtc) == 0 ? 1u : 0u;
++	r.rtc_offset = r.has_rtc ? (int64_t)secs - (int64_t)rtc : 0;
++	r.check = sweet_clock_check(&r);
++	memcpy((char *)block + SWEET_CLOCK_OFF, &r, sizeof(r));
++}
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -894,6 +996,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			};
+ 			bzero(bounce, UFS_BLOCK);
+ 			memcpy(bounce, &h, sizeof(h));
++			sweet_clock_save(bounce);
+ 			error = ufs_write_blocks(base, 1);
+ 		}
+ 		if (!error) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 3d71982..c160db1 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5655,6 +5655,8 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 				}
+ 			}
+ 			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
++			/* no room for these in the 599-byte boot line */
++			strlcat(exec_inject_conf, " locationd dasd", sizeof(exec_inject_conf));
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}

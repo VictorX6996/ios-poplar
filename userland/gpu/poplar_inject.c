@@ -5,6 +5,8 @@
  * - containermanagerd: disables persona checks (+[MCMUserIdentityCache personasAreSupported]).
  * - PosterBoard: redirects Metal-only MercuryPoster hero wallpaper to CollectionsPoster
  *   with the device default wallpaper when matching selectors are present.
+ * - locationd: refuses the FairPlay (Mescal) signer that waits on fairplayd for ever.
+ * - dasd: ignores a widget budget date left behind by a boot that ran in 1970.
  * - backboardd: starts libEDR (EDRServerStartService) eagerly, hooks
  *   -[BLControl findBacklight] to retry -[BLControl findDisplays] on BLControl's
  *   _queue until CAWindowServer brings up CADisplay, waits for PoplarGPU (or
@@ -28,6 +30,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1431,6 +1434,114 @@ media_trace(void *unused)
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5LL*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,media_trace);
 }
 
+static void
+console_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* launchd gives daemons no stderr worth reading; the kernel log keeps this. */
+static void
+console_say(const char *fmt, ...)
+{
+	char line[256];
+	va_list ap;
+	int fd;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	syslog(LOG_NOTICE, "%s", line);
+	fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)write(fd, line, strlen(line));
+		close(fd);
+	}
+}
+
+static Method
+checked_method(const char *cls, const char *sel, const char *types)
+{
+	Class c = objc_getClass(cls);
+	Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName(sel)) : NULL;
+	const char *have = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (have == NULL || strcmp(have, types) != 0) {
+		console_say("poplar-inject: [10B.8] -[%s %s] types=%s, left alone\n", cls, sel,
+		    have != NULL ? have : "missing");
+		return NULL;
+	}
+	return m;
+}
+
+/*
+ * -[CLMescalSigner initInSilo:] sets up FairPlay SAP with fairplayd, which never
+ * answers on this phone, and locationd then answers nobody: Maps waits for its
+ * authorization status on the main thread. Without a signer locationd goes on and
+ * sends its data unsigned. Idea from frxncyyy/ios-denniz (MIT) via HakiOS.
+ */
+static id
+mescal_init_in_silo(id self, SEL sel, id silo)
+{
+	static int told;
+
+	(void)sel;
+	(void)silo;
+	if (!told) {
+		told = 1;
+		console_say("poplar-inject: [10B.8] locationd Mescal signer refused\n");
+	}
+	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+	return nil;
+}
+
+static void
+locationd_fixes(void)
+{
+	Method m = checked_method("CLMescalSigner", "initInSilo:", "@24@0:8@16");
+
+	if (m != NULL) {
+		method_setImplementation(m, (IMP)mescal_init_in_silo);
+		console_say("poplar-inject: [10B.8] locationd starts without fairplayd\n");
+	}
+}
+
+/*
+ * dasd walks its widget budgets from the stored date to now in 15 minute slots
+ * and asks coreduetd as it goes. A date from a boot that started in 1970 is about
+ * two million slots. With no date it takes one slot and stores the present, so
+ * report a date more than 30 days old as none. The file itself is not touched.
+ */
+#define DASD_MAX_AGE    (30.0 * 86400.0)
+
+static id (*original_last_modulation)(id, SEL);
+
+static id
+dasd_last_modulation(id self, SEL sel)
+{
+	id date = original_last_modulation(self, sel);
+	double age;
+
+	if (date == nil) {
+		return nil;
+	}
+	age = -((double (*)(id, SEL))objc_msgSend)(date, sel_registerName("timeIntervalSinceNow"));
+	if (age <= DASD_MAX_AGE) {
+		return date;
+	}
+	console_say("poplar-inject: [10B.8] dasd budget date %.0f days old ignored\n", age / 86400.0);
+	return nil;
+}
+
+static void
+dasd_fixes(void)
+{
+	Method m = checked_method("_DASDefaultsBudgetPersistence", "lastModulationDate", "@16@0:8");
+
+	if (m != NULL) {
+		original_last_modulation = (id (*)(id, SEL))method_getImplementation(m);
+		method_setImplementation(m, (IMP)dasd_last_modulation);
+		console_say("poplar-inject: [10B.8] dasd budget date check armed\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1446,6 +1557,14 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "locationd") == 0) {
+		locationd_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "dasd") == 0) {
+		dasd_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "PosterBoard") == 0) {

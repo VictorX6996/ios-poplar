@@ -78,6 +78,7 @@ jobs:
           grep -qx 'poplar/lib/PoplarMetal.bundle/PoplarMetal' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarMetal.bundle/Info.plist' userland/.dist/tar-list.txt
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'EDRServerStartService'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q '10B.8. locationd starts without fairplayd'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'findBacklight'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'findDisplays'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'useSyncBrightnessTransactionForDisplay:'

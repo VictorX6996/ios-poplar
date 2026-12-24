@@ -1,0 +1,267 @@
+poplar Stage 10C.4: log whether a display layer's buffer is written or only read again before
+its copy is made, menus apart from the map, and when a menu is missing from its own buffer.
+Time memory with the CPU's clock held up and logged.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -45,6 +45,8 @@
+ 	uint32_t                  wrapDelta;    /* wrapped client memory: offset in first page */
+ 	bool                      wrapped;      /* memory is a prepared range of a task */
+ 	uint32_t                  drawn;        /* PoplarGPU: last submission that writes to this surface */
++	uint32_t                  wrote;        /* ... and the last whose sender says its commands write it */
++	uint32_t                  read;         /* ... or only read it (POPLAR_SUBMIT_BO_ONLY_READ) */
+ 	uint32_t                  flushed;      /* PoplarGPU: last drawn fence already cache-invalidated for CPU read */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE
+@@ -54,6 +56,8 @@
+ 		wrapDelta = 0;
+ 		wrapped = false;
+ 		drawn = 0;
++		wrote = 0;
++		read = 0;
+ 		flushed = 0;
+ 		return OSObject::init();
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,7 @@
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_cpufreq_frame_boost(void);        /* bsd/dev/sweet_cpufreq.c */
+ bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
++int poplar_gpu_sender(uint32_t fence, char name[20]);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -1132,6 +1133,63 @@
+ 	}
+ }
+ 
++/*
++ * Whether a layer's buffer was given to the GPU again between its swap and the end of its copy
++ * into the frame, and to be written or only read: counted for layer 0 (the map) and for those
++ * over it (the menus) apart, as written again is what would show a menu half drawn.
++ */
++static void
++sweet_say_reuse(uint32_t swap, uint32_t layer, const SweetSurface *s, uint32_t fence, const char *when)
++{
++	static struct { uint32_t copies, writes, reads; } seen[2];
++	auto &c = seen[layer != 0u];
++	uint32_t wrote = s->wrote, read = s->read;
++	bool written = fence != 0u && (int32_t)(wrote - fence) > 0;
++	char name[20];
++
++	c.copies++;
++	c.reads += fence != 0u && (int32_t)(read - fence) > 0;
++	if (written && (++c.writes <= 24u || c.writes % 120u == 0u)) {
++		int pid = poplar_gpu_sender(wrote, name);
++		IOLog("SWEET FB: [10C.4] %s swap=%u layer=%u id=%u fence=%u WRITTEN AGAIN %s its copy: %u by %s[%d] count=%u\n",
++		    layer != 0u ? "menu" : "map", swap, layer, s->id, fence, when, wrote, name, pid, c.writes);
++	}
++	if (c.copies % 600u == 0u) {
++		IOLog("SWEET FB: [10C.4] %s looks=%u written_again=%u read_again=%u\n",
++		    layer != 0u ? "menu" : "map", c.copies, c.writes, c.reads);
++	}
++}
++
++/*
++ * What of a menu layer's top and bottom is there: the mean alpha of 9 points across each, in
++ * percent. Said when it changes by a third or more from the frame before, as a menu that goes for
++ * a frame was then missing from its finished buffer and not from the copy.
++ */
++static void
++sweet_say_menu(uint32_t swap, uint32_t layer, const SweetSurface *s, const uint8_t *pixels, uint32_t fence)
++{
++	static uint32_t last[2], changes;
++	uint32_t now[2] = { 0, 0 };
++
++	for (uint32_t end = 0; end < 2u; end++) {
++		const uint8_t *row = pixels + (uint64_t)(s->height * (end ? 93u : 4u) / 100u) * s->bytesPerRow;
++		for (uint32_t i = 1; i <= 9u; i++) {
++			now[end] += row[(uint64_t)(s->width * i / 10u) * 4u + 3u];
++		}
++		now[end] = now[end] * 100u / (9u * 255u);
++	}
++	uint32_t top = now[0] > last[0] ? now[0] - last[0] : last[0] - now[0];
++	uint32_t bottom = now[1] > last[1] ? now[1] - last[1] : last[1] - now[1];
++	if ((top >= 33u || bottom >= 33u) && (++changes <= 48u || changes % 60u == 0u)) {
++		char name[20];
++		int pid = poplar_gpu_sender(s->wrote, name);
++		IOLog("SWEET FB: [10C.4] menu swap=%u layer=%u id=%u fence=%u alpha top=%u->%u%% bottom=%u->%u%% wrote=%u by %s[%d] count=%u\n",
++		    swap, layer, s->id, fence, last[0], now[0], last[1], now[1], s->wrote, name, pid, changes);
++	}
++	last[0] = now[0];
++	last[1] = now[1];
++}
++
+ bool
+ AppleCLCD::composeFrame(const uint8_t *rec, uintptr_t dstBase, bool direct, FrameTiming &t)
+ {
+@@ -1206,14 +1264,16 @@
+ 			s->release();
+ 			return false;
+ 		}
+-		static uint32_t again;
+-		uint32_t latest = s->drawn;
+-		if (latest != fence && (++again <= 24u || again % 240u == 0u)) {
+-			IOLog("SWEET FB: [10C.3] swap=%u layer=%u id=%u fence=%u, submitted again before the copy: %u count=%u\n",
+-			    get32(rec, 0x50), layer, id, fence, latest, again);
++		if (layered) {
++			sweet_say_reuse(get32(rec, 0x50), layer, s, fence, "before");
+ 		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++		if (layered && layer != 0u && src != 0 && bpe == 4u && s->elementWidth == 1u && s->elementHeight == 1u &&
++		    s->width >= 1000u && s->height >= 1000u && (uint64_t)s->bytesPerRow >= 4u * (uint64_t)s->width &&
++		    s->memory != NULL && (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
++			sweet_say_menu(get32(rec, 0x50), layer, s, (const uint8_t *)(src + s->offset), fence);
++		}
+ 		if (w <= 0 || h <= 0) {
+ 			w = (int32_t)s->width;
+ 			h = (int32_t)s->height;
+@@ -1296,6 +1356,9 @@
+ 				}
+ 				t.scale += mach_absolute_time() - before;
+ 				drew = true;
++				if (layered) {
++					sweet_say_reuse(get32(rec, 0x50), layer, s, fence, "during");
++				}
+ 			}
+ 			s->release();
+ 			continue;
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -25,6 +25,7 @@
+ #include <sys/systm.h>
+ 
+ bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
++int poplar_gpu_sender(uint32_t fence, char name[20]);
+ 
+ extern "C" {
+ bool poplar_gpu_ready(void);
+@@ -148,6 +149,7 @@
+ #define MSM_PREP_NOSYNC                 0x04u
+ #define MSM_SUBMIT_BO_READ              0x0001u
+ #define MSM_SUBMIT_BO_WRITE             0x0002u
++#define POPLAR_SUBMIT_BO_ONLY_READ      0x10000000u     /* the GL library's (msm_ringbuffer_sp.c): not written after all */
+ #define MSM_SUBMIT_CMD_BUF              1u
+ #define MSM_SUBMIT_CMD_IB_TARGET_BUF    2u
+ #define MSM_SUBMIT_CMD_CTX_RESTORE_BUF  3u
+@@ -426,6 +428,25 @@
+ 		}
+ 	}
+ 	return done;
++}
++
++/* Whose submission a fence is, for the log: its process ID, or 0 once 64 later ones have come. */
++int
++poplar_gpu_sender(uint32_t fence, char name[20])
++{
++	int pid = 0;
++
++	name[0] = '\0';
++	if (gGPULock != NULL) {
++		IOLockLock(gGPULock);
++		const SubmitTrace &entry = gSubmitTrace[fence % 64u];
++		if (fence != 0u && entry.fence == fence) {
++			pid = entry.pid;
++			strlcpy(name, entry.name, 20);
++		}
++		IOLockUnlock(gGPULock);
++	}
++	return pid;
+ }
+ 
+ static uint64_t
+@@ -1247,6 +1268,11 @@
+ 			b->fence = request->fence;
+ 			if (b->surface != NULL && ((bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0u || bos[i].flags == 0u)) {
+ 				b->surface->drawn = request->fence;
++				if ((bos[i].flags & POPLAR_SUBMIT_BO_ONLY_READ) != 0u) {
++					b->surface->read = request->fence;
++				} else {
++					b->surface->wrote = request->fence;
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -58,6 +58,8 @@
+ void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
+ bool poplar_rpm_ddr(uint32_t khz);
++void sweet_cpufreq_frame_boost(void);
++uint32_t sweet_cpufreq_measured_mhz(void);
+ 
+ void poplar_adreno_init(void);
+ bool poplar_gpu_ready(void);
+@@ -1320,7 +1322,8 @@
+ }
+ 
+ /* How fast memory is to this CPU: a copy too big for its caches, and loads that each need the
+- * one before. The best of four, as the thread may be moved or its clock be raised meanwhile. */
++ * one before. The best of four, with the CPU's clock measured around them: it is asked to be
++ * kept up, as at its lowest it is the CPU and not the memory that is timed. */
+ static void
+ ddr_time(const char *when)
+ {
+@@ -1335,17 +1338,25 @@
+ 	}
+ 	uint8_t *p = (uint8_t *)md->getBytesNoCopy();
+ 	bzero(p, 2u * half);
++	for (unsigned n = 0; n < 6u; n++) {
++		sweet_cpufreq_frame_boost();
++		IOSleep(20);
++	}
++	uint32_t mhz[3] = { sweet_cpufreq_measured_mhz(), 0u, 0u };
+ 	for (unsigned n = 0; n < 4u; n++) {
++		sweet_cpufreq_frame_boost();
+ 		uint64_t start = mach_absolute_time();
+ 		memcpy(p + half, p, half);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+ 		copy = ns < copy ? ns : copy;
+ 	}
++	mhz[1] = sweet_cpufreq_measured_mhz();
+ 	/* every line once, in an order no prefetcher follows (a full-period congruence) */
+ 	for (uint32_t i = 0; i < lines; i++) {
+ 		*(volatile uint32_t *)(p + 64u * (uint64_t)i) = (i * 100005u + 12345u) % lines;
+ 	}
+ 	for (unsigned n = 0; n < 4u; n++) {
++		sweet_cpufreq_frame_boost();
+ 		uint64_t start = mach_absolute_time();
+ 		for (uint32_t i = 0; i < steps; i++) {
+ 			at = *(volatile uint32_t *)(p + 64u * (uint64_t)at);
+@@ -1353,8 +1364,9 @@
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+ 		load = ns < load ? ns : load;
+ 	}
+-	IOLog("SWEET GPU: [10C.3] memory %s: copy %llu MB/s, load %llu ns\n", when,
+-	    copy != 0u ? (uint64_t)half * 1000ULL / copy : 0ULL, load / steps);
++	mhz[2] = sweet_cpufreq_measured_mhz();
++	IOLog("SWEET GPU: [10C.4] memory %s: copy %llu MB/s, load %llu ns, CPU %u, %u, %u MHz\n", when,
++	    copy != 0u ? (uint64_t)half * 1000ULL / copy : 0ULL, load / steps, mhz[0], mhz[1], mhz[2]);
+ 	md->release();
+ }
+ 
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -642,6 +642,14 @@
+ 
+ void sweet_cpufreq_touch_boost(void);
+ void sweet_cpufreq_frame_boost(void);
++uint32_t sweet_cpufreq_measured_mhz(void);
++
++/* The clock of the CPU this runs on, timed now and not as last set. */
++uint32_t
++sweet_cpufreq_measured_mhz(void)
++{
++	return cpufreq_measure_mhz(NULL, NULL);
++}
+ 
+ void
+ sweet_cpufreq_touch_boost(void)

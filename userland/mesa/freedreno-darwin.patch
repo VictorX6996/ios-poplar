@@ -426,3 +426,73 @@
     /* We use a null software winsys since we always just render to ordinary
      * driver resources.
      */
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -212,6 +212,13 @@
+    int32_t refcnt;
+    uint32_t reloc_flags; /* flags like FD_RELOC_DUMP to use for relocs to this BO */
+    uint32_t alloc_flags; /* flags that control allocation/mapping, ie. FD_BO_x */
++#ifdef __APPLE__
++   /* (poplar) the submit not yet given to the kernel whose commands write this, and whether the
++    * submission now being made does: every bo is submitted as written, and the display would like
++    * to tell the ones that are only read (POPLAR_SUBMIT_BO_ONLY_READ) */
++   const void *written_by;
++   bool written;
++#endif
+    uint64_t iova;
+    void *map;
+    const struct fd_bo_funcs *funcs;
+--- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
++++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+@@ -16,6 +16,10 @@
+ #include "freedreno_rd_output.h"
+ #include "msm_priv.h"
+ 
++#ifdef __APPLE__
++#define POPLAR_SUBMIT_BO_ONLY_READ 0x10000000   /* PoplarGPU.cpp has it too */
++#endif
++
+ static int
+ flush_submit_list(struct list_head *submit_list)
+ {
+@@ -51,6 +55,16 @@
+       struct fd_ringbuffer_sp *deferred_primary =
+          to_fd_ringbuffer_sp(submit->primary);
+ 
++#ifdef __APPLE__
++      struct fd_submit_sp *given = to_fd_submit_sp(submit);
++      for (unsigned i = 0; i < given->nr_bos; i++) {
++         if (given->bos[i]->written_by == submit) {
++            given->bos[i]->written_by = NULL;
++            given->bos[i]->written = true;
++         }
++      }
++#endif
++
+       for (unsigned i = 0; i < deferred_primary->u.nr_cmds; i++) {
+          struct fd_bo *ring_bo = deferred_primary->u.cmds[i].ring_bo;
+          cmds[cmd_idx].type = MSM_SUBMIT_CMD_BUF;
+@@ -120,6 +134,11 @@
+       submit_bos[i].flags = fd_submit->bos[i]->reloc_flags;
+       submit_bos[i].handle = fd_submit->bos[i]->handle;
+       submit_bos[i].presumed = 0;
++#ifdef __APPLE__
++      if (!fd_submit->bos[i]->written)
++         submit_bos[i].flags |= POPLAR_SUBMIT_BO_ONLY_READ;
++      fd_submit->bos[i]->written = false;
++#endif
+    }
+ 
+    req.bos = VOID2U64(submit_bos);
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -507,6 +507,9 @@
+     * invalidate (which may have left the write_batch state in place).
+     */
+    rsc->valid = true;
++#ifdef __APPLE__
++   rsc->bo->written_by = batch->submit;
++#endif
+ 
+    if (track->write_batch == batch)
+       return;

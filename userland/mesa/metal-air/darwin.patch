@@ -760,3 +760,220 @@ diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softp
                           sdata, 0,
                           data_ptr, stride,
                           s_coord, t_coord, 1, 1);
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -24,6 +24,143 @@
+ #include "fd5_program.h"
+ #include "fd5_zsa.h"
+ 
++#ifdef __APPLE__
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++/*
++ * (poplar) Where the time of Maps' large passes goes: the GPU writes its always-on clock (19.2 MHz)
++ * at the start, after the binning pass, and for each tile once its old contents are loaded, its draws
++ * are done and it is stored. Read when a later pass begins, so nothing waits for it.
++ * Slots: 0 the start, 1 binned, 2+3t loaded, 3+3t drawn, 4+3t stored, and the last the end.
++ */
++#define PASS_SLOTS 1024
++struct pass_times {
++   struct fd_bo *bo;
++   volatile uint64_t *at;
++   unsigned slots, tiles;       /* slots: 0 for a record that is free */
++   char what[200];
++};
++static struct pass_times pass_times[4];
++static struct pass_times *pass_now;    /* the one the pass being emitted fills in */
++static struct fd_context *pass_ctx;    /* one context's only, as its gmem_lock keeps this */
++static unsigned pass_tile;
++
++static void
++pass_stamp(struct fd_batch *batch, unsigned slot)
++{
++   struct fd_ringbuffer *ring = batch->gmem;
++
++   if (!pass_now || batch->ctx != pass_ctx)
++      return;
++   OUT_PKT7(ring, CP_EVENT_WRITE, 4);
++   OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(RB_DONE_TS) | CP_EVENT_WRITE_0_TIMESTAMP);
++   OUT_RELOC(ring, pass_now->bo, slot * 8, 0, 0);
++   OUT_RING(ring, 0x00000000);
++   fd_reset_wfi(batch);
++}
++
++static void
++pass_say(struct pass_times *p)
++{
++   static unsigned count, slow;
++   uint64_t load = 0, draw = 0, store = 0, worst = 0;
++   uint64_t start = p->at[0], total = p->at[p->slots - 1] - start;
++   uint64_t bin = p->tiles ? p->at[1] - start : 0;
++
++   for (unsigned t = 0; t < p->tiles; t++) {
++      uint64_t from = p->at[t ? 1 + 3 * t : 1], loaded = p->at[2 + 3 * t];
++      uint64_t drawn = p->at[3 + 3 * t], stored = p->at[4 + 3 * t];
++
++      load += loaded - from;
++      draw += drawn - loaded;
++      store += stored - drawn;
++      worst = MAX2(worst, drawn - loaded);
++   }
++   count++;
++#define US(ticks) ((unsigned long long)((ticks) * 10 / 192))
++   if (count > 24 && count % 64 && (US(total) < 250000 || (++slow > 32 && slow % 32)))
++      return;
++
++   char line[480];
++   int n = snprintf(line, sizeof(line),
++                    "Stage 10C.4 pass n=%u %s us: total=%llu bin=%llu load=%llu draw=%llu store=%llu "
++                    "worst_tile=%llu\n", count, p->what, US(total), US(bin), US(load), US(draw),
++                    US(store), US(worst));
++#undef US
++   int fd = open("/dev/console", O_WRONLY);
++   if (fd >= 0) {
++      write(fd, line, MIN2(n, (int)sizeof(line) - 1));
++      close(fd);
++   }
++}
++
++/* `tiles` is 0 for a pass drawn straight to memory */
++static void
++pass_begin(struct fd_batch *batch, unsigned tiles, bool binned)
++{
++   static int maps = -1;
++   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   const struct fd_gmem_stateobj *gmem = batch->gmem_state;
++
++   if (maps < 0)
++      maps = !strcmp(getprogname(), "Maps");
++   if (!maps || (pass_ctx && pass_ctx != batch->ctx))
++      return;
++   pass_ctx = batch->ctx;
++   pass_now = NULL;
++   pass_tile = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(pass_times); i++) {
++      struct pass_times *p = &pass_times[i];
++
++      if (p->slots && p->at[p->slots - 1]) {
++         pass_say(p);
++         p->slots = 0;
++      }
++      if (!p->slots)
++         pass_now = p;
++   }
++   if (batch->nondraw || pfb->width < 1000 || 3 + 3 * tiles > PASS_SLOTS)
++      pass_now = NULL;
++   if (!pass_now)
++      return;
++   if (!pass_now->bo) {
++      pass_now->bo = fd_bo_new(batch->ctx->dev, PASS_SLOTS * 8, FD_BO_CACHED_COHERENT, "pass_times");
++      pass_now->at = pass_now->bo ? fd_bo_map(pass_now->bo) : NULL;
++   }
++   if (!pass_now->at) {
++      pass_now = NULL;
++      return;
++   }
++   pass_now->tiles = tiles;
++   pass_now->slots = tiles ? 3 + 3 * tiles : 2;
++   for (unsigned i = 0; i < pass_now->slots; i++)
++      pass_now->at[i] = 0;
++   snprintf(pass_now->what, sizeof(pass_now->what),
++            "%ux%u samples=%u colors=%u format=%u draws=%u vertices=%u tiles=%ux%u of %ux%u binned=%d "
++            "cleared=%x restore=%x resolve=%x", pfb->width, pfb->height, pfb->samples, pfb->nr_cbufs,
++            pfb->nr_cbufs ? pfb->cbufs[0].format : 0, batch->num_draws, batch->num_vertices, tiles ? gmem->nbins_x : 0,
++            tiles ? gmem->nbins_y : 0, tiles ? gmem->bin_w : 0, tiles ? gmem->bin_h : 0, binned,
++            batch->cleared, batch->restore, batch->resolve);
++   pass_stamp(batch, 0);
++}
++
++static void
++pass_end(struct fd_batch *batch)
++{
++   if (!pass_now || batch->ctx != pass_ctx)
++      return;
++   pass_stamp(batch, pass_now->slots - 1);
++   pass_now = NULL;
++}
++#else
++#define pass_begin(batch, tiles, binned) do { } while (0)
++#define pass_stamp(batch, slot) do { } while (0)
++#define pass_end(batch) do { } while (0)
++#endif
++
+ static void
+ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+          struct pipe_surface *bufs, const struct fd_gmem_stateobj *gmem)
+@@ -381,6 +518,7 @@
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+ 
+    fd5_emit_restore(batch, ring);
++   pass_begin(batch, batch->gmem_state->nbins_x * batch->gmem_state->nbins_y, use_hw_binning(batch));
+ 
+    if (batch->prologue)
+       fd5_emit_ib(ring, batch->prologue);
+@@ -427,6 +565,7 @@
+    }
+ 
+    fd5_set_render_mode(batch->ctx, ring, GMEM);
++   pass_stamp(batch, 1);
+ 
+    /* XXX If we're in gmem mode but not doing HW binning, then after the first
+     * tile we should disable stream output (fd6_gmem.c doesn't do that either).
+@@ -602,6 +741,9 @@
+    emit_zs(ring, &pfb->zsbuf, gmem);
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, gmem);
+    emit_msaa(ring, pfb->samples);
++#ifdef __APPLE__
++   pass_stamp(batch, 2 + 3 * pass_tile);
++#endif
+ }
+ 
+ /*
+@@ -661,6 +803,9 @@
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+ 
++#ifdef __APPLE__
++   pass_stamp(batch, 3 + 3 * pass_tile);
++#endif
+    if (batch->resolve & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) {
+       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
+ 
+@@ -681,6 +826,9 @@
+                             BLIT_MRT0 + i);
+       }
+    }
++#ifdef __APPLE__
++   pass_stamp(batch, 4 + 3 * pass_tile++);
++#endif
+ }
+ 
+ static void
+@@ -695,6 +843,7 @@
+ 
+    fd5_cache_flush(batch, ring);
+    fd5_set_render_mode(batch->ctx, ring, BYPASS);
++   pass_end(batch);
+ }
+ 
+ static void
+@@ -704,6 +853,7 @@
+    struct fd_ringbuffer *ring = batch->gmem;
+ 
+    fd5_emit_restore(batch, ring);
++   pass_begin(batch, 0, false);
+ 
+    fd5_emit_lrz_flush(batch, ring);
+ 
+@@ -776,6 +926,7 @@
+ 
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++   pass_end(batch);
+ }
+ 
+ void

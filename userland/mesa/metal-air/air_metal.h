@@ -686,6 +686,18 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings 
 
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
+
+/*
+ * The same without the waiting: rwa_submit gives everything asked for so far to the GPU and returns its fence
+ * (NULL: there was nothing), rwa_submit_wait waits for one and rwa_submit_drop gives it up. Of all this library's
+ * calls only rwa_submit_wait may be made while another thread is in it.
+ */
+void *rwa_submit(struct rwa_device *device);
+int rwa_submit_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
+void rwa_submit_drop(struct rwa_device *device, void *fence);
+/* Wait if the GPU was told to write this buffer: for a caller about to read it through rwa_buffer_map. */
+void rwa_buffer_settle(struct rwa_buffer *buffer);
+
 /* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
 void rwa_draw_wait(int wait);
 

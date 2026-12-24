@@ -77,7 +77,7 @@ LIB="${OUT}/poplar/lib/libpoplar-metal-air.dylib"
 install_name_tool -id /poplar/lib/libpoplar-metal-air.dylib "${LIB}"
 codesign -f -s - "${LIB}"
 nm -gU "${LIB}" > "${WORK}/metal-symbols.txt"
-for symbol in rwa_device_open rwa_render_create rwa_render_draw rwa_texture_from_surface rwa_dispatch; do
+for symbol in rwa_device_open rwa_render_create rwa_render_draw rwa_texture_from_surface rwa_dispatch rwa_submit rwa_submit_wait rwa_submit_drop rwa_buffer_settle; do
 	grep -q " _${symbol}$" "${WORK}/metal-symbols.txt"
 done
 python3 "${USERLAND_DIR}/verify_macho_armv80.py" --expect-id "${LIB}=/poplar/lib/libpoplar-metal-air.dylib" "${LIB}"

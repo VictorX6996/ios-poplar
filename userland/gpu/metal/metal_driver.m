@@ -779,6 +779,11 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	/* the same without the waiting; submit_wait alone is called without rw_pipe_lock */
+	void *(*submit)(struct rwa_device *);
+	int (*submit_wait)(struct rwa_device *, void *, char *, size_t);
+	void (*submit_drop)(struct rwa_device *, void *);
+	void (*buffer_settle)(struct rwa_buffer *);
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
@@ -856,6 +861,10 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_create = dlsym(mesa.handle, "rwa_depth_stencil_create");
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
+	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
+	*(void **)&mesa.submit_wait = dlsym(mesa.handle, "rwa_submit_wait");
+	*(void **)&mesa.submit_drop = dlsym(mesa.handle, "rwa_submit_drop");
+	*(void **)&mesa.buffer_settle = dlsym(mesa.handle, "rwa_buffer_settle");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
@@ -884,6 +893,73 @@ mesa_available(void)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * COMMAND BUFFERS THE GPU HAS NOT FINISHED. -commit gives the work to the GPU and returns; what
+ * waits for the fence is rw_completion, one serial queue for the process because the GPU has one
+ * ring. What frees a finished buffer is another, as freeing takes rw_pipe_lock, which a long commit
+ * holds. No more than rw_ahead_limit buffers may be unfinished at a time: an application that
+ * draws faster than the GPU would otherwise reuse its drawables ever further ahead of the display.
+ * Boot-arg metal_ahead=N, 0 for a -commit that waits as it did before Stage 10C.4.
+ */
+static pthread_mutex_t rw_state_lock = PTHREAD_MUTEX_INITIALIZER;   /* a command buffer's _status, handlers and signals */
+static pthread_cond_t rw_state_changed = PTHREAD_COND_INITIALIZER;
+static dispatch_queue_t rw_completion, rw_handlers, rw_reaper;
+static dispatch_semaphore_t rw_ahead;
+static unsigned rw_ahead_limit;
+static unsigned rw_unfinished;
+
+static void
+rw_ahead_init(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		rw_ahead_limit = 3;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_ahead=")) != NULL) {
+			rw_ahead_limit = (unsigned)MIN(strtoul(at + 12, NULL, 10), 32ul);
+		}
+		if (mesa.submit == NULL || mesa.submit_wait == NULL || mesa.submit_drop == NULL || mesa.draw_wait == NULL) {
+			rw_ahead_limit = 0;
+		}
+		rw_ahead = dispatch_semaphore_create(MAX(rw_ahead_limit, 1u));
+		rw_completion = dispatch_queue_create("poplar.metal.completion", DISPATCH_QUEUE_SERIAL);
+		rw_handlers = dispatch_queue_create("poplar.metal.handlers", DISPATCH_QUEUE_SERIAL);
+		rw_reaper = dispatch_queue_create("poplar.metal.reaper", DISPATCH_QUEUE_SERIAL);
+		rw_print("Stage 10C.4 a commit does not wait; up to %u command buffers unfinished\n", rw_ahead_limit);
+	});
+}
+
+static BOOL
+rw_all_finished(void)
+{
+	return __atomic_load_n(&rw_unfinished, __ATOMIC_ACQUIRE) == 0;
+}
+
+static void
+rw_wait_all(struct rwa_device *device)
+{
+	char why[512];
+
+	if (!rw_all_finished() && mesa.finish != NULL) {
+		(void)MESA(finish, device, why, sizeof(why));
+	}
+}
+
+static unsigned
+rw_ms_since(uint64_t then)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (unsigned)((mach_absolute_time() - then) * tb.numer / tb.denom / 1000000ull);
 }
 
 /*
@@ -3822,11 +3898,8 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
  * own Mesa allocation), there are no heaps and -makeAliasable does nothing, so "does this
  * overlap that" is NO for every pair, for certain.
  *
- * Completion: this driver's -commit runs the recorded work and -waitUntilCompleted fences
- * it, and nothing hands a resource back to a caller before the submission it was part of
- * has been made. There is no per-resource completion to wait for, so YES and a return are
- * the honest pair -- and if a second ring ever appears, these two are where it has to be
- * answered again.
+ * Completion: which command buffers use a resource is not kept, so it is complete when no
+ * command buffer of this process is unfinished, and waiting for it waits for all of them.
  */
 - (BOOL)doesAliasResource:(id)resource { (void)resource; return NO; }
 - (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count
@@ -3839,8 +3912,8 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	(void)resources; (void)count;
 	return NO;
 }
-- (BOOL)isComplete        { return YES; }
-- (void)waitUntilComplete { }
+- (BOOL)isComplete        { return rw_all_finished(); }
+- (void)waitUntilComplete { rw_wait_all([_owner mesaDevice]); }
 - (BOOL)isPurgeable       { return NO; }
 /* Protected (DRM) memory is a kernel capability this port does not have; zero is "none of
  * the protection options", which is what this memory has. */
@@ -4392,8 +4465,8 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 - (NSUInteger)tailSizeInBytes    { return 0; }
 - (BOOL)isShareable              { return NO; }
 - (BOOL)isDrawable               { return NO; }
-- (BOOL)isComplete               { return YES; }
-- (void)waitUntilComplete        { }
+- (BOOL)isComplete               { return rw_all_finished(); }
+- (void)waitUntilComplete        { rw_wait_all([_owner mesaDevice]); }
 - (BOOL)isPurgeable              { return NO; }
 - (NSUInteger)protectionOptions  { return 0; }
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
@@ -4928,11 +5001,9 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
  * It is not a test bug: an application makes a command buffer per frame, so this driver
  * would hang anything that drew for a couple of seconds.
  *
- * The debt is paid at -commit, and that is a choice with a reason. Metal holds the slot
- * until the buffer completes; here -commit IS the completion -- the recorded work runs
- * inside it and -waitUntilCompleted only fences -- so holding it any longer would throttle
- * an application for a wait this driver does not have. A buffer that is never committed
- * pays at -dealloc instead, which is the case Apple's flag exists for.
+ * The debt is paid when the GPU has finished the buffer (-hakiosComplete), as Metal does. A
+ * buffer that is never committed pays at -dealloc instead, which is the case Apple's flag
+ * exists for.
  *
  * Both are done through the runtime by ivar NAME, and a name that is not there is said out
  * loud rather than worked around: on a Darwin whose Metal keeps this differently, the right
@@ -5031,8 +5102,8 @@ hakios_clear_semaphore_debt(id commandBuffer)
 	 * also how many this process could ever make. */
 	rw_print("this queue takes %lu command buffers at a time "
 	         "(maxCommandBufferCount), and each one waits on the queue's semaphore in "
-	         "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back at "
-	         "-commit%s\n", (unsigned long)[self maxCommandBufferCount],
+	         "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back when "
+	         "the buffer is finished%s\n", (unsigned long)[self maxCommandBufferCount],
 	         hakios_queue_semaphore(self) != nil ? "" :
 	         ", EXCEPT that the semaphore was not found and it cannot");
 	return self;
@@ -5047,16 +5118,20 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 - (void)hakiosTookSlot
 {
-	_outstanding++;
-	_made++;
+	@synchronized (self) {
+		_outstanding++;
+		_made++;
+	}
 }
 
 - (void)hakiosReturnedSlot
 {
-	if (_outstanding > 0) {
-		_outstanding--;
+	@synchronized (self) {
+		if (_outstanding > 0) {
+			_outstanding--;
+		}
+		_returned++;
 	}
-	_returned++;
 }
 
 - (id)commandBuffer
@@ -5251,6 +5326,11 @@ enum {
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
+	void *_fence;                   /* of the submission, from -commit until -dealloc; NULL when it was waited for */
+	BOOL _ahead;                    /* it holds one of the rw_ahead places */
+	uint64_t _submittedAt;
+	unsigned _draws, _aheadMS, _commitMS;
+	BOOL _delivered;                /* the completed handlers have gone out: a later one goes at once */
 }
 
 /*
@@ -5332,8 +5412,7 @@ enum {
 }
 
 /*
- * Give the queue's slot back, exactly once. Called at the end of -commit, where this
- * driver's work is already done, and at -dealloc for a buffer that was never committed --
+ * Give the queue's slot back, exactly once. Called when the buffer is finished, and at -dealloc for a buffer that was never committed --
  * which is the case Apple's _needsCommandBufferSemaphoreSignal exists for and the one that
  * would otherwise lose a slot for the life of the process.
  */
@@ -5356,6 +5435,9 @@ enum {
 - (void)dealloc
 {
 	[self hakiosReturnSlot];
+	if (_fence != NULL) {
+		MESA_VOID(submit_drop, [[_queue device] mesaDevice], _fence);
+	}
 	[_work release];
 	[_error release];
 	[_scheduled release];
@@ -5496,7 +5578,7 @@ rw_test_half(HakiosMetalWork *w, struct rwa_device *device)
 	int rc = MESA(half_test, device, out, sizeof(out));
 
 	for (char *next = out, *line; (line = strsep(&next, "\n")) != NULL;) {
-		rw_print("Stage 10C.3 half test rc=%d %s\n", rc, line);
+		rw_print("Stage 10C.4 half test rc=%d %s\n", rc, line);
 	}
 }
 
@@ -5562,6 +5644,17 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	char why[512] = { 0 };
 	uint64_t t_wait = mach_absolute_time();
 
+	rw_ahead_init();
+	pthread_mutex_lock(&rw_state_lock);
+	_status = RW_CB_COMMITTED;
+	pthread_mutex_unlock(&rw_state_lock);
+	if (rw_ahead_limit != 0 && [_work count] != 0) {
+		dispatch_semaphore_wait(rw_ahead, DISPATCH_TIME_FOREVER);   /* (every fence wait ends, so this does) */
+		_ahead = YES;
+	}
+	_aheadMS = rw_ms_since(t_wait);
+	__atomic_add_fetch(&rw_unfinished, 1, __ATOMIC_ACQ_REL);
+	NSUInteger status = RW_CB_SCHEDULED;
 	rw_pipe_enter();
 	rw_commit_epoch++;
 	/* the time from here on, and how long the lock kept this buffer waiting first (another
@@ -5582,7 +5675,6 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
-	_status = RW_CB_COMMITTED;
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -5684,16 +5776,8 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		}
 	}
-	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
-	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
-	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-		rw_print("the command buffer's work did not finish: %s\n", why);
-		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
-		_status = RW_CB_ERROR;
-		goto done;
-	}
-	/* Read back each destination texture once after its final GPU work. */
+	/* Textures that are copies of memory the GPU cannot take: written back by the processor, so the
+	 * work that drew them is waited for here. Any other work is given to the GPU and left to it. */
 	{
 		unsigned copiedTargets = 0;
 		NSHashTable *destinations = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
@@ -5716,25 +5800,45 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 				}
 			}
 		}
-		if (copiedTargets != 0) {
+		if (rw_ahead_limit != 0 && copiedTargets == 0) {
+			_fence = MESA(submit, [[_queue device] mesaDevice]);
+		} else if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
+		    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			rw_print("the command buffer's work did not finish: %s\n", why);
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						  userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
+			status = RW_CB_ERROR;
+		} else if (copiedTargets != 0) {
 			RW_AGAIN("Stage 10B.4 copy writeback targets=%u unique=%lu\n",
 			    copiedTargets, (unsigned long)[destinations count]);
-		}
-		for (HakiosMetalTexture *destination in destinations) {
-			[destination writeBackToSurface];
+			for (HakiosMetalTexture *destination in destinations) {
+				[destination writeBackToSurface];
+			}
 		}
 	}
-	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
-done:
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
-	/* The queue's slot goes back here and on every way out of this method, a failed draw
-	 * included: a buffer that errored is as finished as one that drew, and a slot kept
-	 * because of an error would turn one bad draw into a queue that blocks for ever. */
-	[self hakiosReturnSlot];
-	/* and only then the handlers, so that a handler which makes the next command buffer
-	 * is not waiting for a slot this one still holds */
-	[self hakiosDeliverHandlers];
+	_draws = draws;
+	_commitMS = rw_ms_since(t0);
+	_submittedAt = mach_absolute_time();
+	pthread_mutex_lock(&rw_state_lock);
+	NSArray *scheduled = _scheduled;
+	_scheduled = nil;
+	_status = status;               /* submitted; the fence is what makes it completed */
+	pthread_cond_broadcast(&rw_state_changed);
+	pthread_mutex_unlock(&rw_state_lock);
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[scheduled release];
+	/* the rest once the fence is reached, in the order committed; kept until then */
+	__block HakiosMetalCommandBuffer *finished = [self retain];
+	dispatch_async(rw_completion, ^{
+		@autoreleasepool {
+			[finished hakiosComplete];
+		}
+		dispatch_async(rw_reaper, ^{ [finished release]; });
+	});
 }
 
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
@@ -5752,14 +5856,17 @@ done:
  * vertexStart, baseInstance), MTLDrawIndexedPrimitivesIndirectArguments (indexCount,
  * instanceCount, indexStart, baseVertex, baseInstance) and MTLDispatchThreadgroupsIndirectArguments
  * (threadgroupsPerGrid), all 32-bit words. The buffer is shared memory, so the processor reads
- * what the GPU wrote once the work before has been waited for -- which it has, the command buffer's
- * work running in order. NO, said, for arguments that do not fit the buffer.
+ * what the GPU wrote once that has been waited for (buffer_settle). NO, said, for arguments that do not fit the buffer.
  */
 static const uint32_t *
 rw_indirect_words(HakiosMetalWork *work, unsigned words)
 {
 	const uint8_t *bytes = [work->indirectBuffer contents];
 	NSUInteger length = [work->indirectBuffer length];
+
+	if (mesa.buffer_settle != NULL && [work->indirectBuffer respondsToSelector:@selector(mesaBuffer)]) {
+		MESA_VOID(buffer_settle, [work->indirectBuffer mesaBuffer]);
+	}
 
 	if (bytes == NULL || work->indirectOffset % 4 != 0 ||
 	    work->indirectOffset + 4 * (size_t)words > length) {
@@ -6231,29 +6338,41 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 }
 
 /* The fence is the whole point: a dispatch that the GPU does not finish must not read as a
- * result. air_run learned that the expensive way (docs/air.md section 5). */
+ * result. air_run learned that the expensive way (docs/air.md section 5). Any thread may wait, and
+ * holds no lock while it does. A buffer that was never committed has nothing to wait for. */
 - (void)waitUntilCompleted
 {
 	char why[512] = { 0 };
+	int unfinished = 0;
 
-	if (_status == RW_CB_ERROR) {
+	[self waitUntilScheduled];
+	if (_status != RW_CB_SCHEDULED) {
 		return;
 	}
-	rw_pipe_enter();
-	int unfinished = MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
-	rw_pipe_leave();
-	if (unfinished != 0) {
-		rw_print("THE GPU DID NOT FINISH: %s\n", why);
-		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey:
-						      [NSString stringWithUTF8String:why] }] retain];
-		_status = RW_CB_ERROR;
-		return;
+	if (_fence != NULL) {
+		unfinished = mesa.submit_wait([[_queue device] mesaDevice], _fence, why, sizeof(why));
 	}
-	_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
+	pthread_mutex_lock(&rw_state_lock);
+	if (_status == RW_CB_SCHEDULED) {
+		if (unfinished != 0) {
+			rw_print("THE GPU DID NOT FINISH: %s\n", why);
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						  userInfo:@{ NSLocalizedDescriptionKey:
+							      [NSString stringWithUTF8String:why] }] retain];
+		}
+		_status = unfinished != 0 ? RW_CB_ERROR : RW_CB_COMPLETED;   /* the fence has been paid, and only now */
+	}
+	pthread_mutex_unlock(&rw_state_lock);
 }
 
-- (void)waitUntilScheduled { }
+- (void)waitUntilScheduled
+{
+	pthread_mutex_lock(&rw_state_lock);
+	while (_status == RW_CB_COMMITTED) {
+		pthread_cond_wait(&rw_state_changed, &rw_state_lock);
+	}
+	pthread_mutex_unlock(&rw_state_lock);
+}
 
 /*
  * HANDLERS, AND WHERE THEY RUN.
@@ -6265,25 +6384,19 @@ rw_say_sync_inputs(HakiosMetalWork *work)
  * says WHERE its completion handlers may run precisely because it must not have them on its
  * own thread.
  *
- * So handlers are kept and delivered where the work happens: -commit. A scheduled handler
- * is delivered as soon as the recorded work has been submitted, a completed handler after
- * the GPU fence has been paid for -- the fence is only taken when somebody is actually
- * waiting on one, because this driver's -commit is otherwise asynchronous and a fence
- * nobody asked for would cost every frame. A handler added after the fact is delivered at
- * once rather than dropped: Metal calls that undefined, and losing it would be the kind of
+ * So handlers are kept: a scheduled one is delivered by -commit once the recorded work has
+ * been submitted, a completed one by -hakiosComplete after the GPU fence has been paid for.
+ * A handler added after the fact is delivered at once rather than dropped: Metal calls that undefined, and losing it would be the kind of
  * silence this driver is trying to stop having.
  */
 - (void)hakiosDeliver:(void (^)(id))handler
 {
 	dispatch_queue_t queue = [_queue hakiosCompletionQueue];
 
-	if (queue != nil) {
-		/* dispatch_async copies the block, which retains both this buffer and the
-		 * handler it carries, so the buffer outlives its own completion. */
-		dispatch_async(queue, ^{ handler(self); });
-		return;
-	}
-	handler(self);
+	/* dispatch_async copies the block, which retains both this buffer and the handler it
+	 * carries, so the buffer outlives its own completion. Never on rw_completion: a handler
+	 * that commits may wait for a place only rw_completion gives back. */
+	dispatch_async(queue != nil ? queue : rw_handlers, ^{ handler(self); });
 }
 
 - (void)addScheduledHandler:(void (^)(id))handler
@@ -6291,16 +6404,19 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
-	/* scheduled or further, an error included (3, 4, 5): the work this handler is about has
-	 * already run, so it is delivered rather than kept */
-	if (_status >= RW_CB_SCHEDULED) {
+	pthread_mutex_lock(&rw_state_lock);
+	/* scheduled or further, an error included (3, 4, 5) */
+	BOOL late = _status >= RW_CB_SCHEDULED;
+	if (!late) {
+		if (_scheduled == nil) {
+			_scheduled = [[NSMutableArray alloc] init];
+		}
+		[_scheduled addObject:[[handler copy] autorelease]];
+	}
+	pthread_mutex_unlock(&rw_state_lock);
+	if (late) {
 		[self hakiosDeliver:handler];
-		return;
 	}
-	if (_scheduled == nil) {
-		_scheduled = [[NSMutableArray alloc] init];
-	}
-	[_scheduled addObject:[[handler copy] autorelease]];
 }
 
 - (void)addCompletedHandler:(void (^)(id))handler
@@ -6308,54 +6424,60 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
-	if (_status >= RW_CB_SCHEDULED) {
+	pthread_mutex_lock(&rw_state_lock);
+	BOOL late = _delivered;
+	if (!late) {
+		if (_completed == nil) {
+			_completed = [[NSMutableArray alloc] init];
+		}
+		[_completed addObject:[[handler copy] autorelease]];
+	}
+	pthread_mutex_unlock(&rw_state_lock);
+	if (late) {
 		[self hakiosDeliver:handler];
-		return;
 	}
-	if (_completed == nil) {
-		_completed = [[NSMutableArray alloc] init];
-	}
-	[_completed addObject:[[handler copy] autorelease]];
 }
 
-/* Called from the one place the work is done. The order is Metal's: scheduled first, then
- * the fence, then completed. */
-- (void)hakiosDeliverHandlers
+/* On rw_completion, once for every committed buffer: the fence, then everything that was
+ * promised for when the GPU is done. */
+- (void)hakiosComplete
 {
-	NSArray *scheduled = _scheduled;
+	static unsigned count, slow;
+
+	[self waitUntilCompleted];
+	unsigned gpu = rw_ms_since(_submittedAt), n = ++count;
+	pthread_mutex_lock(&rw_state_lock);
 	NSArray *completed = _completed;
 	NSArray *signals = _signals;
-
-	_scheduled = nil;
 	_completed = nil;
 	_signals = nil;
-	for (id handler in scheduled) {
-		[self hakiosDeliver:(void (^)(id))handler];
+	_delivered = YES;
+	pthread_mutex_unlock(&rw_state_lock);
+	unsigned left = __atomic_sub_fetch(&rw_unfinished, 1, __ATOMIC_ACQ_REL);
+	if (_ahead) {
+		dispatch_semaphore_signal(rw_ahead);
 	}
-	if ([signals count] > 0) {
-		[self waitUntilCompleted];
-		for (NSArray *pair in signals) {
-			id event = pair[0];
-			uint64_t value = [pair[1] unsignedLongLongValue];
+	/* The slot goes back on every way out, a failed draw included, and before the handlers, so
+	 * that one which makes the next command buffer does not wait for a slot this one holds. */
+	[self hakiosReturnSlot];
+	for (NSArray *pair in signals) {
+		id event = pair[0];
+		uint64_t value = [pair[1] unsignedLongLongValue];
 
-			if ([event respondsToSelector:@selector(setSignaledValue:)] &&
-			    (![event respondsToSelector:@selector(signaledValue)] ||
-			     [(id<MTLSharedEvent>)event signaledValue] < value)) {
-				[(id<MTLSharedEvent>)event setSignaledValue:value];
-			}
+		if ([event respondsToSelector:@selector(setSignaledValue:)] &&
+		    (![event respondsToSelector:@selector(signaledValue)] ||
+		     [(id<MTLSharedEvent>)event signaledValue] < value)) {
+			[(id<MTLSharedEvent>)event setSignaledValue:value];
 		}
-		[signals release];
-	}
-	if ([completed count] > 0 && _status != RW_CB_ERROR) {
-		/* A completed handler is a promise about the GPU, so it is made true before it
-		 * is kept: -waitUntilCompleted is this driver's fence and sets the status the
-		 * handler will read. */
-		[self waitUntilCompleted];
 	}
 	for (id handler in completed) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
-	[scheduled release];
+	if (n <= 8 || n % 256 == 0 || (gpu >= 250 && (++slow <= 24 || slow % 32 == 0))) {
+		rw_print("Stage 10C.4 command buffer n=%u draws=%u waited_ms=%u commit_ms=%u finished_ms=%u status=%lu left=%u\n",
+		    n, _draws, _aheadMS, _commitMS, gpu, (unsigned long)_status, left);
+	}
+	[signals release];
 	[completed release];
 }
 

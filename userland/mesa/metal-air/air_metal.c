@@ -223,6 +223,7 @@ struct rwa_buffer {
    struct rwa_argbuf_encoding *encodings;
    struct rwa_buffer *next_encoded;
    bool listed;
+   bool gpu_wrote;   /* given to the GPU to write since the processor last waited (buffer_settle) */
 };
 
 /* A texture, with the shape Metal asked for kept as it was given rather than as it was
@@ -4516,6 +4517,19 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
    return 0;
 }
 
+/* Before the processor reads what a buffer holds, for a draw or a copy it makes itself: with command
+ * buffers not waited for, what the GPU was told to write there may not be there yet. */
+static void
+buffer_settle(struct rwa_buffer *buffer)
+{
+   char why[256];
+
+   if (!buffer || !buffer->gpu_wrote)
+      return;
+   if (finish_or_say_why(buffer->device, false, "work", why, sizeof(why)) == 0)
+      buffer->gpu_wrote = false;
+}
+
 /* What the shader calls a texture slot, in the words a Metal programmer wrote it in,
  * so that a refusal about a mismatch names both sides in one vocabulary.
  */
@@ -5040,6 +5054,7 @@ image_view_level(const struct air_resource *r, const struct rwa_bindings *bindin
          return -1;
       }
       uint32_t v = 0;
+      buffer_settle((struct rwa_buffer *)b);
       memcpy(&v, (const uint8_t *)b->map + at, r->level_bytes);
       if (r->level_float) {
          float f;
@@ -5223,6 +5238,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                    name, r->index, boffset);
                return -1;
             }
+            buffer_settle((struct rwa_buffer *)b);
             if (left)
                pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
                                     (const char *)b->map + boffset);
@@ -5235,8 +5251,10 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                pipe_resource_reference(&copy, NULL);   /* (cannot happen: one per slot) */
          }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
-         if (r->write)
+         if (r->write) {
             writable |= 1u << r->index;
+            ((struct rwa_buffer *)b)->gpu_wrote = true;
+         }
          break;
 
       case AIR_RESOURCE_CONSTANT_BUFFER: {
@@ -5275,6 +5293,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
              * megabyte of uniforms, uploaded for every draw, was 60% of its processor time on Adreno 830) */
             size_t want = r->size && r->size <= left ? r->size : MIN2(left, RWA_UNSIZED_UPLOAD);
 
+            buffer_settle((struct rwa_buffer *)b);
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
@@ -5676,6 +5695,7 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
    }
    struct pipe_box box;
    u_box_1d((int)src_offset, (int)size, &box);
+   dst->gpu_wrote = true;
    src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
                                            0, 0, src->res, 0, &box);
    return 0;
@@ -5690,6 +5710,7 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
       return -1;
    }
    uint32_t word = value * 0x01010101u;
+   dst->gpu_wrote = true;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
                                    (unsigned)size, &word, 1);
    return 0;
@@ -5715,11 +5736,16 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       return -1;
    }
    if (to_texture) {
+      buffer_settle(buffer);
       pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
                             (uintptr_t)bytes_per_image);
       return 0;
    }
+   /* the processor writes the buffer now: work given earlier that reads or writes it goes first */
+   if (finish_or_say_why(buffer->device, false, "work", why, why_size) != 0)
+      return -1;
+   buffer->gpu_wrote = false;
    struct pipe_transfer *xfer = NULL;
    const uint8_t *from = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box, &xfer);
    if (!from) {
@@ -5982,6 +6008,46 @@ int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
    return finish_or_say_why(device, false, "work", why, why_size);
+}
+
+void *
+rwa_submit(struct rwa_device *device)
+{
+   struct pipe_fence_handle *fence = NULL;
+
+   fetch_resolved_drop(device, 0xff);
+   device->pipe->flush(device->pipe, &fence, 0);
+   /* freedreno may hold a submission back to merge it with the next; asked whether it is done, it
+    * hands it to the kernel, which must have it before what it draws is given to the display */
+   if (fence)
+      device->screen->fence_finish(device->screen, NULL, fence, 0);
+   return fence;
+}
+
+int
+rwa_submit_wait(struct rwa_device *device, void *fence, char *why, size_t why_size)
+{
+   /* more than the one wait of rwa_finish: others' work may be ahead in the one ring */
+   for (unsigned i = 0; i < 5; i++) {
+      if (device->screen->fence_finish(device->screen, NULL, fence, RWA_FENCE_TIMEOUT_NS))
+         return 0;
+   }
+   say(why, why_size, "the GPU did not finish a command buffer within ten seconds");
+   return -1;
+}
+
+void
+rwa_submit_drop(struct rwa_device *device, void *fence)
+{
+   struct pipe_fence_handle *f = fence;
+
+   device->screen->fence_reference(device->screen, &f, NULL);
+}
+
+void
+rwa_buffer_settle(struct rwa_buffer *buffer)
+{
+   buffer_settle(buffer);
 }
 
 /*
@@ -9707,6 +9773,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
       index_start = (unsigned)(draw->index_buffer_offset / index_size);
+      buffer_settle(draw->index_buffer);
       index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
                   draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
                   &max_index);

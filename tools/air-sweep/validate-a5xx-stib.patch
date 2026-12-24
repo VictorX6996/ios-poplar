@@ -1,0 +1,17 @@
+ir3_validate knows a6xx's stib (image, coordinates, offset, value). Through a5xx it is image, value,
+coordinates, offset (ir3-cat6.xml, #instruction-cat6-a3xx-ibo-store). The phone's build has no
+validation, so only the checker needs this.
+--- a/src/freedreno/ir3/ir3_validate.c
++++ b/src/freedreno/ir3/ir3_validate.c
+@@ -498,5 +498,11 @@
+       case OPC_STIB:
+          validate_assert(ctx, !(instr->srcs[0]->flags & IR3_REG_HALF));
++         if (ctx->ir->compiler->gen < 6) {
++            validate_reg_size(ctx, instr->srcs[1], instr->cat6.type);
++            validate_assert(ctx, !(instr->srcs[2]->flags & IR3_REG_HALF));
++            validate_assert(ctx, !(instr->srcs[3]->flags & IR3_REG_HALF));
++            break;
++         }
+          validate_assert(ctx, !(instr->srcs[1]->flags & IR3_REG_HALF));
+          validate_reg_size(ctx, instr->srcs[3], instr->cat6.type);
+          break;

@@ -74,6 +74,7 @@ def main():
     a.add_argument('-j', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     a.add_argument('-t', type=float, default=30)
     a = a.parse_args()
+    a.exe = os.path.abspath(a.exe)
     done = set()
     if os.path.exists(a.out):
         with open(a.out, encoding='utf-8') as f:

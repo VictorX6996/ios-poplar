@@ -21,6 +21,7 @@ printf '%s  %s\n' "${SHA256}" "${TARBALL}" | sha256sum -c
 rm -rf "${SRC}" "${BUILD}"
 tar -xJf "${TARBALL}" -C "${WORK}"
 patch -d "${SRC}" -p1 < "${AIR}/darwin.patch"
+patch -d "${SRC}" -p1 < "${HERE}/validate-a5xx-stib.patch"
 mkdir -p "${SRC}/src/compiler/air"
 cp "${AIR}/"*.{c,h} "${AIR}/meson.build" "${HERE}/air_sweep.c" "${SRC}/src/compiler/air/"
 

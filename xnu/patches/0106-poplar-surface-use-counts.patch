@@ -1,0 +1,273 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1164,6 +1164,46 @@
+ }
+ 
+ /*
++ * The mean colour of 9 points across a picture's top and bottom, where Maps has its menus. One that
++ * changes and is as before in the next picture is a flicker: said for the menu's own buffer and for
++ * the whole screen, as a menu with a wrong background is one in its buffer already.
++ */
++static void
++sweet_say_flicker(bool screen, uint32_t swap, uint32_t layers, const uint8_t *pixels, uint32_t width,
++    uint32_t height, uint32_t rowBytes)
++{
++	static struct { uint8_t c[2][2][3]; uint32_t looks, count; } was[2];
++	auto &w = was[screen];
++
++	w.looks++;
++	for (uint32_t end = 0; end < 2u; end++) {
++		const uint8_t *row = pixels + (uint64_t)(height * (end ? 93u : 4u) / 100u) * rowBytes;
++		uint32_t sum[3] = { 0, 0, 0 }, changed = 0, apart = 0;
++		uint8_t now[3], *last = w.c[end][0], *before = w.c[end][1];
++
++		for (uint32_t i = 1; i <= 9u; i++) {
++			uint32_t p;
++			memcpy(&p, row + (uint64_t)(width * i / 10u) * 4u, 4);
++			sum[0] += (p >> 16) & 0xffu;
++			sum[1] += (p >> 8) & 0xffu;
++			sum[2] += p & 0xffu;
++		}
++		for (uint32_t c = 0; c < 3u; c++) {
++			now[c] = (uint8_t)(sum[c] / 9u);
++			changed += now[c] > last[c] ? now[c] - last[c] : last[c] - now[c];
++			apart += now[c] > before[c] ? now[c] - before[c] : before[c] - now[c];
++		}
++		if (w.looks > 2u && changed >= 45u && apart * 3u <= changed && (++w.count <= 40u || w.count % 60u == 0u)) {
++			IOLog("SWEET FB: [10C.6] flicker %s swap=%u layers=%u %s %02x%02x%02x -> %02x%02x%02x -> %02x%02x%02x count=%u looks=%u\n",
++			    screen ? "screen" : "menu", swap, layers, end ? "bottom" : "top", before[0], before[1], before[2],
++			    last[0], last[1], last[2], now[0], now[1], now[2], w.count, w.looks);
++		}
++		memcpy(before, last, 3);
++		memcpy(last, now, 3);
++	}
++}
++
++/*
+  * What of a menu layer's top and bottom is there: the mean alpha of 9 points across each, in
+  * percent. Said when it changes by a third or more from the frame before, as a menu that goes for
+  * a frame was then missing from its finished buffer and not from the copy.
+@@ -1274,6 +1314,8 @@
+ 		    s->width >= 1000u && s->height >= 1000u && (uint64_t)s->bytesPerRow >= 4u * (uint64_t)s->width &&
+ 		    s->memory != NULL && (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
+ 			sweet_say_menu(get32(rec, 0x50), layer, s, (const uint8_t *)(src + s->offset), fence);
++			sweet_say_flicker(false, get32(rec, 0x50), sweet_layers_shown(rec), (const uint8_t *)(src + s->offset),
++			    s->width, s->height, s->bytesPerRow);
+ 		}
+ 		if (w <= 0 || h <= 0) {
+ 			w = (int32_t)s->width;
+@@ -1419,6 +1461,10 @@
+ 		}
+ 		s->release();
+ 	}
++	if (drew) {
++		sweet_say_flicker(true, get32(rec, 0x50), sweet_layers_shown(rec), (const uint8_t *)dstBase, fWidth, fHeight,
++		    (uint32_t)fRowBytes);
++	}
+ 	return drew;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -84,6 +84,7 @@
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u64 in use if not 0: a u32 for each of two categories */
+ #define SWEET_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+ #define SWEET_SURFACE_STATE_YCBCR       0x24    /* u32 */
+ #define SWEET_SURFACE_STATE_VSIZE       0x28    /* u32 room values need when fetched, 0: none */
+@@ -475,14 +476,56 @@
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	int32_t       use[2];       /* the marks this client has on it, by category */
++	uint64_t      markedAt;
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view */
+ 	bool          released;     /* released: only its state page stays mapped (fZombies) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; use[0] = use[1] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
++
++/*
++ * A client marks a surface as in use (backboardd while it draws from an application's buffer, a
++ * decoder's client until it has copied a tile), and whoever has several asks IOSurfaceIsInUse for one
++ * that is free: the state page's u64 at +0x18, read there by every client. The display's holds are
++ * added to the same word (sweet_hold in SweetFramebuffer.cpp), so it is only ever added to.
++ *
++ * The framework counts within a process and calls here for the first mark and the last one taken
++ * back. Of two threads the second's call can come first: the count of a view then goes below 0 for a
++ * moment, and is shown as 0.
++ */
++static void
++sweet_surface_mark(SweetSurfaceRef *ref, uint32_t category, int32_t delta)
++{
++	int32_t shown = ref->use[category] > 0 ? ref->use[category] : 0;
++
++	ref->use[category] += delta;
++	shown = (ref->use[category] > 0 ? ref->use[category] : 0) - shown;
++	if (shown != 0) {
++		OSAddAtomic64((SInt64)shown * (category != 0u ? 1ll << 32 : 1ll), (volatile SInt64 *)
++		    ((uint8_t *)ref->surface->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE));
++	}
++}
++
++/* What a view that goes (released, or its process gone) still has marked is free again. */
++static void
++sweet_surface_unmark(SweetSurfaceRef *ref)
++{
++	static uint32_t left;
++
++	if ((ref->use[0] > 0 || ref->use[1] > 0) && __atomic_fetch_add(&left, 1u, __ATOMIC_RELAXED) < 24u) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SURF: [10C.6] %s let go of id=%u still marked %d/%d: given back\n",
++		    name, ref->surface->id, ref->use[0], ref->use[1]);
++	}
++	for (uint32_t c = 0; c < 2u; c++) {
++		sweet_surface_mark(ref, c, -ref->use[c]);
++	}
++}
+ 
+ void
+ SweetSurfaceRef::free()
+@@ -490,6 +533,7 @@
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		sweet_surface_unmark(this);
+ 		if (!released) {
+ 			sweet_surface_put(surface);
+ 		}
+@@ -546,7 +590,9 @@
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uint32_t id, uint32_t category, int32_t delta);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1344,10 +1390,73 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
+-{
++IOSurfaceRootUserClient::useCount(uint32_t id, uint32_t category, int32_t delta)
++{
++	static uint32_t calls, early;
++	uint32_t old = 0, oldest = 0, marked = 0;
++	uint64_t now = mach_absolute_time(), age = 0;
++
++	if (category > 1u) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	if (delta < 0 && (ref == NULL || ref->use[category] <= 0)) {
++		/* perhaps a mark of the view that is being released */
++		SweetSurfaceRef *leaving = findRef(id, NULL, true);
++		if (leaving != NULL && (ref == NULL || leaving->use[category] > 0)) {
++			ref = leaving;
++		}
++	}
++	if (ref == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotFound;
++	}
++	if (delta > 0 && ref->use[0] <= 0 && ref->use[1] <= 0) {
++		ref->markedAt = now;
++	}
++	sweet_surface_mark(ref, category, delta);
++	if (ref->use[category] < 0) {
++		__atomic_fetch_add(&early, 1u, __ATOMIC_RELAXED);
++	}
++	/* Now and then, for the log: does this client keep any for long? A pool of those would run dry. */
++	uint32_t n = __atomic_add_fetch(&calls, 1u, __ATOMIC_RELAXED);
++	bool say = n <= 4u || n % 2000u == 0u;
++	if (say) {
++		for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++			SweetSurfaceRef *r = (SweetSurfaceRef *)fRefs->getObject(i);
++			if (r->use[0] > 0 || r->use[1] > 0) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(now > r->markedAt ? now - r->markedAt : 0, &ns);
++				marked++;
++				old += ns > 10000000000ull;
++				if (ns >= age) {
++					age = ns;
++					oldest = r->surface->id;
++				}
++			}
++		}
++	}
++	IOLockUnlock(fLock);
++	if (say) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SURF: [10C.6] marks calls=%u early=%u, %s has %u marked, %u of them over 10 s, oldest id=%u %llu ms\n",
++		    n, early, name, marked, old, oldest, age / 1000000ull);
++	}
+ 	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, -1);
+ }
+ 
+ static IOReturn
+@@ -1445,6 +1554,7 @@
+ 		deadData = ref->data;
+ 		ref->data = NULL;
+ 		dead = ref->surface;
++		sweet_surface_unmark(ref);
+ 		ref->surface = NULL;
+ 		ref->released = true;
+ 		ref->detached = false;
+@@ -1465,8 +1575,8 @@
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -1378,10 +1378,12 @@
+ 	cmp	\r\()12, \r\()13
+ 	csel	\r\()11, \r\()10, \r\()2, lt
+ 	b	5f
+-27:	cmp	\r\()10, \r\()2
++27:	cmp	w1, #6
++	b.ne	28f
++	cmp	\r\()10, \r\()2
+ 	csel	\r\()11, \r\()10, \r\()2, hi
+-	cmp	w1, #6
+-	b.eq	5f
++	b	5f
++28:	cmp	\r\()10, \r\()2
+ 	csel	\r\()11, \r\()10, \r\()2, lo
+ 5:	\stx	w9, \r\()11, [x0]
+ 	cbnz	w9, 1b

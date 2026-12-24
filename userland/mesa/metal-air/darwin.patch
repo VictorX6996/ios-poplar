@@ -839,7 +839,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
 +
 +   char line[520];
 +   int n = snprintf(line, sizeof(line),
-+                    "Stage 10C.5 pass n=%u %s us: total=%llu bin=%llu load=%llu draw=%llu store=%llu "
++                    "Stage 10C.6 pass n=%u %s us: total=%llu bin=%llu load=%llu draw=%llu store=%llu "
 +                    "worst_tile=%llu vsc=%u/%u\n", count, p->what, US(total), US(bin), US(load), US(draw),
 +                    US(store), US(worst), most, VSC_PIPE_SIZE - 32);
 +#undef US
@@ -1007,7 +1007,46 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
-@@ -313,6 +313,24 @@
+@@ -253,6 +253,38 @@
+       nbins_y--;
+    }
+ 
++   /* (poplar) That stops at the first size that fits, which can leave half of GMEM empty: Maps' passes
++    * had 288 tiles of 64x160. A tile costs a5xx some 3 us a draw even for one that is not in it, as
++    * it reads all the draws' commands again, so the fewest there can be. No slivers, though, and only a
++    * grid that can be binned: no more than 16 pipes of 32 tiles, 15 across.
++    */
++   if (is_a5xx(gmem->screen) && nbins_x * nbins_y > 4) {
++      layout_gmem(key, nbins_x, nbins_y, gmem);
++
++      uint32_t fewest = gmem->nbins_x * gmem->nbins_y, best_x = nbins_x, best_y = nbins_y;
++
++      for (uint32_t y = 1; y <= 80; y++) {
++         for (uint32_t x = 1; x <= 40 && x * y < fewest; x++) {
++            if (!layout_gmem(key, x, y, gmem) || gmem->bin_w > 8 * gmem->bin_h ||
++                gmem->bin_h > 8 * gmem->bin_w || gmem->nbins_x * gmem->nbins_y >= fewest)
++               continue;
++
++            bool binned = false;
++            for (uint32_t py = 1; py <= 15 && !binned; py++)
++               for (uint32_t px = 1; px <= 15 && px * py <= 32 && !binned; px++)
++                  binned = DIV_ROUND_UP(gmem->nbins_y, py) * DIV_ROUND_UP(gmem->nbins_x, px) <= 16;
++            if (!binned)
++               continue;
++
++            fewest = gmem->nbins_x * gmem->nbins_y;
++            best_x = x;
++            best_y = y;
++         }
++      }
++      nbins_x = best_x;
++      nbins_y = best_y;
++   }
++
+    layout_gmem(key, nbins_x, nbins_y, gmem);
+ }
+ 
+@@ -313,6 +345,24 @@
        while ((DIV_ROUND_UP(gmem->nbins_y, tpp_y) *
                DIV_ROUND_UP(gmem->nbins_x, tpp_x)) > npipes)
           tpp_x += 1;

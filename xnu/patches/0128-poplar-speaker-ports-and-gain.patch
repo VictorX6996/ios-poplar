@@ -1,0 +1,245 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -2043,9 +2043,9 @@
+ 
+ /*
+  * Nothing protects the speakers here; on Android the DSP does. So the level is held in two places:
+- * the samples (-20, -14, -8 and -2 dB, one after the other) and the amplifiers' gain (9 dB, in steps
+- * of 1.5; Android goes up to 18). The codec's volume is 0 dB. The gain and the volume are read back
+- * before an amplifier may start. The loudest is 11 dB below what Android can play.
++ * the samples (-20, -14, -8 and -2 dB, one after the other) and the amplifiers' gain (13.5 dB; Android's
++ * compander goes up to about 14.5). The codec's volume is 0 dB. The gain and the volume are read back
++ * before an amplifier may start, and the gain again after its last step.
+  * The amplifiers' shutdown pins are ours: whatever fails, they go low first, and that needs nobody.
+  */
+ #define TONE_PERIODS            25u             /* 0.5 s for each speaker; 1 kHz, 20 cycles a period */
+@@ -2055,7 +2055,9 @@
+ #define AMPS_MS                 9000u           /* they are never on for longer */
+ #define AMP_PIN(n)              PIN(65u + (n))  /* high: on. Left, right */
+ #define VOLUME                  0u              /* in dB */
+-#define AMP_GAIN                0x69u           /* 6 in the upper half: 9 dB (0: 18, 12: 0); bit 3: by this register */
++#define AMP_GAIN(step)          ((step) << 4 | 9u) /* 1.5 dB a step, 0: 18 dB, 12: 0 dB; bit 3: by this register */
++#define GAIN_FIRST              6u              /* 9 dB, before an amplifier is on */
++#define GAIN_LAST               3u              /* 13.5 dB */
+ #define AMP_OFF                 0x7cu           /* its default 0x74, and what wsa881x_init() adds */
+ #define AMP_ON                  0xfcu
+ #define DIV_CLK1                0xbu            /* the RPM's number for the codec's 9.6 MHz */
+@@ -2202,7 +2204,7 @@
+ 
+ /*
+  * In place of the speaker protection that Android has in the DSP; after HakiOS's drivers/board/guard.c.
+- * Full scale here is 9 dB below Android's (AMP_GAIN), so the limits below are 9 dB stricter than HakiOS's.
++ * Full scale here is about 1 dB below Android's (GAIN_LAST), so the limits below are that much stricter than HakiOS's.
+  */
+ static struct {
+ 	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
+@@ -2735,7 +2737,7 @@
+ 	static const struct setting init[] = {
+ 		/* out of reset first: until then the analog registers (0x31xx) take nothing */
+ 		{ 0x300b, 0x07, 0x07 }, { 0x3005, 0x02, 0x02 }, { 0x3005, 0x01, 0x01 }, { 0x3009, 0x10, 0x10 },
+-		{ A_GAIN, 0xff, AMP_GAIN }, { A_ENABLE, 0xff, AMP_OFF },
++		{ A_GAIN, 0xff, AMP_GAIN(GAIN_FIRST) }, { A_ENABLE, 0xff, AMP_OFF },
+ 		{ A_OVERCURRENT, 0x02, 0x02 }, { A_MISC1, 0xc0, 0x80 }, { A_MISC1, 0x06, 0x06 }, { 0x3124, 0xff, 0x00 },
+ 		{ 0x3125, 0xf0, 0x40 }, { 0x3125, 0x0e, 0x0e }, { 0x3133, 0x03, 0x03 }, { 0x3137, 0xff, 0x14 },
+ 		{ 0x3135, 0x80, 0x80 }, { 0x3135, 0x03, 0x00 }, { 0x3131, 0x0c, 0x04 }, { 0x3131, 0x03, 0x00 },
+@@ -2863,11 +2865,33 @@
+ 	return swr_ports(!bank, on);
+ }
+ 
+-/* The order of wsa881x_rdac_event() and wsa881x_spkr_pa_event(), but the gain is AMP_GAIN from the start. */
++/* The amplifiers are on: up to the last step, 1 ms each, as wsa881x_ramp_pa_gain() has it. */
++static bool
++amps_louder(void)
++{
++	for (uint32_t step = GAIN_FIRST; step-- > GAIN_LAST;) {
++		if (!tone_rest(1) || !amp_put(amps.device[0], A_GAIN, AMP_GAIN(step)) || !amp_put(amps.device[1], A_GAIN, AMP_GAIN(step))) {
++			return false;
++		}
++	}
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t gain = 0;
++		if (!amp_get(amps.device[n], A_GAIN, &gain)) {
++			return false;
++		}
++		if ((gain & 0xf8) != (AMP_GAIN(GAIN_LAST) & 0xf8)) {
++			printf("SWEET ADSP: [10C.21] amplifier %u: THE GAIN DID NOT FOLLOW: %#x\n", n, gain);
++			return false;
++		}
++	}
++	return tone_rest(1);
++}
++
++/* The order of wsa881x_rdac_event() and wsa881x_spkr_pa_event(). */
+ static bool
+ amps_on(void)
+ {
+-	if (!tone_announce("the amplifiers, on at a gain of 9 dB")) {
++	if (!tone_announce("the amplifiers, on at a gain of 9 dB, then 13.5")) {
+ 		return false;
+ 	}
+ 	for (uint32_t n = 0; n < 2; n++) {
+@@ -2879,13 +2903,13 @@
+ 		pause_us(400);
+ 		if (!amp_set(device, A_BANDGAP, 0x04, 0x04) || !amp_set(device, A_BOOST, 0x80, 0x80) || !tone_rest(2) ||
+ 		    !amp_set(device, A_DAC, 0x80, 0x80) || !amp_set(device, A_OVERCURRENT, 0xc0, 0x80) ||
+-		    !amp_put(device, A_GAIN, AMP_GAIN) || !amp_put(device, A_MISC1, 0x87) || !amp_get(device, A_GAIN, &gain)) {
++		    !amp_put(device, A_GAIN, AMP_GAIN(GAIN_FIRST)) || !amp_put(device, A_MISC1, 0x87) || !amp_get(device, A_GAIN, &gain)) {
+ 			return false;
+ 		}
+ 		if (!music.ready) {
+ 			printf("SWEET ADSP: amplifier %u: gain register %#x\n", n, gain);
+ 		}
+-		if ((gain & 0xf8) != (AMP_GAIN & 0xf8)) {
++		if ((gain & 0xf8) != (AMP_GAIN(GAIN_FIRST) & 0xf8)) {
+ 			printf("SWEET ADSP: [SPK4] THE GAIN IS NOT OURS: the amplifiers stay off\n");
+ 			return false;
+ 		}
+@@ -2900,7 +2924,7 @@
+ 			return false;
+ 		}
+ 	}
+-	return tone_rest(2);
++	return amps_louder();
+ }
+ 
+ static bool
+@@ -3002,16 +3026,19 @@
+ 	return true;
+ }
+ 
+-/* Two channels of the bus end at the codec's first two ports; `payload`: the channels a port goes with. */
+-static bool
+-channels_open(const uint8_t payload[2])
++/*
++ * Two channels of the bus end at the codec's first two ports, each port with its own channel: with both,
++ * as Sony has it, the ports always overflowed and nothing was heard (Stages 10C.17 and 10C.20).
++ */
++static bool
++channels_open(void)
+ {
+ 	/* the codec as client; 16 bits, 3 * 2^2 samples of each a superframe; steady; 48 kHz; token; the channels */
+ 	uint8_t define[7] = { sound.codec & 0x1f, 4 | 1u << 5, 2u << 4, 0x83, 0, FIRST_CHANNEL, FIRST_CHANNEL + 1 };
+ 
+ 	for (uint32_t n = 0; n < 2; n++) {
+-		uint8_t enable = 2u << 1 | 1, connect[4] = { sound.codec, (uint8_t)(FIRST_PORT + n), (uint8_t)(FIRST_CHANNEL + n), 0 };
+-		if (!bus_put(sound.interface, 0x180 + 4 * n, &payload[n], 1) || !bus_put(sound.interface, 0x40 + n, &enable, 1)) {
++		uint8_t payload = (uint8_t)(1u << n), enable = 2u << 1 | 1, connect[4] = { sound.codec, (uint8_t)(FIRST_PORT + n), (uint8_t)(FIRST_CHANNEL + n), 0 };
++		if (!bus_put(sound.interface, 0x180 + 4 * n, &payload, 1) || !bus_put(sound.interface, 0x40 + n, &enable, 1)) {
+ 			return false;
+ 		}
+ 		sound.connected[n] = true;
+@@ -3043,25 +3070,11 @@
+ 	return good;
+ }
+ 
+-/* The ports' faults before a clear, right after it, and 1, 10 and 100 ms later. */
+-static bool
+-ports_watch(const char *when, uint8_t *last)
+-{
+-	static const uint8_t later[] = { 0, 1, 10, 100 };
+-	uint8_t before = 0, after[4] = { 0 };
+-
+-	if (!bus_get(sound.interface, 0x34, &before, 1) || !ports_clear()) {
+-		return false;
+-	}
+-	for (uint32_t i = 0; i < 4; i++) {
+-		if ((later[i] != 0 && !tone_rest(later[i])) || !bus_get(sound.interface, 0x34, &after[i], 1)) {
+-			return false;
+-		}
+-	}
+-	printf("SWEET ADSP: [10C.17] faults %s: %#x, cleared: %#x, 1 ms: %#x, 10 ms: %#x, 100 ms: %#x\n", when, before, after[0], after[1],
+-	    after[2], after[3]);
+-	*last = after[3];
+-	return true;
++/* The ports' faults from the next `ms' alone: bit 0 the left one's, bit 1 the right one's. */
++static bool
++ports_look(uint32_t ms, uint8_t *faults)
++{
++	return ports_clear() && tone_rest(ms) && bus_get(sound.interface, 0x34, faults, 1);
+ }
+ 
+ /* What decides whether the codec takes samples from its ports: resets, clocks, and where the ports lead. */
+@@ -3087,42 +3100,44 @@
+ }
+ 
+ /*
+- * The ports opened again, now that the codec's paths run and could take the samples: a port that was
+- * flooded before that may have stopped for good. Each with its own channel, then with both (as Sony has
+- * them), then with its own again; the first without a fault stays.
++ * A port that was flooded before the codec's paths ran stops for good, and opening it again works only
++ * sometimes, for each port by itself (Stage 10C.20: the top speaker was silent). So again until both take
++ * the samples, and in the last quarter of the tries until one does. The amplifiers are off meanwhile.
+  */
+ static bool
+-ports_again(void)
+-{
+-	static const uint8_t payload[3][2] = { { 1, 2 }, { 3, 3 }, { 1, 2 } };
+-	static const char *const how[3] = { "opened again", "opened again, each with both channels", "opened a third time" };
++ports_well(uint32_t most)
++{
++	const uint8_t shut = 0;
+ 	uint8_t faults = 0;
+-
+-	if (!ports_watch("with the paths open", &faults)) {
+-		return false;
+-	}
+-	for (uint32_t i = 0; i < 3 && faults != 0; i++) {
+-		const uint8_t shut = 0;
++	uint32_t tries = 0;
++
++	if (!ports_look(20, &faults)) {
++		return false;
++	}
++	while (faults != 0 && tries < most && !(faults != 3 && tries >= most - most / 4)) {
++		uint32_t rest = tries++ % 2 != 0 ? 10 : 100;
+ 		if (!channels_close() || !bus_put(sound.interface, 0x40, &shut, 1) || !bus_put(sound.interface, 0x41, &shut, 1) ||
+-		    !ports_watch("with the ports shut", &faults) || !channels_open(payload[i]) || !tone_rest(20) ||
+-		    !ports_watch(how[i], &faults)) {
++		    !ports_clear() || !tone_rest(rest) || !channels_open() || !tone_rest(20) || !ports_look(20, &faults) ||
++		    (faults == 0 && !ports_look(100, &faults))) {
+ 			return false;
+ 		}
+-	}
+-	printf("SWEET ADSP: [10C.17] the codec %s\n", faults == 0 ? "TAKES THE SAMPLES" : "still does not take the samples");
++		printf("SWEET ADSP: [10C.21] the codec's ports, try %u, shut for %u ms: faults %#x\n", tries, rest, faults);
++	}
++	if (tries != 0 || !music.ready) {
++		printf("SWEET ADSP: [10C.21] the codec TAKES %s after %u tries\n", faults == 0 ? "BOTH CHANNELS" :
++		    faults == 1 ? "ONLY THE RIGHT CHANNEL" : faults == 2 ? "ONLY THE LEFT CHANNEL" : "NO CHANNEL", tries);
++	}
+ 	return true;
+ }
+ 
+ static bool
+ path_open(void)
+ {
+-	/* each port its own channel: with both, as Sony has it, the ports overflowed and nothing was heard (Stage 10C.17) */
+-	static const uint8_t own[2] = { 1, 2 };
+ 	static const struct setting supplies[] = {
+ 		{ 0x06d3, 0xc0, 0x00 }, { 0x06d6, 0xc0, 0x00 }, { 0x06c7, 0xff, 0x00 }, { C_RX_SUPPLIES, 0x01, 0x01 },
+ 	};
+ 
+-	if (!tone_announce("the sound's channels on the bus, to the codec") || !channels_open(own)) {
++	if (!tone_announce("the sound's channels on the bus, to the codec") || !channels_open()) {
+ 		return false;
+ 	}
+ 	sound.supplies = true;
+@@ -3150,7 +3165,7 @@
+ 			return false;
+ 		}
+ 	}
+-	return codec_say() && ports_again();
++	return codec_say() && ports_well(16);
+ }
+ 
+ static void
+@@ -3377,7 +3392,7 @@
+ 		bool wanted = sounded != 0 && now - MIN(sounded, now) < MUSIC_REST_MS && __atomic_load_n(&queue.volume, __ATOMIC_RELAXED) != 0;
+ 
+ 		if (wanted && !amps_powered) {
+-			good = amps_on();
++			good = ports_well(8) && amps_on();
+ 			if (good) {
+ 				guard.gain = 0;
+ 				music.looked = music.told = now_ms();

@@ -11,6 +11,7 @@
 #include <IOKit/IOKitLib.h>
 
 #include "xf86drm.h"
+#include "drm-uapi/msm_drm.h"
 
 #define POPLAR_GPU_SERVICE      "PoplarGPU"
 #define REDWOOD_GPU_SERVICE     "RedwoodGPU"
@@ -102,6 +103,14 @@ int
 drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 {
 	(void)fd;
+	/*
+	 * Asked each time freedreno takes a buffer from its cache or puts one back. The driver never takes
+	 * memory back and always answers "retained", and asking it was 40% of the drawing time (Stage 10C.20).
+	 */
+	if (index == DRM_MSM_GEM_MADVISE && size == sizeof(struct drm_msm_gem_madvise)) {
+		((struct drm_msm_gem_madvise *)data)->retained = 1;
+		return 0;
+	}
 	return -call((unsigned)(DRM_COMMAND_BASE + index), data, size);
 }
 

@@ -1,0 +1,505 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -1,8 +1,8 @@
+ /*
+- * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 and 2 of the speaker. Silent.
++ * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 3 of the speaker. Silent.
+  *
+- * boot-arg adsp=1 asks for step 1, adsp=2 for both; without that nothing here is touched. A
+- * thread waits adsp_delay seconds (default 40), then:
++ * boot-arg adsp=1 asks for step 1, adsp=2 for 1 and 2, adsp=3 for 1 and 3; without that nothing
++ * here is touched. A thread waits adsp_delay seconds (default 40), then:
+  *   1  finds our shared-memory partition with the DSP and checks the image in the modem partition
+  *   2  makes our items there: SMP2P (429), GLINK's descriptor (478) and our queue (479)
+  *   3  has TrustZone take the image's header and its place, and copies the image there
+@@ -14,12 +14,16 @@
+  *   8  starts a port, routes a stream to it and counts the periods the DSP gives back: first a port
+  *      with a clock of the DSP's own (MI2S, whose pins stay as they are), which shows whether all
+  *      before the port works, then SLIMbus's as on Android, whose codec nobody has woken yet
++ * and for step 3, the codec (WCD9335) asked for its name, all of it given back afterwards:
++ *   9  takes the codec out of reset and has the DSP switch SLIMbus on
++ *  10  takes our place on the bus, by its registers alone: nothing there reaches our memory
++ *  11  asks the bus's master for the codec's address, and the codec for its chip ID
+  * The DSP then stays up and the thread goes on listening. One that does not come up is shut down.
+  *
+  * Sources: Sony's kernel (subsys-pil-tz.c, smp2p.c, glink_smem_native_xprt.c, apr*.c,
+  * arm-smmu.c, msm_audio_ion.c, q6afe.c, q6adm.c, q6asm.c), the phone's device tree
+  * (qcom,lpass@17300000, arm,smmu-lpass_q6@5100000), and HakiOS's drivers/board/adsp.c and sound.c
+- * for the order of things. The codec is a later step's.
++ * for the order of things; for step 3 slim-msm-ngd.c, slim-msm.c, wcd9xxx-core.c and wcd9335.c.
+  */
+ #ifndef ADSP_TEST
+ #include <sys/param.h>
+@@ -901,8 +905,45 @@
+ 
+ /* ---- the router of QMI services: its hello is answered, and what it has is written down ---- */
+ 
++#define ROUTER_PORT             0x4001u         /* ours, for questions */
++
+ static bool router_greeted, router_answered;
+ static uint32_t router_node, router_services;
++static uint32_t bus_node, bus_port;             /* of the DSP's SLIMbus service */
++static uint32_t resume_node;                    /* it waits for our word before it sends more */
++static struct {
++	uint16_t token, message;                /* of the question; message 0: none is open */
++	uint16_t result, error;
++	bool there;
++} qmi;
++
++/* A QMI answer: what it is, then pieces of a kind, a length and that many bytes. */
++static void
++qmi_packet(const uint8_t *data, uint32_t size)
++{
++	uint16_t token, message, length;
++
++	if (size < 7 || data[0] != 2) {
++		return;
++	}
++	memcpy(&token, data + 1, 2);
++	memcpy(&message, data + 3, 2);
++	if (qmi.message == 0 || token != qmi.token || message != qmi.message || qmi.there) {
++		return;
++	}
++	for (uint32_t at = 7; at + 3 <= size; at += 3u + length) {
++		memcpy(&length, data + at + 1, 2);
++		if (length > size - at - 3) {
++			return;
++		}
++		if (data[at] == 2 && length >= 4) {
++			memcpy(&qmi.result, data + at + 3, 2);
++			memcpy(&qmi.error, data + at + 5, 2);
++			qmi.there = true;
++			return;
++		}
++	}
++}
+ 
+ static void
+ router_packet(const uint8_t *data, uint32_t size)
+@@ -917,6 +958,15 @@
+ 		return;
+ 	}
+ 	memcpy(body, data + sizeof(head), MIN(head[5], sizeof(body)));
++	if (head[1] == 1 && head[7] == ROUTER_PORT) {
++		if (head[4] != 0) {
++			resume_node = head[2];
++		}
++		qmi_packet(data + sizeof(head), head[5]);
++	} else if (head[1] == 4 && body[1] == 0x301 && body[2] == 1) {
++		bus_node = body[3];
++		bus_port = body[4];
++	}
+ 	if (head[1] == 2) {
+ 		router_node = head[2];
+ 		router_greeted = true;          /* answered outside of glink_hear(): an answer may have to wait */
+@@ -936,6 +986,17 @@
+ 		router_answered = true;
+ 		printf("SWEET ADSP: hello of node %u %s\n", router_node,
+ 		    channel_send(&channels[IPCRTR], hello, sizeof(hello)) ? "answered" : "NOT answered");
++	}
++}
++
++static void
++router_resume(void)
++{
++	uint32_t resume[8 + 5] = { 1, 7, 1, 0xfffffffeu, 0, 20, resume_node, 0xfffffffeu, 7, 1, ROUTER_PORT };
++
++	if (resume_node != 0) {
++		resume_node = 0;
++		(void)channel_send(&channels[IPCRTR], resume, sizeof(resume));
+ 	}
+ }
+ 
+@@ -1560,6 +1621,373 @@
+ 	    i2s ? "PASSED IN PART: silence runs to the MI2S port, not to SLIMbus" : "FAILED");
+ }
+ 
++/* ---- step 3: SLIMbus, whose master is the DSP, and the codec on it ---- */
++
++#define PINS_PA                 0x03540000u     /* TLMM, west: from GPIO 64 on, 0x1000 each */
++#define PINS_SIZE               0x9000u
++#define PIN(n)                  (0x1000u * ((n) - 64))
++#define CODEC_RESET             64u             /* low: held in reset */
++#define BUS_PA                  0x171c0000u     /* slim@171c0000, qcom,slim-ngd; ours is device 1 */
++#define BUS_SIZE                0x4000u
++#define BUS_CONFIG              0x1000u
++#define BUS_STATUS              0x1004u
++#define BUS_QUEUE_CONFIG        0x1008u
++#define BUS_EVENTS_ON           0x1010u
++#define BUS_EVENTS              0x1014u
++#define BUS_EVENTS_CLEAR        0x1018u
++#define BUS_SEND                0x1030u
++#define BUS_RECEIVED            0x1070u
++#define EVENT_ERRORS            0x2e000000u     /* refused, buffer in use, not valid, device */
++#define EVENT_RECEIVED          (1u << 30)
++#define EVENT_SENT              (1u << 31)
++#define BUS_MESSAGE             40u             /* bytes, at most */
++#define BUS_MASTER              0xffu
++#define TO_USER                 2u              /* kinds of message */
++#define FROM_USER               6u
++#define M_CAPABILITY            0x00u           /* the master is there ... */
++#define M_SATELLITE             0x01u           /* ... and so are we */
++#define M_ADDRESS_QUERY         0x0du
++#define M_ADDRESS_REPLY         0x0eu
++#define M_REQUEST_VALUE         0x60u
++#define M_REPLY_VALUE           0x64u
++#define CODEC_REGISTERS         0x800u          /* where the codec's registers begin on the bus */
++
++static struct {
++	vm_offset_t base, pins;
++	uint32_t old_config, old_level;
++	bool selected, on, joined, master, sent, answered;
++	uint32_t error, lines;
++	uint8_t token, wanted;                  /* of the question; the kind of its answer */
++	uint8_t answer[BUS_MESSAGE];
++	uint32_t answer_size;
++} bus;
++
++static bool
++dsp_alive(void)
++{
++	return adsp.started && !(adsp.state & DSP_FATAL);
++}
++
++/* A question to the DSP's SLIMbus service. Its answer carries a result and an error, 16 bits each. */
++static bool
++bus_service(const char *what, uint16_t message, const uint8_t *more, uint16_t more_size)
++{
++	uint8_t packet[32 + 7 + 17] = { 0 }, *body = packet + 32;
++	uint32_t size = 7u + more_size, head[8] = { 1, 1, 1, ROUTER_PORT, 0, size, bus_node, bus_port };
++
++	if (size > sizeof(packet) - 32) {
++		return false;
++	}
++	qmi.there = false;
++	qmi.message = message;
++	qmi.token++;
++	memcpy(packet, head, sizeof(head));
++	memcpy(body + 1, &qmi.token, 2);
++	memcpy(body + 3, &message, 2);
++	memcpy(body + 5, &more_size, 2);
++	memcpy(body + 7, more, more_size);
++	if (channel_send(&channels[IPCRTR], packet, (32 + size + 3) & ~3u)) {
++		for (uint32_t ms = 0; ms < 2000 && !qmi.there && dsp_alive(); ms++) {
++			listen();
++			sleep_ms(1);
++		}
++	}
++	qmi.message = 0;
++	router_resume();
++	bool good = qmi.there && qmi.result == 0;
++	printf("SWEET ADSP: %s: %s (%#x, %#x)\n", what, good ? "done" : qmi.there ? "REFUSED" : "NO ANSWER", qmi.result, qmi.error);
++	return good;
++}
++
++static bool
++bus_power(bool on)
++{
++	const uint8_t request[7] = { 0x01, 4, 0, on ? 2 : 1 };
++
++	return bus_service(on ? "SLIMbus, on" : "SLIMbus, off", 0x21, request, sizeof(request));
++}
++
++/* What the bus has for us. Its registers may only be touched while the service keeps it on. */
++static void
++bus_hear(void)
++{
++	uint32_t events = rd32(bus.base, BUS_EVENTS), word[BUS_MESSAGE / 4] = { 0 };
++	uint8_t message[BUS_MESSAGE];
++
++	if (events == 0) {
++		return;
++	}
++	if (events & EVENT_RECEIVED) {
++		word[0] = rd32(bus.base, BUS_RECEIVED);
++		uint32_t size = word[0] & 0x1f;
++		for (uint32_t i = 1; i < (size + 3) / 4; i++) {
++			word[i] = rd32(bus.base, BUS_RECEIVED + 4 * i);
++		}
++		memcpy(message, word, sizeof(message));
++		if (bus.lines++ < 40) {
++			printf("SWEET ADSP: from the bus: %u bytes: %#x %#x %#x\n", size, word[0], word[1], word[2]);
++		}
++		if (word[0] >> 5 == 0x7ffffff) {        /* nothing answers there */
++			bus.error = events;
++		} else if (message[1] == M_CAPABILITY && message[0] >> 5 == FROM_USER) {
++			bus.master = true;
++		} else if (size >= 4 && bus.wanted != 0 && message[1] == bus.wanted && message[3] == bus.token &&
++		    message[0] >> 5 == (bus.wanted == M_ADDRESS_REPLY ? FROM_USER : 0)) {
++			memcpy(bus.answer, message, sizeof(message));
++			bus.answer_size = size;
++			bus.answered = true;
++		}
++	}
++	if (events & EVENT_ERRORS) {
++		bus.error = events;
++	} else if (events & EVENT_SENT) {
++		bus.sent = true;
++	}
++	wr32(bus.base, BUS_EVENTS_CLEAR, events);
++}
++
++static bool
++bus_wait(const bool *what, uint32_t ms)
++{
++	for (uint32_t waited = 0; waited < ms && !*what && bus.error == 0 && dsp_alive(); waited++) {
++		bus_hear();
++		if (!*what) {
++			listen();
++			sleep_ms(1);
++		}
++	}
++	return *what && bus.error == 0;
++}
++
++/* One message by the registers; its length counts its first three bytes too. */
++static bool
++bus_say(uint32_t kind, uint32_t message, uint32_t to, const uint8_t *more, uint32_t more_size)
++{
++	uint32_t word[4] = { 0 }, size = 3 + more_size;
++
++	if (size > sizeof(word) || !dsp_alive()) {
++		return false;
++	}
++	word[0] = size | kind << 5 | message << 8 | to << 16;
++	memcpy((uint8_t *)word + 3, more, more_size);
++	bus.sent = false;
++	bus.error = 0;
++	for (uint32_t i = 0; i < (size + 3) / 4; i++) {
++		wr32(bus.base, BUS_SEND + 4 * i, word[i]);
++	}
++	if (bus_wait(&bus.sent, 1000)) {
++		return true;
++	}
++	printf("SWEET ADSP: message %#x to %#x %s: events %#x, status %#x\n", message, to, bus.error ? "was REFUSED" : "is NOT SENT",
++	    bus.error, dsp_alive() ? rd32(bus.base, BUS_STATUS) : 0);
++	return false;
++}
++
++/* The master greets whenever its bus has started, also in between: it waits for our own greeting. */
++static bool
++bus_greet(void)
++{
++	static const uint8_t greeting[4] = { 0xd9, 0xc5, 1, 1 };
++
++	for (unsigned tries = 0; tries < 4; tries++) {
++		if (bus_say(FROM_USER, M_SATELLITE, BUS_MASTER, greeting, sizeof(greeting))) {
++			bus.master = false;
++			return true;
++		}
++		sleep_ms(10);
++	}
++	return false;
++}
++
++static bool
++bus_ask(uint32_t kind, uint32_t message, uint32_t to, uint8_t wanted, uint8_t *more, uint32_t more_size)
++{
++	if (bus.master && !bus_greet()) {
++		return false;
++	}
++	more[0] = ++bus.token;
++	bus.answered = false;
++	bus.wanted = wanted;
++	bool good = bus_say(kind, message, to, more, more_size) && bus_wait(&bus.answered, 1000);
++	bus.wanted = 0;
++	return good;
++}
++
++/* Which address the master gave a device. The codec may still be waking up. */
++static bool
++bus_find(const char *what, uint8_t part, uint8_t *address)
++{
++	uint8_t query[7] = { 0, 0x00, part, 0xa0, 0x01, 0x17, 0x02 };   /* the device tree's order */
++	static const uint8_t nobody[6];
++	uint64_t began = now_ms();
++	unsigned asked = 0;
++
++	do {
++		asked++;
++		if (bus_ask(TO_USER, M_ADDRESS_QUERY, BUS_MASTER, M_ADDRESS_REPLY, query, sizeof(query)) && bus.answer_size >= 11 &&
++		    memcmp(bus.answer + 4, nobody, sizeof(nobody)) != 0 && bus.answer[10] != 0xff) {
++			*address = bus.answer[10];
++			printf("SWEET ADSP: %s has address %#x (asked %u times)\n", what, *address, asked);
++			return true;
++		}
++		sleep_ms(20);
++	} while (now_ms() - began < 2000 && dsp_alive());
++	printf("SWEET ADSP: %s is NOT on the bus (asked %u times)\n", what, asked);
++	return false;
++}
++
++static bool
++codec_read(uint8_t codec, uint32_t reg, uint8_t *value)
++{
++	uint32_t what = (CODEC_REGISTERS + reg) << 4 | 1u << 3;         /* one byte */
++
++	for (unsigned tries = 0; tries < 3 && dsp_alive(); tries++) {
++		uint8_t request[3] = { 0, (uint8_t)what, (uint8_t)(what >> 8) };
++		if (bus_ask(0, M_REQUEST_VALUE, codec, M_REPLY_VALUE, request, sizeof(request)) && bus.answer_size >= 5) {
++			*value = bus.answer[4];
++			return true;
++		}
++		sleep_ms(5);
++	}
++	printf("SWEET ADSP: the codec's register %#x cannot be read\n", reg);
++	return false;
++}
++
++/* Its 1.8 V is a rail the phone runs on (PM8998 S4): on already. */
++static bool
++codec_wake(void)
++{
++	bus.pins = ml_io_map_unmappable(PINS_PA, PINS_SIZE, MAP_DEVICE);
++	if (bus.pins == 0) {
++		return false;
++	}
++	uint32_t config = rd32(bus.pins, PIN(CODEC_RESET)), level = rd32(bus.pins, PIN(CODEC_RESET) + 4);
++	printf("SWEET ADSP: the codec's reset pin: %#x, %#x; SLIMbus's pins: %#x %#x %#x\n", config, level, rd32(bus.pins, PIN(70)),
++	    rd32(bus.pins, PIN(71)), rd32(bus.pins, PIN(72)));
++	bus.old_config = config;
++	bus.old_level = level;
++	config = (config & ~0x3ffu) | 1u << 9 | 7u << 6;                /* a plain output, 16 mA */
++	wr32(bus.pins, PIN(CODEC_RESET) + 4, level & ~2u);
++	wr32(bus.pins, PIN(CODEC_RESET), config);
++	sleep_ms(20);
++	wr32(bus.pins, PIN(CODEC_RESET) + 4, level | 2u);
++	wr32(bus.pins, PIN(CODEC_RESET), config | 1);
++	sleep_ms(20);
++	level = rd32(bus.pins, PIN(CODEC_RESET) + 4);
++	printf("SWEET ADSP: the codec is %s (%#x, %#x)\n", (level & 1) ? "out of reset" : "STILL IN RESET",
++	    rd32(bus.pins, PIN(CODEC_RESET)), level);
++	return (level & 1) != 0;
++}
++
++static bool
++bus_open(void)
++{
++	/* the first bus, and there the DSP is master */
++	static const uint8_t select[14] = { 0x01, 4, 0, 0, 0, 0, 0, 0x10, 4, 0, 2, 0, 0, 0 };
++
++	for (uint32_t ms = 0; ms < 5000 && bus_port == 0 && dsp_alive(); ms++) {
++		listen();
++		router_hello();
++		sleep_ms(1);
++	}
++	if (bus_port == 0) {
++		printf("SWEET ADSP: the DSP has no SLIMbus service\n");
++		return false;
++	}
++	bus.selected = bus_service("the SLIMbus, chosen", 0x20, select, sizeof(select));
++	if (!bus.selected) {
++		return false;
++	}
++	for (unsigned tries = 0; tries < 4 && !bus.on; tries++) {
++		bus.on = bus_power(true);
++		if (!bus.on && !bus_power(false)) {
++			break;
++		}
++	}
++	if (!bus.on) {
++		return false;
++	}
++	announce("SLIMbus's registers");
++	bus.base = ml_io_map_unmappable(BUS_PA, BUS_SIZE, MAP_DEVICE);
++	if (bus.base == 0 || !dsp_alive()) {
++		return false;
++	}
++	uint32_t version = rd32(bus.base, 0) >> 16;
++	printf("SWEET ADSP: SLIMbus version %#x: config %#x, status %#x, queues %#x, events %#x of %#x\n", version,
++	    rd32(bus.base, BUS_CONFIG), rd32(bus.base, BUS_STATUS), rd32(bus.base, BUS_QUEUE_CONFIG), rd32(bus.base, BUS_EVENTS),
++	    rd32(bus.base, BUS_EVENTS_ON));
++	if (version == 0 || version == 0xffff) {                        /* version 1 has them elsewhere */
++		printf("SWEET ADSP: ... which is not the SLIMbus this is written for\n");
++		return false;
++	}
++	announce("our place on the bus");
++	bus.joined = true;
++	wr32(bus.base, BUS_EVENTS_CLEAR, 0xff000000u);
++	wr32(bus.base, BUS_EVENTS_ON, EVENT_ERRORS | EVENT_RECEIVED | EVENT_SENT);      /* no interrupt of ours: they are looked at */
++	for (unsigned tries = 0; tries < 4 && dsp_alive(); tries++) {
++		bus.error = 0;
++		wr32(bus.base, BUS_CONFIG, 1);                          /* by the registers, without its queues in memory */
++		bool heard = bus_wait(&bus.master, 1000);
++		if (!dsp_alive()) {
++			break;
++		}
++		uint32_t status = rd32(bus.base, BUS_STATUS);
++		printf("SWEET ADSP: the bus's master %s: config %#x, status %#x, events %#x\n", heard ? "greets" : "is silent",
++		    rd32(bus.base, BUS_CONFIG), status, bus.error);
++		if (heard) {
++			return bus_greet();
++		}
++		if (status & 2) {                                       /* we have an address: greeted before */
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++bus_close(void)
++{
++	if (bus.on && dsp_alive()) {
++		if (bus.joined) {
++			wr32(bus.base, BUS_EVENTS_ON, 0);
++			wr32(bus.base, BUS_CONFIG, 0);
++		}
++		bus.on = !bus_power(false);
++	}
++	if (bus.pins != 0) {
++		wr32(bus.pins, PIN(CODEC_RESET) + 4, bus.old_level);
++		wr32(bus.pins, PIN(CODEC_RESET), bus.old_config);
++		printf("SWEET ADSP: the codec's reset pin is given back\n");
++	}
++}
++
++/* Nothing is written to the codec, and no channel of sound is opened. */
++static void
++find_codec(void)
++{
++	static const uint8_t registers[5] = { 0x21, 0x22, 0x23, 0x24, 0x29 };
++	uint8_t codec = 0, interface = 0, value[5] = { 0 };
++	bool good = false;
++
++	printf("SWEET ADSP: [SPK3] start: SLIMbus and the codec's name\n");
++	announce("the codec, out of reset");
++	if (codec_wake() && bus_open()) {
++		good = bus_find("the codec", 1, &codec);
++		(void)bus_find("its interface", 0, &interface);
++		for (unsigned i = 0; i < sizeof(registers) && good; i++) {
++			good = codec_read(codec, registers[i], &value[i]);
++		}
++	}
++	bus_close();
++	uint32_t minor = value[0] | (uint32_t)value[1] << 8, major = value[2] | (uint32_t)value[3] << 8;
++	if (good) {
++		printf("SWEET ADSP: [SPK3] the codec says %#x, %#x, fuse %#x: %s\n", major, minor, value[4],
++		    major == 0x107 && minor == 1 ? "a WCD9335 v2.0, AS ON ANDROID" : "NOT the WCD9335 v2.0 Android found");
++	}
++	printf("SWEET ADSP: [SPK3] step 3 %s\n", good && major == 0x107 ? "PASSED" : codec != 0 ?
++	    "PASSED IN PART: the codec is on the bus" : "FAILED");
++}
++
+ /* ---- the steps ---- */
+ 
+ static bool
+@@ -1609,6 +2037,8 @@
+ 	printf("SWEET ADSP: [SPK1] step 1 %s\n", good ? "PASSED" : "FAILED");
+ 	if (good && wanted == 2) {
+ 		send_silence();
++	} else if (good && wanted == 3) {
++		find_codec();
+ 	}
+ 	while (adsp.started && !(adsp.state & DSP_FATAL)) {
+ 		listen();
+@@ -1624,7 +2054,7 @@
+ 	uint32_t wanted = 0;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || (wanted != 1 && wanted != 2)) {
++	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || wanted < 1 || wanted > 3) {
+ 		return;
+ 	}
+ 	if (kernel_thread_start(adsp_thread, (void *)(uintptr_t)wanted, &thread) == KERN_SUCCESS) {

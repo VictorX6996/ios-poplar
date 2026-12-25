@@ -1674,10 +1674,77 @@ accessoryupdaterd_fixes(void)
 }
 
 /*
- * The screen is 375x667 points with an iPhone X's gestures, which no iPhone was: SpringBoard finds no
- * home screen layout for it and takes the zoomed iPhone X one, made for 320x693. Its own override names
- * the layout made for 375x667, the iPhone 6's. Answered here and not stored, so it goes with the image.
+ * The lock screen places the date and the time by the kind of screen, and knows none of 375x667 without
+ * a home button: the date then starts 5 points above the time and runs into it. 2 is 375x667 with one.
  */
+static long
+cover_sheet_category(id self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return 2;
+}
+
+static void
+cover_sheet_fixes(void)
+{
+	(void)dlopen("/System/Library/PrivateFrameworks/CoverSheetKit.framework/CoverSheetKit", RTLD_LAZY);
+	Class c = objc_getClass("CSDeviceDetermination");
+	Method m = c != Nil ? class_getClassMethod(c, sel_registerName("effectiveCategory")) : NULL;
+	const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (types == NULL || (strcmp(types, "q16@0:8") != 0 && strcmp(types, "Q16@0:8") != 0)) {
+		console_say("poplar-inject: [10C.11] lock screen category types=%s, left alone\n",
+		    types != NULL ? types : "missing");
+		return;
+	}
+	method_setImplementation(m, (IMP)cover_sheet_category);
+	console_say("poplar-inject: [10C.11] lock screen layout for 375x667\n");
+}
+
+/*
+ * The screen is 375x667 points with an iPhone X's gestures, which no iPhone was, so SpringBoard takes it
+ * for a zoomed iPhone X (320x693). By that it lays out the home screen, sizes the widgets, and tells
+ * every app its safe area and its notch: a notch no status bar is made for, hence the red one. The answer
+ * is found once and kept (dispatch_once), so 1, the iPhone 6 (375x667, no notch), is put there before
+ * anybody asks. Only layouts go by it, the gestures do not.
+ */
+static void
+springboard_screen_kind(void)
+{
+	const uint32_t *code = dlsym(RTLD_DEFAULT, "SBHScreenTypeForCurrentDevice");
+	uintptr_t at[2];
+
+	/* adrp x8; ldr x8, [x8, #once]; cmn x8, #1; b.ne; adrp x8; ldr x0, [x8, #kept] */
+	if (code == NULL || (code[3] & 0xffc003ff) != 0xf9400108 || code[4] != 0xb100051f ||
+	    (code[5] & 0xff00001f) != 0x54000001 || (code[7] & 0xffc003ff) != 0xf9400100) {
+		console_say("poplar-inject: [10C.11] screen kind code differs, left alone\n");
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		uint32_t page = code[2 + 4 * i], load = code[3 + 4 * i];
+		int64_t pages = (int64_t)((page >> 5 & 0x7ffff) << 2 | (page >> 29 & 3));
+
+		if ((page & 0x9f00001f) != 0x90000008) {
+			console_say("poplar-inject: [10C.11] screen kind code differs, left alone\n");
+			return;
+		}
+		pages -= pages >> 20 << 21;
+		at[i] = ((uintptr_t)&code[2 + 4 * i] & ~(uintptr_t)0xfff) + (uintptr_t)(pages * 4096) +
+		    (load >> 10 & 0xfff) * 8;
+	}
+	if (*(volatile long *)at[0] != 0) {
+		console_say("poplar-inject: [10C.11] screen kind already found: %ld\n", *(volatile long *)at[1]);
+		return;
+	}
+	*(volatile long *)at[1] = 1;
+	__sync_synchronize();
+	*(volatile long *)at[0] = -1;
+	console_say("poplar-inject: [10C.11] screen kind for 375x667: %ld\n",
+	    ((long (*)(void))(uintptr_t)code)());
+}
+
+/* The home screen's own override of the same, left from before the above was found. */
 static CFStringRef
 springboard_screen_type(id self, SEL sel)
 {
@@ -1691,6 +1758,8 @@ springboard_fixes(void)
 {
 	Class defaults = objc_getClass("SBHomeScreenDefaults");
 
+	springboard_screen_kind();
+	cover_sheet_fixes();
 	/* its +initialize gives the class its getters: let that go first */
 	if (defaults != Nil) {
 		(void)((Class (*)(Class, SEL))objc_msgSend)(defaults, sel_registerName("class"));
@@ -1741,6 +1810,7 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "PosterBoard") == 0) {
 		posterboard_fixes(args);
+		cover_sheet_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "MediaRemoteUI") == 0) {

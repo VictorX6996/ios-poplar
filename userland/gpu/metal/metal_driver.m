@@ -5318,11 +5318,13 @@ enum {
 };
 
 /*
- * Stage 10C.10: why corners CoreAnimation clips for WebKit come out square. It draws the clip's mask
+ * Stage 10C.11: why corners CoreAnimation clips for WebKit come out square. It draws the clip's mask
  * into colour attachment 1 (labels with S1: a clear, a fill, then coverage multiplied in) and reads
- * it back while it draws the picture (labels with M1). Said for small targets only: the shape each
- * mask draw was given, and the mask as the picture finds it. Every other clip has its mask looked at
- * after each draw as well; a look ends the pass, so the clips between show it undisturbed.
+ * it back while it draws the picture (labels with M1). Round corners are the masks drawn with a mesh
+ * (Lln); 10C.10 showed that those without one, spinners and fades, are right. Said for meshes on small
+ * targets only: the shape the draw was given, and the mask as the picture finds it. Every other clip has
+ * its mask looked at before and after the mesh as well; a look ends the pass, so the clips between show
+ * it undisturbed.
  */
 static void
 rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned clip, const char *when)
@@ -5337,7 +5339,7 @@ rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned c
 		return;
 	}
 	if (MESA(texture_read, color[1], 0, 0, origin, whole, mask, (size_t)w * 4, error, sizeof(error)) != 0) {
-		rw_print("[10C.10] clip %u mask %s unreadable: %s\n", clip, when, error);
+		rw_print("[10C.11] clip %u mask %s unreadable: %s\n", clip, when, error);
 		free(mask);
 		return;
 	}
@@ -5350,7 +5352,7 @@ rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned c
 		}
 		*at++ = r + 1 < ROWS ? '/' : '\0';
 	}
-	rw_print("[10C.10] clip %u mask %s %ux%u %s\n", clip, when, w, h, rows);
+	rw_print("[10C.11] clip %u mask %s %ux%u %s\n", clip, when, w, h, rows);
 	free(mask);
 }
 
@@ -5366,7 +5368,7 @@ rw_clip_shape(HakiosMetalWork *work, const char *label, unsigned clip)
 	const size_t index_size = work->indexType ? 4 : 2;
 	const BOOL mesh = strstr(label, "Lln") != NULL;
 
-	rw_print("[10C.10] clip %u draw %s prim=%u start=%u n=%u x%u base=%u,%d index=%d cull=%u,%u scissor=%d:%u,%u,%u,%u "
+	rw_print("[10C.11] clip %u draw %s prim=%u start=%u n=%u x%u base=%u,%d index=%d cull=%u,%u scissor=%d:%u,%u,%u,%u "
 	    "view=%d:%.0f,%.0f,%.0f,%.0f clears=%x buf=%zu+%zu\n", clip, label, work->primitive, work->vertexStart,
 	    work->vertexCount, work->instanceCount, work->baseInstance, work->baseVertex, indices != NULL, work->cullMode,
 	    work->winding, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2], work->scissor[3],
@@ -5381,7 +5383,7 @@ rw_clip_shape(HakiosMetalWork *work, const char *label, unsigned clip)
 				break;
 			}
 			memcpy(box, bytes + at, sizeof(box));
-			rw_print("[10C.10] clip %u box %u: %g %g %g %g\n", clip, i, box[0], box[1], box[2], box[3]);
+			rw_print("[10C.11] clip %u box %u: %g %g %g %g\n", clip, i, box[0], box[1], box[2], box[3]);
 		}
 		return;
 	}
@@ -5437,7 +5439,7 @@ rw_clip_shape(HakiosMetalWork *work, const char *label, unsigned clip)
 		count[worth]++;
 		area[worth] += fabsf(twice) / 2;
 	}
-	rw_print("[10C.10] clip %u mesh none=%u/%.0f some=%u/%.0f full=%u/%.0f flat=%u outside=%u turns=%u,%u box=%g,%g-%g,%g "
+	rw_print("[10C.11] clip %u mesh none=%u/%.0f some=%u/%.0f full=%u/%.0f flat=%u outside=%u turns=%u,%u box=%g,%g-%g,%g "
 	    "first=%g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g\n", clip, count[0], area[0], count[1], area[1], count[2], area[2],
 	    flat, outside, turn[0], turn[1], low[0], low[1], high[0], high[1], first[0][0], first[0][1], first[0][2],
 	    first[1][0], first[1][1], first[1][2], first[2][0], first[2][1], first[2][2], first[3][0], first[3][1], first[3][2]);
@@ -5459,13 +5461,16 @@ rw_clip_before(HakiosMetalWork *work, struct rwa_texture *const *color, const ch
 	    [work->color[1] pixelFormat] != MTLPixelFormatBGRA8Unorm) {
 		return 0;
 	}
-	if (strstr(label, "S1X") != NULL && draws < 24) {
+	if (strstr(label, "S1X") != NULL && strstr(label, "Lln") != NULL && draws < 8) {
 		draws++;
+		if (clip % 2 == 0) {
+			rw_clip_mask(work, color, clip, "before");
+		}
 		rw_clip_shape(work, label, clip);
 		return clip % 2 == 0 ? clip : 0;
 	}
 	if (strstr(label, "M1") != NULL && draws > 0) {
-		rw_print("[10C.10] clip %u used by %s\n", clip, label);
+		rw_print("[10C.11] clip %u used by %s\n", clip, label);
 		rw_clip_mask(work, color, clip, "used");
 		clip++;
 		draws = 0;

@@ -1,7 +1,19 @@
 diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 --- a/bsd/dev/sweet_poplar_touch.c
 +++ b/bsd/dev/sweet_poplar_touch.c
-@@ -33,6 +33,8 @@
+@@ -23,8 +23,11 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <vm/memory_types.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ extern void sweet_cpufreq_touch_boost(void);
+@@ -33,6 +36,8 @@
  bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
  bool poplar_rpm_mss_proxy_votes(void);
  bool poplar_rpm_ddr(uint32_t khz);
@@ -10,7 +22,7 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
  bool poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv);
  
  /*
-@@ -374,14 +376,15 @@
+@@ -374,14 +379,15 @@
  	return acked && !err;
  }
  
@@ -29,7 +41,7 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
  	};
  	memcpy(w + 11, kvps, size);
  	rpm.resp_ready = false;
-@@ -453,7 +456,7 @@
+@@ -453,7 +459,7 @@
  	}
  
  	for (unsigned v = 0; v < sizeof(votes) / sizeof(votes[0]); v++) {
@@ -38,7 +50,7 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
  			rpm_release();
  			return false;
  		}
-@@ -470,9 +473,95 @@
+@@ -470,9 +476,98 @@
  	const uint32_t kvps[] = { 0x007a484bu, 4u, khz };
  
  	rpm_acquire();
@@ -81,10 +93,10 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 +
 +/* Count a clock against the 4.8 MHz quarter of the crystal (Sony's run_measurement()). */
 +static bool
-+clock_count(vm_offset_t gcc, uint32_t ticks, uint32_t *count)
++clock_count(vm_offset_t counter, uint32_t ticks, uint32_t *count)
 +{
-+	volatile uint32_t *control = (volatile uint32_t *)(gcc + 0x62004u);
-+	volatile uint32_t *status = (volatile uint32_t *)(gcc + 0x62008u);
++	volatile uint32_t *control = (volatile uint32_t *)(counter + 0x2004u);
++	volatile uint32_t *status = (volatile uint32_t *)(counter + 0x2008u);
 +
 +	for (unsigned run = 0; run < 2u; run++) {
 +		unsigned tries = 0;
@@ -102,19 +114,19 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 +	return true;
 +}
 +
-+/* The rates the memory and the buses really run at, from the clock controller's own counter. */
++/* The rates the memory and the buses really run at, from the clock controller's own counter. Only the
++ * two pages it is in, and not with ml_io_map(): that takes from 8 MB all the drivers share, never gives
++ * back, and panics when they are gone. */
 +void
 +poplar_clocks_look(const char *when)
 +{
 +	static const uint32_t select[] = { 0x14eu, 0x0u, 0xeu };        /* BIMC, SNOC, CNOC */
-+	vm_offset_t gcc = ml_io_map(0x00100000u, 0x63000u);
++	vm_offset_t counter = ml_io_map_unmappable(0x00160000u, 0x4000u, VM_WIMG_IO);
++	vm_offset_t divider = ml_io_map_unmappable(0x00140000u, 0x4000u, VM_WIMG_IO);
 +	uint32_t khz[3] = { 0 };
 +
-+	if (!gcc) {
-+		return;
-+	}
-+	volatile uint32_t *mux = (volatile uint32_t *)(gcc + 0x62000u);
-+	volatile uint32_t *crystal = (volatile uint32_t *)(gcc + 0x43008u);
++	volatile uint32_t *mux = (volatile uint32_t *)(counter + 0x2000u);
++	volatile uint32_t *crystal = (volatile uint32_t *)(divider + 0x3008u);
 +	uint32_t mux_was = *mux, crystal_was = *crystal;
 +
 +	*crystal = crystal_was | 1u;
@@ -125,12 +137,15 @@ diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		delay(10);
 +		/* a clock that is off leaves the counter as it was */
-+		if (clock_count(gcc, 0x1000u, &few) && clock_count(gcc, 0x10000u, &many) && few != many) {
++		if (clock_count(counter, 0x1000u, &few) && clock_count(counter, 0x10000u, &many) && few != many) {
 +			khz[c] = (uint32_t)((many * 10ULL + 15u) * 4800u / (0x10000u * 10u + 35u));
 +		}
 +	}
 +	*mux = mux_was;
 +	*crystal = crystal_was;
++	__asm__ volatile("dsb sy" ::: "memory");
++	ml_io_unmap(counter, 0x4000u);
++	ml_io_unmap(divider, 0x4000u);
 +	printf("SWEET RPM: [10C.13] clocks %s: BIMC %u, SNOC %u, CNOC %u kHz\n", when, khz[0], khz[1], khz[2]);
  }
  

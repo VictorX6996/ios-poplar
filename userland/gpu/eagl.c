@@ -258,6 +258,9 @@ struct eagl {
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
 	GLuint writer;                  /* ... and one to copy a frame into its surface with (blit_targets) */
+	GLuint panels[2];               /* textures that are the panel's buffers (panel_draw()) */
+	IOSurfaceRef panel_of[2];       /* ... and the display's surface each goes with (held) */
+	unsigned shrunk, unshrunk;
 	GLuint program;                 /* the one in use, as CoreAnimation has it */
 	GLuint plain, lookup;           /* programs of ours for when that is none (plain_draw_begin()) */
 	GLint plain_matrix, plain_textured, lookup_matrix;
@@ -356,6 +359,8 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  * Boot-arg glblit=0: the surface's memory, as before.
  */
 static int blit_targets = 1;
+static int shrink_targets;              /* backboardd: the kernel has buffers of the panel's size for the display's surfaces (panel_draw()) */
+static uint32_t panel_ids[2];
 static int target_rgba = 1;             /* boot-arg gltarget_bgra=1: 0 (keep GL_RGBA so a5xx 2D BLIT2D handles glCopyTexSubImage2D) */
 /*
  * A frame that is handed to the display must have been drawn. The display's driver waits for
@@ -1024,6 +1029,112 @@ say_picture(const char *what, unsigned id, const uint8_t (*points)[4], bool blue
 	}
 }
 
+#define SCREEN_WIDTH            1125
+#define SCREEN_HEIGHT           2001
+#define PANEL_WIDTH             1080
+#define PANEL_HEIGHT            1920
+#ifndef GL_LINEAR
+#define GL_LINEAR               0x2601
+#endif
+
+/* The kernel is told (SweetSurface.cpp) which of the panel's buffers holds a surface's picture; 0: none does. */
+static void
+panel_tell(IOSurfaceRef surface, int panel)
+{
+	CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &panel);
+
+	if (number != NULL) {
+		IOSurfaceSetValue(surface, CFSTR("PoplarPanel"), number);
+		CFRelease(number);
+	}
+}
+
+/*
+ * Which of the panel's buffers goes with this surface: the first two of the screen's size have one, and
+ * keep it for as long as they are drawn into. -1: none.
+ */
+static int
+panel_for(struct eagl *e, struct image *image)
+{
+	static struct eagl *owner;
+	int unused = -1;
+
+	if (!shrink_targets || image->width != SCREEN_WIDTH || image->height != SCREEN_HEIGHT || (owner != NULL && owner != e)) {
+		return -1;
+	}
+	for (int i = 0; i < 2; i++) {
+		bool there = false;
+
+		if (e->panel_of[i] != NULL && IOSurfaceGetID(e->panel_of[i]) == IOSurfaceGetID(image->surface)) {
+			return i;
+		}
+		for (unsigned n = 0; n < e->image_count && e->panel_of[i] != NULL && !there; n++) {
+			there = e->images[n].target && IOSurfaceGetID(e->images[n].surface) == IOSurfaceGetID(e->panel_of[i]);
+		}
+		if (!there && unused < 0) {
+			unused = i;
+		}
+	}
+	if (unused < 0) {
+		return -1;
+	}
+	if (e->panels[unused] == 0) {
+		GLint bound = 0;
+		bool good;
+
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		glGenTextures(1, &e->panels[unused]);
+		glBindTexture(GL_TEXTURE_2D, e->panels[unused]);
+		good = poplar_gl_surface_texture(e->gl, panel_ids[unused]);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+		if (!good) {
+			say("poplar-gl: [10C.15] the panel's buffer %u is no texture: the CPU shrinks the picture\n", panel_ids[unused]);
+			glDeleteTextures(1, &e->panels[unused]);
+			e->panels[unused] = 0;
+			shrink_targets = 0;
+			return -1;
+		}
+	}
+	owner = e;
+	if (e->panel_of[unused] != NULL) {
+		panel_tell(e->panel_of[unused], 0);
+		CFRelease(e->panel_of[unused]);
+	}
+	e->panel_of[unused] = (IOSurfaceRef)CFRetain(image->surface);
+	panel_tell(image->surface, unused + 1);
+	say("poplar-gl: [10C.15] surface %u is shrunk into buffer %u\n", IOSurfaceGetID(image->surface), panel_ids[unused]);
+	return unused;
+}
+
+/*
+ * The finished picture, shrunk by the GPU to the panel's size into memory the display can show as it
+ * is; without it the kernel does that, on the CPU, after cleaning 9 MB out of its caches. Not while the
+ * display still shows that buffer: such a frame is left to the kernel. It is read from the surface, so
+ * that it comes after the copy into that; the framebuffers are bound, and put back, by the caller.
+ */
+static void
+panel_draw(struct eagl *e, struct image *image)
+{
+	int panel = panel_for(e, image);
+	unsigned unused = 0;
+	size_t length = sizeof(unused);
+
+	if (panel < 0) {
+		return;
+	}
+	if (sysctlbyname("kern.poplar_panels_free", &unused, &length, NULL, 0) != 0 || (unused & 1u << panel) == 0) {
+		e->unshrunk++;
+	} else {
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->panels[panel], 0);
+		glBlitFramebuffer(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0, PANEL_WIDTH, PANEL_HEIGHT, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		e->shrunk++;
+	}
+	if ((e->shrunk + e->unshrunk) % 480 == 1) {
+		say("poplar-gl: [10C.15] %u pictures shrunk here, %u left to the kernel, the buffer being shown\n", e->shrunk, e->unshrunk);
+	}
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -1057,6 +1168,10 @@ target_to_surface(struct eagl *e, struct image *image)
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		if (layer_probe) trace_blit(e, image);
+		if (IOSurfaceLock(surface, 0, NULL) == 0) {     /* (its seed: before anything reads it) */
+			IOSurfaceUnlock(surface, 0, NULL);
+		}
+		panel_draw(e, image);
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		if (scissored) {
@@ -1064,9 +1179,6 @@ target_to_surface(struct eagl *e, struct image *image)
 		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
-			IOSurfaceUnlock(surface, 0, NULL);
-		}
 		return;
 	}
 	if (image->shared) {
@@ -4634,6 +4746,15 @@ my_dealloc(id self, SEL selector)
 				contexts[i] = NULL;
 			}
 		}
+		if (e->panel_of[0] != NULL || e->panel_of[1] != NULL) {
+			for (int i = 0; i < 2; i++) {
+				if (e->panel_of[i] != NULL) {
+					panel_tell(e->panel_of[i], 0);
+					CFRelease(e->panel_of[i]);
+				}
+			}
+			shrink_targets = 0;     /* (backboardd's own context stays; another would have to ask anew) */
+		}
 		if (current == e) {
 			poplar_gl_make_current(NULL);
 			current = NULL;
@@ -4667,6 +4788,37 @@ display_waits(void)
 	}
 	IOObjectRelease(display);
 	return waits;
+}
+
+/* The buffers of the panel's size that the kernel has for backboardd to shrink the picture into, if it has. */
+static void
+panels_find(void)
+{
+	io_service_t display;
+	CFTypeRef ids;
+	const char *name = getprogname();
+
+	if (name == NULL || strcmp(name, "backboardd") != 0 ||
+	    (display = IOServiceGetMatchingService(0, IOServiceMatching("IOMobileFramebuffer"))) == 0) {
+		return;
+	}
+	ids = IORegistryEntryCreateCFProperty(display, CFSTR("PoplarPanels"), kCFAllocatorDefault, 0);
+	if (ids != NULL && CFGetTypeID(ids) == CFArrayGetTypeID() && CFArrayGetCount(ids) == 2) {
+		shrink_targets = 1;
+		for (int i = 0; i < 2; i++) {
+			CFTypeRef number = CFArrayGetValueAtIndex(ids, i);
+
+			if (CFGetTypeID(number) != CFNumberGetTypeID() || !CFNumberGetValue(number, kCFNumberSInt32Type, &panel_ids[i])) {
+				shrink_targets = 0;
+			}
+		}
+	}
+	if (ids != NULL) {
+		CFRelease(ids);
+	}
+	IOObjectRelease(display);
+	say("poplar-gl: [10C.15] the panel's buffers: %u, %u: the picture is shrunk by the %s\n", panel_ids[0], panel_ids[1],
+	    shrink_targets ? "GPU" : "CPU");
 }
 
 __attribute__((constructor)) static void
@@ -4748,6 +4900,7 @@ install(void)
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
 		}

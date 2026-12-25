@@ -1,0 +1,468 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5634,6 +5634,17 @@
+ static int poplar_settings_epoch;
+ SYSCTL_INT(_kern, OID_AUTO, poplar_settings_epoch, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &poplar_settings_epoch, 0, "Preferences launch counter for layer tracing");
++
++/* Which of the buffers the GPU shrinks the picture into (SweetFramebuffer.cpp) are off the screen, a bit each. */
++extern unsigned sweet_fb_panels_free(void);
++static int
++poplar_panels_free SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	return sysctl_io_number(req, sweet_fb_panels_free(), sizeof(unsigned), NULL, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, poplar_panels_free, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, poplar_panels_free, "IU", "Panel buffers that are off the screen");
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
+     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+ 
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -993,7 +993,7 @@
+ 	if (!s->wrapped) {
+ 		IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
+ 		uint64_t want = round_page_64((uint64_t)s->allocSize + 64ull * s->bytesPerRow);
+-		if (bmd != NULL && bmd->getLength() >= want) {
++		if ((bmd != NULL && bmd->getLength() >= want) || (s->guarded && s->memory->getLength() >= want)) {
+ 			size = want;
+ 		} else {
+ 			s->release();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -67,6 +67,7 @@
+ extern "C" {
+ vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ void sweet_fb_panic_unflip(void);
++unsigned sweet_fb_panels_free(void);
+ int sweet_spmi_wled_init(uint16_t *boot_level_out);
+ int sweet_spmi_wled_set(uint16_t level_12b, bool enable);
+ }
+@@ -113,6 +114,19 @@
+ #define SWEET_FB_VSYNC_NS               16666667ULL
+ #define SWEET_FB_SLOTS                  3u
+ #define SWEET_FB_SLOT_STRIDE            0x00800000ULL
++/*
++ * The GPU shrinks the picture to the panel's size, into two buffers of its own that are then shown as
++ * they are; backboardd (userland/gpu/eagl.c) has one for each of its two display surfaces. They take the
++ * third slot's place and what is behind it in the 36 MB at 0x9d400000: their rows are a multiple of 256
++ * bytes, and 64 spare ones follow each. The CPU is left two slots, for whatever they do not hold.
++ */
++#define SWEET_FB_PANELS                 2u
++#define SWEET_FB_SCANS                  (2u + SWEET_FB_PANELS)
++#define SWEET_FB_PANEL_ROW              4352u
++#define SWEET_FB_PANEL_SPARE            64u
++#define SWEET_FB_PANEL_SIZE             (SWEET_FB_PANEL_ROW * (1920ULL + SWEET_FB_PANEL_SPARE))
++#define SWEET_FB_REGION_SIZE            0x02400000ULL
++#define SWEET_FB_NO_SLOT                (~0u)
+ #define SWEET_FB_MAX_NITS               500u
+ 
+ static void
+@@ -287,10 +301,14 @@
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOBufferMemoryDescriptor *fShadowMem; /* cached composition shadow buffer */
+ 	uintptr_t     fShadow;
+-	uint64_t      fSlotPhys[SWEET_FB_SLOTS]; /* scanout slots in cont_splash_mem */
++	uint64_t      fSlotPhys[SWEET_FB_SCANS]; /* scanout slots in cont_splash_mem */
+ 	IOMemoryDescriptor *fExtraDesc[SWEET_FB_SLOTS - 1];
+ 	IOMemoryMap  *fExtraMap[SWEET_FB_SLOTS - 1];
+-	uintptr_t     fSlotPixels[SWEET_FB_SLOTS];
++	uintptr_t     fSlotPixels[SWEET_FB_SCANS];
++	uint32_t      fSlotRow[SWEET_FB_SCANS];
++	uint32_t      fCpuSlots;        /* 3, or 2 with the GPU's buffers after them */
++	SweetSurface *fPanel[SWEET_FB_PANELS];
++	uint32_t      fPriorIdx;        /* the slot shown before fFlipIdx, until the display has let go of it */
+ 	volatile uint32_t *fCtl0;       /* MDP5 CTL_0 (0x0c902000) */
+ 	volatile uint32_t *fVig0;       /* MDP5 VIG_0 (0x0c905000) */
+ 	bool          fDirect;
+@@ -340,6 +358,11 @@
+ 	bool composeFrame(const uint8_t *rec, uintptr_t dstBase, bool direct, FrameTiming &t);
+ 	bool waitForFlush(uint32_t &polls, uint32_t &bits);
+ 	void seedSlot(uintptr_t dst, FrameTiming &t);
++	void makePanels(void);
++	uint32_t freeSlot(void);
++	uint32_t panelOf(const uint8_t *rec);
++	bool panelDrawn(const uint8_t *rec, uint32_t slot, FrameTiming &t);
++	void scan(uint32_t slot);
+ 	bool present(const uint8_t *rec, uint32_t doneID);
+ 	void applyBacklight(void);
+ 	void setBrightnessFixed(uint32_t fp);
+@@ -369,6 +392,7 @@
+ static volatile uint32_t *gSweetCtl0;
+ static volatile uint32_t *gSweetVig0;
+ static uint64_t gSweetBasePA;
++static uint32_t gSweetStride;   /* VIG_0's strides as the boot loader set them; 0: they never change */
+ 
+ extern "C" void
+ sweet_fb_panic_unflip(void)
+@@ -385,6 +409,9 @@
+ 	}
+ 	if (__atomic_exchange_n(&unflipped, 1, __ATOMIC_ACQ_REL) != 0) {
+ 		return;
++	}
++	if (gSweetStride != 0u) {
++		vig0[0x24 / 4] = gSweetStride;
+ 	}
+ 	vig0[0x14 / 4] = (uint32_t)basePA;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -407,9 +434,12 @@
+ 		    pixels + (uint64_t)y * rowBytes, (size_t)copyW * 4);
+ 	}
+ 	if (fb->fShadow != 0) {
+-		uint32_t idx = (fb->fFlipReady && fb->fFlipIdx < SWEET_FB_SLOTS) ? fb->fFlipIdx : 0u;
++		uint32_t idx = (fb->fFlipReady && fb->fFlipIdx < SWEET_FB_SCANS) ? fb->fFlipIdx : 0u;
+ 		uintptr_t scanVA = fb->fSlotPixels[idx] != 0 ? fb->fSlotPixels[idx] : fb->fPixels;
+-		memcpy((void *)scanVA, (const void *)fb->fShadow, (size_t)fb->fRowBytes * fb->fHeight);
++		for (uint32_t y = 0; y < fb->fHeight; y++) {
++			memcpy((void *)(scanVA + (uint64_t)y * fb->fSlotRow[idx]),
++			    (const void *)(fb->fShadow + (uint64_t)y * fb->fRowBytes), (size_t)fb->fWidth * 4);
++		}
+ 		__asm__ volatile("dsb sy" ::: "memory");
+ 	}
+ 	return true;
+@@ -547,6 +577,12 @@
+ 	bzero(fSlotPixels, sizeof(fSlotPixels));
+ 	fSlotPhys[0] = fPhys;
+ 	fSlotPixels[0] = fPixels;
++	for (uint32_t si = 0; si < SWEET_FB_SCANS; si++) {
++		fSlotRow[si] = fRowBytes;
++	}
++	fCpuSlots = SWEET_FB_SLOTS;
++	bzero(fPanel, sizeof(fPanel));
++	fPriorIdx = SWEET_FB_NO_SLOT;
+ 	fCtl0 = NULL;
+ 	fVig0 = NULL;
+ 	fFlipReady = false;
+@@ -615,6 +651,7 @@
+ 				gSweetCtl0 = fCtl0;
+ 				gSweetVig0 = fVig0;
+ 				gSweetBasePA = fPhys;
++				makePanels();
+ 			}
+ 		}
+ 	}
+@@ -915,7 +952,7 @@
+ 			bzero((void *)fb->fPixels, (size_t)fb->fRowBytes * fb->fHeight);
+ 			__asm__ volatile("dsb sy" ::: "memory");
+ 			if (fb->fFlipReady && fb->fFlipIdx != 0u) {
+-				fb->fVig0[0x14 / 4] = (uint32_t)fb->fPhys;
++				fb->scan(0u);
+ 				__asm__ volatile("dsb sy" ::: "memory");
+ 				fb->fCtl0[0x18 / 4] = 0x20001u;
+ 				__asm__ volatile("dsb sy" ::: "memory");
+@@ -1474,6 +1511,7 @@
+ AppleCLCD::waitForFlush(uint32_t &polls, uint32_t &bits)
+ {
+ 	uint64_t deadline = mach_absolute_time() + 2ULL * fVsyncPeriod;
++	uint32_t prior = fPriorIdx;
+ 	while ((bits = fCtl0[0x18 / 4] & 0x20001u) != 0u) {
+ 		polls++;
+ 		if (mach_absolute_time() >= deadline) {
+@@ -1481,7 +1519,153 @@
+ 		}
+ 		IOSleep(1);
+ 	}
++	if (prior != SWEET_FB_NO_SLOT) {
++		__atomic_store_n(&fPriorIdx, SWEET_FB_NO_SLOT, __ATOMIC_RELEASE);
++	}
+ 	return true;
++}
++
++/* The display takes its picture from there once CTL_0 is told (its flush bits). */
++void
++AppleCLCD::scan(uint32_t slot)
++{
++	if (fCpuSlots != SWEET_FB_SLOTS) {
++		fVig0[0x24 / 4] = (gSweetStride & 0xffff0000u) | fSlotRow[slot];
++	}
++	fVig0[0x14 / 4] = (uint32_t)fSlotPhys[slot];
++}
++
++/* A slot for the CPU to draw into, neither shown nor about to be; SWEET_FB_NO_SLOT: none until a flip is through. */
++uint32_t
++AppleCLCD::freeSlot(void)
++{
++	for (uint32_t i = 0; i < fCpuSlots; i++) {
++		if (i != fFlipIdx && i != fPriorIdx) {
++			return i;
++		}
++	}
++	return SWEET_FB_NO_SLOT;
++}
++
++/* The buffers the GPU shrinks the picture into (boot-arg sweetfb_panel=0: none, the CPU does it). */
++void
++AppleCLCD::makePanels(void)
++{
++	uint32_t on = 1u, stride = fVig0[0x24 / 4];
++	uint64_t at = fPhys + 2ULL * SWEET_FB_SLOT_STRIDE;
++	OSArray *ids = OSArray::withCapacity(SWEET_FB_PANELS);
++
++	(void)PE_parse_boot_argn("sweetfb_panel", &on, sizeof(on));
++	bool good = on != 0u && ids != NULL && fDirect && fScale && fWidth == 1080u && fHeight == 1920u &&
++	    (stride & 0xffffu) == fRowBytes &&
++	    2ULL * SWEET_FB_SLOT_STRIDE + SWEET_FB_PANELS * SWEET_FB_PANEL_SIZE <= SWEET_FB_REGION_SIZE;
++	for (uint32_t i = 0; good && i < SWEET_FB_PANELS; i++) {
++		fPanel[i] = sweet_surface_create_physical(at + i * SWEET_FB_PANEL_SIZE, fWidth, fHeight,
++		    SWEET_FB_PANEL_ROW, SWEET_FB_FORMAT_BGRA, SWEET_FB_PANEL_SPARE);
++		OSNumber *id = fPanel[i] != NULL ? OSNumber::withNumber(fPanel[i]->id, 32) : NULL;
++		good = id != NULL && fPanel[i]->kernelAddress() != 0 && ids->setObject(id);
++		OSSafeReleaseNULL(id);
++	}
++	for (uint32_t i = 0; good && i < SWEET_FB_PANELS; i++) {
++		fSlotPhys[2u + i] = at + i * SWEET_FB_PANEL_SIZE;
++		fSlotPixels[2u + i] = fPanel[i]->kernelAddress();
++		fSlotRow[2u + i] = SWEET_FB_PANEL_ROW;
++	}
++	if (good) {
++		gSweetStride = stride;
++		fCpuSlots = 2u;
++		setProperty("PoplarPanels", ids);
++	}
++	OSSafeReleaseNULL(ids);
++	IOLog("SWEET FB: [10C.15] the picture is shrunk by the %s: strides %#x, buffers %u and %u at 0x%llx\n",
++	    good ? "GPU" : "CPU", stride, fPanel[0] != NULL ? fPanel[0]->id : 0u, fPanel[1] != NULL ? fPanel[1]->id : 0u, at);
++}
++
++/* Which of those buffers may be drawn into: not shown, and not waiting for the display to let go of it. */
++extern "C" unsigned
++sweet_fb_panels_free(void)
++{
++	AppleCLCD *fb = gSweetFB;
++	unsigned mask = 0;
++
++	if (fb == NULL || !fb->fFlipReady || fb->fCpuSlots == SWEET_FB_SLOTS) {
++		return 0;
++	}
++	/* (in this order: present() writes the other before it) */
++	uint32_t shown = __atomic_load_n(&fb->fFlipIdx, __ATOMIC_ACQUIRE);
++	uint32_t prior = __atomic_load_n(&fb->fPriorIdx, __ATOMIC_ACQUIRE);
++	for (uint32_t i = 0; i < SWEET_FB_PANELS; i++) {
++		if (2u + i != shown && 2u + i != prior) {
++			mask |= 1u << i;
++		}
++	}
++	return mask;
++}
++
++/*
++ * The slot that holds this very picture shrunk by the GPU, or SWEET_FB_NO_SLOT: then the CPU does it.
++ * That is so for one layer over the whole screen whose buffer was drawn with it or after it.
++ */
++uint32_t
++AppleCLCD::panelOf(const uint8_t *rec)
++{
++	static const char *const reasons[] = { "", "several layers", "not the whole screen", "no buffer for it", "drawn after its buffer" };
++	static uint32_t counts[5], frames;
++	uint32_t mask = get32(rec, 0x104), slot = SWEET_FB_NO_SLOT, why = 0;
++
++	if (fCpuSlots == SWEET_FB_SLOTS || !fConsolePaused) {
++		return slot;
++	}
++	if (sweet_layers_shown(rec) != 1u) {
++		why = 1u;
++	}
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS && why == 0u && slot == SWEET_FB_NO_SLOT; i++) {
++		uint32_t id = get32(rec, 0x54 + 4 * i);
++		const uint8_t *a = rec + 0x64 + 16 * i, *b = rec + 0xc4 + 16 * i;
++
++		if ((mask & (1u << i)) == 0u || id == 0u) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (s == NULL || s->width != fLogicalW || s->height != fLogicalH || get32(a, 0) != 0u || get32(a, 4) != 0u ||
++		    get32(b, 0) != 0u || get32(b, 4) != 0u || get32(b, 8) != fLogicalW || get32(b, 12) != fLogicalH) {
++			why = 2u;
++		} else if (s->panel == 0u || s->panel > SWEET_FB_PANELS) {
++			why = 3u;
++		} else {
++			uint32_t wrote = s->wrote, shrunk = fPanel[s->panel - 1u]->wrote;
++
++			if (wrote == 0u || shrunk == 0u || (int32_t)(shrunk - wrote) < 0) {
++				why = 4u;
++			} else {
++				slot = 1u + s->panel;
++			}
++		}
++		OSSafeReleaseNULL(s);
++	}
++	counts[why]++;
++	if (++frames % 240u == 1u || (why != 0u && counts[why] <= 4u)) {
++		IOLog("SWEET FB: [10C.15] shrunk by the GPU %u; by the CPU: %u %s, %u %s, %u %s, %u %s\n", counts[0], counts[1], reasons[1],
++		    counts[2], reasons[2], counts[3], reasons[3], counts[4], reasons[4]);
++	}
++	return slot;
++}
++
++/* composeFrame() for such a slot: there is only the GPU to wait for. Nobody has its pixels in a cache. */
++bool
++AppleCLCD::panelDrawn(const uint8_t *rec, uint32_t slot, FrameTiming &t)
++{
++	SweetSurface *panel = fPanel[slot - 2u];
++	uint64_t before = mach_absolute_time();
++	uint32_t fence = panel->wrote;
++
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS && t.firstSurface == 0u; i++) {
++		t.firstSurface = (get32(rec, 0x104) & (1u << i)) != 0u ? get32(rec, 0x54 + 4 * i) : 0u;
++	}
++	panel->flushed = fence;
++	t.gpuTimeout = !poplar_surface_drawn(panel, fence, 100);
++	t.gpu += mach_absolute_time() - before;
++	return !t.gpuTimeout;
+ }
+ 
+ void
+@@ -1489,7 +1673,10 @@
+ {
+ 	/* A partial first layer needs the displayed pixels, not the old slot contents. */
+ 	uint64_t start = mach_absolute_time();
+-	memcpy((void *)dst, (const void *)fSlotPixels[fFlipIdx], (size_t)fRowBytes * fHeight);
++	for (uint32_t y = 0; y < fHeight; y++) {
++		memcpy((void *)(dst + (uint64_t)y * fRowBytes),
++		    (const void *)(fSlotPixels[fFlipIdx] + (uint64_t)y * fSlotRow[fFlipIdx]), (size_t)fWidth * 4);
++	}
+ 	t.copy += mach_absolute_time() - start;
+ }
+ 
+@@ -1535,23 +1722,37 @@
+ 	bool toSlot = flip && fDirect;
+ 	/* Layers are blended in cached memory: reading a write-combined slot back is slow. */
+ 	bool direct = toSlot && (fShadow == 0 || sweet_layers_shown(rec) <= 1u);
+-	uint32_t next = (fFlipIdx + 1u) % SWEET_FB_SLOTS;
+-	uintptr_t dst = direct ? fSlotPixels[next] : (fShadow != 0 ? fShadow : fPixels);
+ 	uint32_t prev = fFlipIdx, prePolls = 0, postPolls = 0, preBits = 0, postBits = 0;
+-	bool pipeline = toSlot && fPresenterOn && fAsyncFlip && SWEET_FB_SLOTS == 3;
++	bool pipeline = toSlot && fPresenterOn && fAsyncFlip;
+ 	bool overlap = pipeline && fOutstanding;
+ 	bool ready = !flip || overlap || waitForFlush(prePolls, preBits);
++	uint32_t next = toSlot ? panelOf(rec) : SWEET_FB_NO_SLOT;
++	bool shrunk = next != SWEET_FB_NO_SLOT;
++	if (!shrunk) {
++		next = freeSlot();
++	}
++	if (next == SWEET_FB_NO_SLOT && direct) {
++		/* one of the CPU's two slots is shown and the other about to be: its turn first */
++		ready = fOutstanding && retireFlip(false) && ready;
++		overlap = false;
++		next = freeSlot();
++	}
++	ready = ready && (next != SWEET_FB_NO_SLOT || !direct);
++	uintptr_t dst = !direct ? (fShadow != 0 ? fShadow : fPixels) : ready ? fSlotPixels[next] : 0;
+ 	uint32_t priorBase = flip ? fVig0[0x14 / 4] : 0;
+ 	uint64_t begin = mach_absolute_time();
+ 	t.pre = begin - start;
+-	bool drew = ready && composeFrame(rec, dst, direct, t);
++	bool drew = ready && (shrunk ? panelDrawn(rec, next, t) : composeFrame(rec, dst, direct, t));
+ 	uint64_t composed = mach_absolute_time();
+ 	uint64_t tick = 0, submitted = 0;
+-	/* With one pending flip, (pending+1)%3 is the free slot. The
+-	 * previous displayed slot remains untouched until CTL clears. */
++	/* The previous displayed slot remains untouched until CTL clears. */
+ 	if (fOutstanding) {
+ 		ready = retireFlip(overlap) && ready;
+ 		t.pre += mach_absolute_time() - composed;
++	}
++	if (next == SWEET_FB_NO_SLOT) {
++		next = freeSlot();      /* (drawn in the shadow: any slot does now) */
++		ready = ready && next != SWEET_FB_NO_SLOT;
+ 	}
+ 	bool flushed = ready && !t.gpuTimeout && !panic_active();
+ 	IOLockLock(fLock);
+@@ -1568,11 +1769,12 @@
+ 			tick = __atomic_load_n(&fLastTick, __ATOMIC_ACQUIRE);
+ 			uint64_t submit = mach_absolute_time();
+ 			submitted = submit;
+-			fVig0[0x14 / 4] = (uint32_t)fSlotPhys[next];
++			__atomic_store_n(&fPriorIdx, prev, __ATOMIC_RELEASE);
++			scan(next);
+ 			__asm__ volatile("dsb sy" ::: "memory");
+ 			fCtl0[0x18 / 4] = 0x20001u;
+ 			__asm__ volatile("dsb sy" ::: "memory");
+-			fFlipIdx = next;
++			__atomic_store_n(&fFlipIdx, next, __ATOMIC_RELEASE);
+ 			if (pipeline) {
+ 				fOutstandingID = doneID;
+ 				fSubmittedAt = submit;
+@@ -2044,4 +2246,10 @@
+ sweet_fb_panic_unflip(void)
+ {
+ }
++
++extern "C" unsigned
++sweet_fb_panels_free(void)
++{
++	return 0;
++}
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -257,7 +257,7 @@
+ 
+ SweetSurface *
+ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+-    uint32_t bytesPerRow, uint32_t pixelFormat)
++    uint32_t bytesPerRow, uint32_t pixelFormat, uint32_t spare)
+ {
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+@@ -270,7 +270,9 @@
+ 	s->elementWidth = s->elementHeight = 1;
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+-	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++	s->guarded = spare >= 64u;
++	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys,
++	    (IOByteCount)round_page_64((uint64_t)s->allocSize + (uint64_t)spare * bytesPerRow), kIODirectionInOut);
+ 	s->mapCache = kIOMapWriteCombineCache;
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+@@ -1087,6 +1089,10 @@
+ 		OSDictionary *all = array != NULL ? OSDynamicCast(OSDictionary, array->getObject(0)) : NULL;
+ 		if (array != NULL && array->getCount() == 2 && key != NULL && array->getObject(0) != NULL) {
+ 			s->values->setObject(key, array->getObject(0));
++			if (key->isEqualTo("PoplarPanel")) {
++				OSNumber *panel = OSDynamicCast(OSNumber, array->getObject(0));
++				s->panel = panel != NULL ? panel->unsigned32BitValue() : 0u;
++			}
+ 			ret = kIOReturnSuccess;
+ 		} else if (array != NULL && array->getCount() == 1 && all != NULL) {
+ 			s->values->merge(all);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -44,6 +44,8 @@
+ 	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
+ 	uint32_t                  wrapDelta;    /* wrapped client memory: offset in first page */
+ 	bool                      wrapped;      /* memory is a prepared range of a task */
++	bool                      guarded;      /* physical memory with 64 spare rows behind it, so the GPU may draw there */
++	uint32_t                  panel;        /* 1 or 2: the buffer of the panel's size it is shrunk into ("PoplarPanel") */
+ 	uint32_t                  drawn;        /* PoplarGPU: last submission that writes to this surface */
+ 	uint32_t                  wrote;        /* ... and the last whose sender says its commands write it */
+ 	uint32_t                  read;         /* ... or only read it (POPLAR_SUBMIT_BO_ONLY_READ) */
+@@ -55,6 +57,8 @@
+ 		purgeable = 0;
+ 		wrapDelta = 0;
+ 		wrapped = false;
++		guarded = false;
++		panel = 0;
+ 		drawn = 0;
+ 		wrote = 0;
+ 		read = 0;
+@@ -73,10 +77,10 @@
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
+- * and every user.
++ * and every user. With `spare` rows of the memory behind it for the GPU, which writes whole tiles.
+  */
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+-    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat, uint32_t spare = 0);
+ 
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);

@@ -96,13 +96,12 @@ Bạn không cần Mac hay Linux: GitHub sẽ biên dịch nhân, thư viện đ
 
 > **Đọc phần này trước**
 > - **Mọi thứ trên điện thoại sẽ bị xoá**: ứng dụng, ảnh và tệp.
-> - **Mở khoá bootloader sẽ xoá vĩnh viễn khoá DRM của Sony**, kéo theo một số tính năng camera và video trên Android.
 > - Đây là bản thử nghiệm. Bạn tự chịu rủi ro, và iOS ở đây không an toàn cho tài khoản cá nhân.
 > - Chỉ chạy trên **Xperia XZ1 (`poplar`)**, và mới thử trên bản KDDI SOV36. Tuyệt đối không dùng cho XZ1 Compact (`lilac`) hoặc XZ Premium (`maple`).
 
 **Cần chuẩn bị**
 
-- Điện thoại, cáp USB và máy tính Windows 10 hoặc 11 còn trống khoảng **25 GB**
+- Điện thoại **đã mở khoá bootloader**, cáp USB và máy tính Windows 10 hoặc 11 còn trống khoảng **25 GB**
 - Một tài khoản [GitHub](https://github.com) miễn phí
 - Một bản recovery cho `poplar`, ví dụ TWRP hoặc OrangeFox, dạng tệp `.img`
 
@@ -121,11 +120,7 @@ python -m pip install lz4 zstandard ziglang
 gh auth login
 ```
 
-### 2. Mở khoá bootloader
-
-Bỏ qua bước này nếu máy đã mở khoá. Trong ứng dụng gọi điện, bấm `*#*#7378423#*#*` rồi vào **Service info → Configuration**. Phải thấy dòng **Bootloader unlock allowed: Yes**; nếu là No thì máy này không dùng được. Sau đó làm theo [hướng dẫn của Sony](https://developer.sony.com/open-source/aosp-on-xperia-open-devices/get-started/unlock-bootloader).
-
-### 3. Sao chép kho mã và bắt đầu build
+### 2. Sao chép kho mã và bắt đầu build
 
 ```powershell
 gh repo fork VictorX6996/ios-poplar --clone
@@ -143,7 +138,7 @@ gh workflow run iosroot.yml -R $repo
 
 Đợi đến khi cả ba đều có dấu xanh trong trang **Actions**. Ở đây, nhân và ảnh iOS mỗi thứ mất 10 đến 15 phút; thời gian chờ máy trống có thể lâu hơn.
 
-### 4. Sao lưu điện thoại
+### 3. Sao lưu điện thoại
 
 Tắt máy, giữ phím **Tăng âm lượng** và cắm cáp USB: đèn chuyển sang màu xanh dương nghĩa là máy đang ở chế độ **fastboot**. Chạy recovery mà không cần cài vào máy:
 
@@ -160,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
 
 Lệnh này tạo các thư mục `backup\`, `dtb\` và `stock\`. **Hãy chép `backup\` sang một nơi khác nữa, và đừng chia sẻ cho ai**: trong đó có khoá và dữ liệu hiệu chỉnh sóng chỉ có ở máy của bạn.
 
-### 5. Tải các tệp GitHub đã build
+### 4. Tải các tệp GitHub đã build
 
 Vẫn trong cửa sổ PowerShell đó, tại thư mục `ios-poplar`:
 
@@ -178,7 +173,7 @@ Dòng cuối tạo ra `ios16-root.simg`, khoảng 12 GB. Ảnh iOS này thuộc 
 gh run delete (Last iosroot.yml) -R $repo
 ```
 
-### 6. Tạo ảnh khởi động
+### 5. Tạo ảnh khởi động
 
 Trước hết là mô tả phần cứng của iPhone X, một tệp nhỏ từ máy chủ của Apple:
 
@@ -201,7 +196,7 @@ python shim/build.py build/payload-lz4.bin build/poplar-boot.img
 
 Kết quả là `build\poplar-boot.img`, khoảng 30 MB.
 
-### 7. Cài iOS và khởi động
+### 6. Cài iOS và khởi động
 
 Đưa máy về fastboot lần nữa (tắt máy, giữ **Tăng âm lượng**, cắm USB). **Lệnh đầu tiên xoá bộ nhớ của điện thoại**; chỉ cần chạy một lần:
 
@@ -221,7 +216,7 @@ fastboot boot build/poplar-boot.img
 | `fastboot devices` không hiện gì | Đổi cáp hoặc cổng USB, rồi cài driver *Android Bootloader Interface* trong mục cập nhật tuỳ chọn của Windows Update |
 | Bản build cứ ở trạng thái *queued* | Máy miễn phí đang bận, hãy đợi. Với Mesa, kiểm tra xem bạn đã thêm `runner=macos-15` chưa |
 | `No module named ...` | Chạy lại dòng `pip install` ở bước 1 |
-| Không tìm thấy `stock/header.txt` hoặc `stock/dtb` | Bước 4 chưa xong; hãy chạy lại |
+| Không tìm thấy `stock/header.txt` hoặc `stock/dtb` | Bước 3 chưa xong; hãy chạy lại |
 | Máy tự khởi động lại, hoặc ứng dụng bị treo | Chuyện này có thể xảy ra. Khởi động lại iOS, và đọc nhật ký theo cách ở [phần dưới](#tham-số-khởi-động-và-nhật-ký) |
 
 ## Tự tạo phân vùng gốc iOS

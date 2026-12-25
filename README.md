@@ -96,13 +96,12 @@ You need no Mac and no Linux: GitHub builds the kernel, the graphics libraries a
 
 > **Read this first**
 > - **Everything on the phone is erased**: apps, photos and files.
-> - **Unlocking the bootloader permanently removes Sony's DRM keys**, and some camera and video features of Android with them.
 > - This is an experiment. You do it at your own risk, and iOS here is not safe for personal accounts.
 > - Only the **Xperia XZ1 (`poplar`)** works, and only the KDDI SOV36 has been tested. Never use this on an XZ1 Compact (`lilac`) or XZ Premium (`maple`).
 
 **What you need**
 
-- The phone, a USB cable and a Windows 10 or 11 PC with about **25 GB free**
+- The phone with its **bootloader already unlocked**, a USB cable and a Windows 10 or 11 PC with about **25 GB free**
 - A free [GitHub](https://github.com) account
 - A recovery for `poplar`, such as TWRP or OrangeFox, as an `.img` file
 
@@ -121,11 +120,7 @@ python -m pip install lz4 zstandard ziglang
 gh auth login
 ```
 
-### 2. Unlock the bootloader
-
-Skip this if it is already unlocked. In the phone app dial `*#*#7378423#*#*` and open **Service info → Configuration**. It must say **Bootloader unlock allowed: Yes**; if it says No, this phone can't be used. Then follow [Sony's own guide](https://developer.sony.com/open-source/aosp-on-xperia-open-devices/get-started/unlock-bootloader).
-
-### 3. Copy the repository and start the builds
+### 2. Copy the repository and start the builds
 
 ```powershell
 gh repo fork VictorX6996/ios-poplar --clone
@@ -143,7 +138,7 @@ gh workflow run iosroot.yml -R $repo
 
 Wait until all three are green on the **Actions** page. The kernel and the iOS image each took 10 to 15 minutes here; waiting for a free machine can take longer.
 
-### 4. Back up the phone
+### 3. Back up the phone
 
 Turn the phone off, hold **Volume up** and plug in the USB cable: the light turns blue, which means **fastboot**. Start the recovery without installing it:
 
@@ -160,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
 
 This makes `backup\`, `dtb\` and `stock\`. **Copy `backup\` to another place too, and never share it**: it holds keys and radio calibration that exist only in your phone.
 
-### 5. Download what GitHub built
+### 4. Download what GitHub built
 
 In the same PowerShell window, inside the `ios-poplar` folder:
 
@@ -178,7 +173,7 @@ The last line makes `ios16-root.simg`, about 12 GB. The iOS image is Apple's, an
 gh run delete (Last iosroot.yml) -R $repo
 ```
 
-### 6. Make the boot image
+### 5. Make the boot image
 
 First the iPhone X's hardware description, a small file from Apple's server:
 
@@ -201,7 +196,7 @@ python shim/build.py build/payload-lz4.bin build/poplar-boot.img
 
 The result is `build\poplar-boot.img`, about 30 MB.
 
-### 7. Install iOS and start it
+### 6. Install iOS and start it
 
 Put the phone in fastboot again (off, **Volume up**, USB). **The first command erases the phone's storage**; you only need it once:
 
@@ -221,7 +216,7 @@ fastboot boot build/poplar-boot.img
 | `fastboot devices` shows nothing | Another cable or USB port, then the *Android Bootloader Interface* driver in Windows Update's optional updates |
 | A build stays *queued* | Free machines are busy: wait. For Mesa, check that you gave `runner=macos-15` |
 | `No module named ...` | Run the `pip install` line from step 1 again |
-| `stock/header.txt` or `stock/dtb` not found | Step 4 did not finish; run it again |
+| `stock/header.txt` or `stock/dtb` not found | Step 3 did not finish; run it again |
 | The phone restarts by itself, or an app hangs | It happens. Start it again, and read the log as shown [below](#boot-arguments-and-logs) |
 
 ## Build the iOS root yourself

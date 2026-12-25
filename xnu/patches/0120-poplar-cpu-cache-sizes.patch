@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -1439,13 +1439,15 @@
+ 	return 0;
+ }
+ 
++#define CPU_LOADS               40000u  /* more than there are lines in 2 MB */
++
+ /* loads that each need the one before: size bytes, laid out by cpu_look() */
+ static uint64_t
+ cpu_chase(__unused uint8_t *to, uint8_t *from, __unused uint64_t size)
+ {
+ 	uint32_t at = 0;
+ 
+-	for (uint32_t i = 0; i < 20000u; i++) {
++	for (uint32_t i = 0; i < CPU_LOADS; i++) {
+ 		at = *(volatile uint32_t *)(from + 64u * (uint64_t)at);
+ 	}
+ 	return at;
+@@ -1510,7 +1512,7 @@
+ static void
+ cpu_look(void)
+ {
+-	static const uint32_t sizes[] = { 16u << 10, 256u << 10, 1u << 20, 4u << 20, 16u << 20 };
++	static const uint32_t sizes[] = { 16u << 10, 128u << 10, 256u << 10, 512u << 10, 1u << 20, 2u << 20, 4u << 20, 16u << 20 };
+ 	const uint32_t half = 8u << 20;
+ 	uint64_t control, translation, kinds, type, levels, geometry[3];
+ 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+@@ -1540,8 +1542,15 @@
+ 			*(volatile uint32_t *)(p + 64u * (uint64_t)i) = (i * 100005u + 12345u) % lines;
+ 		}
+ 		struct cpu_took took = cpu_time(cpu_chase, NULL, p, sizes[s]);
+-		IOLog("SWEET CPU: [10C.14] a load in %u KB: %llu.%llu ns at %u MHz\n", sizes[s] >> 10, took.ns / 20000u,
+-		    took.ns / 2000u % 10u, took.mhz);
++		/* and with all of a page (256 lines) before the next: what is saved is the looking up of pages */
++		for (uint32_t i = 0; i < lines; i++) {
++			uint32_t then = (i * 101u + 77u) % 256u;
++			*(volatile uint32_t *)(p + 64u * (uint64_t)i) = then != 0u ? (i & ~255u) + then : ((i & ~255u) + 256u) % lines;
++		}
++		struct cpu_took paged = cpu_time(cpu_chase, NULL, p, sizes[s]);
++		IOLog("SWEET CPU: [10C.15] a load in %u KB: %llu.%llu ns, page by page %llu.%llu, at %u and %u MHz\n", sizes[s] >> 10,
++		    took.ns / CPU_LOADS, took.ns * 10u / CPU_LOADS % 10u, paged.ns / CPU_LOADS, paged.ns * 10u / CPU_LOADS % 10u,
++		    took.mhz, paged.mhz);
+ 	}
+ 	cpu_copies("outer shareable", p, half);
+ 	/* the same pages as Linux maps them, and back */

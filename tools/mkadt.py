@@ -166,7 +166,7 @@ def build(seed=None, qemu=False, highmem=False, native=False):
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(FB_W if native else 1125)),
-            ('canvas-height', u32(FB_H if native else 2436)),
+            ('canvas-height', u32(FB_H if native else 2001)),
         ]),
         wlan])
 

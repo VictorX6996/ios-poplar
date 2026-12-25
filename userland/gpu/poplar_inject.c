@@ -1644,6 +1644,64 @@ vmd_fixes(void)
 	}
 }
 
+/*
+ * accessoryupdaterd fetches Apple's list of every Smart Home (CHIP) accessory after each start and has
+ * trustd check the signature of each: most of a core for minutes. Answered as its own code answers when
+ * there are no certificates to check with: no records. Only firmware for such accessories needs them.
+ */
+static void
+accessory_no_metadata(id self, SEL sel, id group)
+{
+	(void)sel;
+	console_say("poplar-inject: [10C.10] accessory list not fetched\n");
+	((void (*)(id, SEL, id, id))objc_msgSend)(self,
+	    sel_registerName("processCHIPAccessoriesRecords:productGroup:"), NULL, group);
+}
+
+static void
+accessoryupdaterd_fixes(void)
+{
+	(void)dlopen("/System/Library/PrivateFrameworks/UARPiCloud.framework/UARPiCloud", RTLD_LAZY);
+	Method fetch = checked_method("UARPiCloudManager", "handleRemoteFetchRequestForCHIPAccessoriesMetadata:",
+	    "v24@0:8@16");
+	Method process = checked_method("UARPiCloudManager", "processCHIPAccessoriesRecords:productGroup:",
+	    "v32@0:8@16@24");
+
+	if (fetch != NULL && process != NULL) {
+		method_setImplementation(fetch, (IMP)accessory_no_metadata);
+		console_say("poplar-inject: [10C.10] accessory list check armed\n");
+	}
+}
+
+/*
+ * The screen is 375x667 points with an iPhone X's gestures, which no iPhone was: SpringBoard finds no
+ * home screen layout for it and takes the zoomed iPhone X one, made for 320x693. Its own override names
+ * the layout made for 375x667, the iPhone 6's. Answered here and not stored, so it goes with the image.
+ */
+static CFStringRef
+springboard_screen_type(id self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return CFSTR("N61");
+}
+
+static void
+springboard_fixes(void)
+{
+	Class defaults = objc_getClass("SBHomeScreenDefaults");
+
+	/* its +initialize gives the class its getters: let that go first */
+	if (defaults != Nil) {
+		(void)((Class (*)(Class, SEL))objc_msgSend)(defaults, sel_registerName("class"));
+	}
+	Method get = checked_method("SBHomeScreenDefaults", "overriddenScreenType", "@@:");
+	if (get != NULL) {
+		method_setImplementation(get, (IMP)springboard_screen_type);
+		console_say("poplar-inject: [10C.10] home screen layout for 375x667\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1671,6 +1729,14 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "vmd") == 0) {
 		vmd_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
+		springboard_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "accessoryupdaterd") == 0) {
+		accessoryupdaterd_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "PosterBoard") == 0) {

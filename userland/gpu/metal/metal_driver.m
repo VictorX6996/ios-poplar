@@ -5317,6 +5317,162 @@ enum {
 	RW_CB_ERROR        = 5,
 };
 
+/*
+ * Stage 10C.10: why corners CoreAnimation clips for WebKit come out square. It draws the clip's mask
+ * into colour attachment 1 (labels with S1: a clear, a fill, then coverage multiplied in) and reads
+ * it back while it draws the picture (labels with M1). Said for small targets only: the shape each
+ * mask draw was given, and the mask as the picture finds it. Every other clip has its mask looked at
+ * after each draw as well; a look ends the pass, so the clips between show it undisturbed.
+ */
+static void
+rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned clip, const char *when)
+{
+	enum { COLUMNS = 32, ROWS = 12 };
+	const unsigned w = (unsigned)[work->color[1] width], h = (unsigned)[work->color[1] height];
+	const unsigned origin[3] = { 0 }, whole[3] = { w, h, 1 };
+	char rows[ROWS * (COLUMNS + 1) + 1], error[128] = "";
+	uint8_t *mask = malloc((size_t)w * h * 4);
+
+	if (mask == NULL) {
+		return;
+	}
+	if (MESA(texture_read, color[1], 0, 0, origin, whole, mask, (size_t)w * 4, error, sizeof(error)) != 0) {
+		rw_print("[10C.10] clip %u mask %s unreadable: %s\n", clip, when, error);
+		free(mask);
+		return;
+	}
+	char *at = rows;
+	for (unsigned r = 0; r < ROWS; r++) {
+		for (unsigned c = 0; c < COLUMNS; c++) {
+			size_t x = (2 * c + 1) * w / (2 * COLUMNS), y = (2 * r + 1) * h / (2 * ROWS);
+
+			*at++ = "0123456789abcdef"[mask[(y * w + x) * 4 + 3] >> 4];
+		}
+		*at++ = r + 1 < ROWS ? '/' : '\0';
+	}
+	rw_print("[10C.10] clip %u mask %s %ux%u %s\n", clip, when, w, h, rows);
+	free(mask);
+}
+
+/* what a mask draw was given: a mesh's triangles by what they are worth, or a quad's boxes */
+static void
+rw_clip_shape(HakiosMetalWork *work, const char *label, unsigned clip)
+{
+	id buffer = work->vertexBufferCount > 1 ? work->vertexBuffers[1] : nil;
+	const uint8_t *bytes = buffer != nil && [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
+	const size_t length = bytes != NULL ? [buffer length] : 0, offset = work->vertexBufferOffsets[1];
+	const uint8_t *indices = work->indexBuffer != nil ? [work->indexBuffer contents] : NULL;
+	const size_t index_length = indices != NULL ? [work->indexBuffer length] : 0;
+	const size_t index_size = work->indexType ? 4 : 2;
+	const BOOL mesh = strstr(label, "Lln") != NULL;
+
+	rw_print("[10C.10] clip %u draw %s prim=%u start=%u n=%u x%u base=%u,%d index=%d cull=%u,%u scissor=%d:%u,%u,%u,%u "
+	    "view=%d:%.0f,%.0f,%.0f,%.0f clears=%x buf=%zu+%zu\n", clip, label, work->primitive, work->vertexStart,
+	    work->vertexCount, work->instanceCount, work->baseInstance, work->baseVertex, indices != NULL, work->cullMode,
+	    work->winding, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2], work->scissor[3],
+	    work->hasViewport, work->viewport[0], work->viewport[1], work->viewport[2], work->viewport[3], work->clearMask,
+	    length, offset);
+	if (!mesh) {
+		for (unsigned i = 0; i < work->instanceCount && i < 4; i++) {
+			size_t at = offset + 16 * ((size_t)work->baseInstance + i);
+			float box[4];
+
+			if (at + sizeof(box) > length) {
+				break;
+			}
+			memcpy(box, bytes + at, sizeof(box));
+			rw_print("[10C.10] clip %u box %u: %g %g %g %g\n", clip, i, box[0], box[1], box[2], box[3]);
+		}
+		return;
+	}
+	/* 0: no coverage at any corner, 1: some, 2: full */
+	unsigned count[3] = { 0 }, flat = 0, outside = 0, turn[2] = { 0 };
+	float area[3] = { 0 }, low[2] = { INFINITY, INFINITY }, high[2] = { -INFINITY, -INFINITY }, first[6][3] = { { 0 } };
+
+	for (unsigned t = 0; t + 2 < work->vertexCount && work->primitive == MTLPrimitiveTypeTriangle; t += 3) {
+		float p[3][2], a[3];
+		BOOL whole = YES;
+
+		for (unsigned k = 0; k < 3; k++) {
+			uint32_t v = work->vertexStart + t + k;
+			__fp16 half[4];
+
+			if (indices != NULL) {
+				size_t from = work->indexBufferOffset + (size_t)(t + k) * index_size;
+				uint16_t narrow = 0;
+
+				if (from + index_size > index_length) {
+					whole = NO;
+					break;
+				}
+				memcpy(index_size == 4 ? (void *)&v : (void *)&narrow, indices + from, index_size);
+				v = (index_size == 4 ? v : narrow) + (uint32_t)work->baseVertex;
+			}
+			if (offset + 16 * (size_t)v + 16 > length) {
+				whole = NO;
+				break;
+			}
+			memcpy(p[k], bytes + offset + 16 * (size_t)v, 8);
+			memcpy(half, bytes + offset + 16 * (size_t)v + 8, 8);
+			a[k] = half[3];
+			if (t + k < 6) {
+				first[t + k][0] = p[k][0], first[t + k][1] = p[k][1], first[t + k][2] = a[k];
+			}
+			for (unsigned d = 0; d < 2; d++) {
+				low[d] = MIN(low[d], p[k][d]), high[d] = MAX(high[d], p[k][d]);
+			}
+		}
+		if (!whole) {
+			outside++;
+			continue;
+		}
+		float twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+		unsigned worth = a[0] <= 0 && a[1] <= 0 && a[2] <= 0 ? 0 : a[0] >= 1 && a[1] >= 1 && a[2] >= 1 ? 2 : 1;
+
+		if (twice == 0) {
+			flat++;
+			continue;
+		}
+		turn[twice > 0]++;
+		count[worth]++;
+		area[worth] += fabsf(twice) / 2;
+	}
+	rw_print("[10C.10] clip %u mesh none=%u/%.0f some=%u/%.0f full=%u/%.0f flat=%u outside=%u turns=%u,%u box=%g,%g-%g,%g "
+	    "first=%g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g\n", clip, count[0], area[0], count[1], area[1], count[2], area[2],
+	    flat, outside, turn[0], turn[1], low[0], low[1], high[0], high[1], first[0][0], first[0][1], first[0][2],
+	    first[1][0], first[1][1], first[1][2], first[2][0], first[2][1], first[2][2], first[3][0], first[3][1], first[3][2]);
+}
+
+/* before each draw: the number of the clip whose mask is to be looked at once the draw is made, or 0 */
+static unsigned
+rw_clip_before(HakiosMetalWork *work, struct rwa_texture *const *color, const char *label)
+{
+	enum { CLIPS = 12 };
+	static int webkit = -1;
+	static unsigned clip = 1, draws;
+
+	if (webkit < 0) {
+		webkit = !strcmp(getprogname(), "com.apple.WebKit.GPU");
+	}
+	if (!webkit || clip > CLIPS || mesa.texture_read == NULL || work->colorCount < 2 || color[1] == NULL ||
+	    [work->color[1] width] > 256 || [work->color[1] height] > 128 ||
+	    [work->color[1] pixelFormat] != MTLPixelFormatBGRA8Unorm) {
+		return 0;
+	}
+	if (strstr(label, "S1X") != NULL && draws < 24) {
+		draws++;
+		rw_clip_shape(work, label, clip);
+		return clip % 2 == 0 ? clip : 0;
+	}
+	if (strstr(label, "M1") != NULL && draws > 0) {
+		rw_print("[10C.10] clip %u used by %s\n", clip, label);
+		rw_clip_mask(work, color, clip, "used");
+		clip++;
+		draws = 0;
+	}
+	return 0;
+}
+
 @implementation HakiosMetalCommandBuffer {
 	HakiosMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -6182,93 +6338,25 @@ rw_bisect_skipped_group(void)
 	}
 	const char *app = getprogname();
 	const char *label = work->render != nil ? ((HakiosMetalRenderPipeline *)work->render)->_traceLabel : "-";
-	static unsigned mapDraws, glyphDraws[6];
+	static unsigned mapDraws;
 	if ((!strcmp(app, "Maps") || !strcmp(app, "com.apple.MapKit.SnapshotService")) &&
 	    mapDraws++ < 32) {
 		rw_print("Stage 10B.5 map draw shaders=%s vertices=%u depth=%d state=%d clears=0x%x\n",
 		    ((HakiosMetalRenderPipeline *)work->render)->_names, work->vertexCount,
 		    draw.depth != NULL, draw.depth_stencil != NULL, work->clearMask);
 	}
-	/* How many pixels each kind of draw changes, and for paths what the mask holds. Four of each. */
-	static const char *const kinds[] = { "Tpbl", "Tbib", "Tcma", "Tcim", "Timg", "Ialp" };
-	unsigned kind = 0;
-	while (kind < 6 && strstr(label, kinds[kind]) == NULL) kind++;
-	BOOL sampleGlyph = !strcmp(app, "com.apple.WebKit.GPU") && kind < 6 &&
-	    glyphDraws[kind]++ < 4 && mesa.texture_read != NULL && work->colorCount > 0 && color[0] != NULL &&
-	    ([work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm ||
-	     [work->color[0] pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB);
-	const unsigned origin[3] = { 0 }, pixel[3] = { 1, 1, 1 };
-	unsigned whole[3] = { 0, 0, 1 };
-	uint32_t *before = NULL, *after = NULL;
-	size_t bytes = 0;
-	char probeError[128] = { 0 };
-	if (sampleGlyph) {
-		whole[0] = MAX(1u, (unsigned)[work->color[0] width] >> work->colorLevel[0]);
-		whole[1] = MAX(1u, (unsigned)[work->color[0] height] >> work->colorLevel[0]);
-		bytes = (size_t)whole[0] * whole[1] * 4;
-		before = malloc(bytes);
-		after = malloc(bytes);
-		sampleGlyph = before != NULL && after != NULL;
-	}
-	if (sampleGlyph) {
-		if (kind == 0 && work->colorCount > 2 && color[2] != NULL &&
-		    [work->color[2] pixelFormat] == MTLPixelFormatR32Float) {
-			const float *mask = (const float *)after;
-			int rc = MESA(texture_read, color[2], work->colorLevel[2], work->colorSlice[2],
-			    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));
-			unsigned set = 0, x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
-			float low = 0, high = 0;
-			for (size_t i = 0; rc == 0 && i < bytes / 4; i++) {
-				if (mask[i] == 0) continue;
-				unsigned x = i % whole[0], y = i / whole[0];
-				set++;
-				low = MIN(low, mask[i]);
-				high = MAX(high, mask[i]);
-				x0 = MIN(x0, x), x1 = MAX(x1, x), y0 = MIN(y0, y), y1 = MAX(y1, y);
-			}
-			rw_print("Stage 10B.7 path mask %s rc=%d set=%u min=%f max=%f box=%u,%u-%u,%u\n", label,
-			    rc, set, low, high, set ? x0 : 0, set ? y0 : 0, x1, y1);
-		}
-		if (MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0], origin, whole,
-		    before, (size_t)whole[0] * 4, probeError, sizeof(probeError)) != 0) {
-			memset(before, 0, bytes);
-			rw_print("Stage 10B.7 glyph target unreadable: %s\n", probeError);
-		}
-		for (unsigned i = 0; i < work->textureCount; i++) {
-			id texture = work->textures[i];
-			NSUInteger format = [texture pixelFormat];
-			if (fragment_textures[i] == NULL ||
-			    (format != MTLPixelFormatA8Unorm && format != MTLPixelFormatR8Unorm)) {
-				continue;
-			}
-			unsigned at[3] = { (unsigned)[texture width] / 2, (unsigned)[texture height] / 2, 0 };
-			uint8_t sample = 0;
-			int rc = MESA(texture_read, fragment_textures[i], 0, 0, at, pixel, &sample,
-			    sizeof(sample), probeError, sizeof(probeError));
-			rw_print("Stage 10B.7 glyph source slot=%u format=%lu xy=%u,%u value=%u rc=%d\n",
-			    i, (unsigned long)format, at[0], at[1], sample, rc);
-		}
-	}
+	const unsigned clip = rw_clip_before(work, color, label);
 
 	rw_test_half(work, [[_queue device] mesaDevice]);
 	if (MESA(render_draw, [work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
-		free(before);
-		free(after);
 		[self failWith:why];
 		return NO;
 	}
 	rw_draws_made++;
-	if (sampleGlyph) {
-		int rc = MESA(texture_read, color[0], work->colorLevel[0], work->colorSlice[0],
-		    origin, whole, after, (size_t)whole[0] * 4, probeError, sizeof(probeError));
-		unsigned changed = 0;
-		for (size_t i = 0; rc == 0 && i < bytes / 4; i++) changed += before[i] != after[i];
-		rw_print("Stage 10B.7 glyph target %s %ux%u vertices=%u instances=%u changed=%u rc=%d\n", label,
-		    whole[0], whole[1], work->vertexCount, work->instanceCount, changed, rc);
+	if (clip) {
+		rw_clip_mask(work, color, clip, "after");
 	}
-	free(before);
-	free(after);
 	if (sync && mesa.finish != NULL && MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
 		rw_print("sync: the draw did not finish: %s\n", why);
 	}

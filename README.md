@@ -17,7 +17,7 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Boot | Sony's bootloader → `fastboot boot` of our shim → XNU → iOS |
 | CPU | The four Kryo 280 Gold cores (MPIDR `0x100`–`0x103`), 16K pages, 300 MHz to 2.36 GHz with thermal limits. The Silver cores are parked ([why](#why-only-the-gold-cores)) |
 | Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
-| Display | 1080×1920 command-mode panel through MDP5. iOS sees an iPhone X panel (1125×2436), scaled to fit |
+| Display | 1080×1920 command-mode panel through MDP5. iOS sees 1125×2001, an iPhone X's width in the panel's own shape, scaled to fit |
 | GUI | Lock screen, home screen, wallpaper, Settings, Safari, Maps and other apps |
 | GPU | Adreno 540: CoreAnimation's OpenGL ES renderer on Mesa freedreno, and a Metal device for Maps and WebKit. A hung GPU is reset and carries on |
 | Touch and keys | Synaptics ClearPad touch, power and volume keys |
@@ -166,7 +166,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, stream silence, reach the codec, a quiet test tone, then a CoreAudio device with a limiter.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, reach the codec, a quiet test tone, then a CoreAudio device with a limiter.
 2. **Speed**: less work in the background daemons, no scaling on the CPU, then CoreAnimation on Metal.
 3. **All eight cores**: an XNU with 4K pages, as an experiment.
 

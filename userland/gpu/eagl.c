@@ -107,6 +107,9 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_TEXTURE_MIN_FILTER           0x2801
 #define GL_TEXTURE_WRAP_S               0x2802
 #define GL_TEXTURE_WRAP_T               0x2803
+#define GL_VIEWPORT                     0x0ba2
+#define GL_FLOAT                        0x1406
+#define GL_UNSIGNED_SHORT               0x1403
 #define GL_ACTIVE_UNIFORMS              0x8b86
 #define GL_UNSIGNED_BYTE                0x1401
 #define GL_RGBA                         0x1908
@@ -127,6 +130,8 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_READ_FRAMEBUFFER_BINDING     0x8caa
 #define GL_DRAW_FRAMEBUFFER_BINDING     0x8ca6
 #define GL_COLOR_BUFFER_BIT             0x4000
+#define GL_ARRAY_BUFFER_BINDING         0x8894
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
 #define GL_NEAREST                      0x2600
 #define GL_LINES                        0x0001
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8cd0
@@ -139,6 +144,11 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 
 #define ASKED_KINDS     32              /* kinds of frames told apart by who asked for them (asked_for()) */
 #define ASKED_FROM      16              /* ... the callers kept of each */
+
+#define TOUCHED         6               /* targets whose drawn boxes are kept between flushes (read_flush()) */
+#define TOUCHED_BOXES   48
+#define READ_BOXES      8               /* ... boxes a single draw is taken apart into */
+#define PLACINGS        128             /* ... programs whose matrix is known */
 
 #define VBLUR_LEVELS    8               /* levels of a blur whose radius varies, the picture itself included */
 #define VBLUR_CHAINS    6               /* ... such blurs kept track of at a time */
@@ -337,6 +347,24 @@ struct eagl {
 		uint64_t wall_us, cpu_us;
 	} asked[ASKED_KINDS];
 	unsigned asked_count, asked_lost, asked_told;
+	struct touched {                /* what was drawn into a texture since the last flush (read_flush()) */
+		GLuint texture;
+		unsigned count;
+		bool all;               /* anywhere */
+		GLint box[TOUCHED_BOXES][4];
+	} touched[TOUCHED];
+	unsigned touched_count;
+	bool touched_lost;              /* no room for a target: everything counts as drawn */
+	bool read_wanted;               /* a flush is held back for the next draw */
+	GLint array_buffer;             /* the buffer the first vertex array is in (0: memory) */
+	unsigned reads, reads_flushed, reads_blind, reads_other;
+	struct placing {                /* the matrix each program was last given */
+		GLuint program;
+		GLint location;
+		bool known;
+		bool own_place;         /* it reads the picture where it draws, by its own position (texcoordD) */
+		GLfloat matrix[16];
+	} placings[PLACINGS];
 	uint64_t asked_cpu;             /* this thread's time at the last frame's end */
 	const char *sources[64];        /* the text of the shaders being made, by name modulo this */
 	bool fragment[64];              /* ... and which of the two kinds each is */
@@ -403,6 +431,7 @@ static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's
  * CoreAnimation, to see the difference.
  */
 static int fetch_offered = 1;
+static int picture_reads = 2;           /* boot-arg glreads=0: a flush before a draw that reads the picture ends it; 1: it is only a flush (read_flush()) */
 
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_SCISSOR_BOX                  0x0c10
@@ -657,6 +686,10 @@ summary(struct eagl *e)
 		    eagl_slot_name(top[0] * 8), slot_us[top[0]], eagl_slot_name(top[1] * 8),
 		    slot_us[top[1]], eagl_slot_name(top[2] * 8), slot_us[top[2]], eagl_slot_name(top[3] * 8), slot_us[top[3]],
 		    eagl_slot_name(top[4] * 8), slot_us[top[4]]);
+	}
+	if (e->reads + e->reads_other != 0) {
+		say("poplar-gl: [10C.18] to frame %u: %u reads of the picture, %u flushed for, %u of them not known where; %u of another texture\n",
+		    e->frames, e->reads, e->reads_flushed, e->reads_blind, e->reads_other);
 	}
 	asked_say(e);
 	if (e->frames != 30 && e->frames % 2000 != 0) {
@@ -1627,6 +1660,272 @@ count_spans(struct eagl *e, GLenum mode, GLsizei count)
 }
 
 /* Something is about to be drawn into the framebuffer that is bound. */
+/*
+ * CoreAnimation's flushes in the middle of a picture. A program that reads what is under it samples the
+ * very texture it draws into, and before each such draw CoreAnimation calls glFlush, for what was drawn
+ * to be there: fifteen times a picture at the home screen (Stage 10C.17). That is not a picture's end,
+ * and nothing is copied or handed on for it. Nor does it have to be flushed if nothing was drawn, since
+ * the last flush, where the draw reads: so the flush waits for the draw, and what is drawn is kept
+ * account of, as boxes in the target's pixels. Whatever is not known counts as drawn everywhere.
+ */
+static bool driver_has_fb_fetch(void);
+
+static bool
+reads_picture(const void *caller)
+{
+	static const void *known;       /* (QuartzCore's place that readies a draw; there are two of them) */
+	const uint32_t *code = caller;
+
+	if (caller == known) {
+		return true;
+	}
+	/* ldr x8, [x8, #0x440]; mov x0, x24; blr x8: that entry of its context's is this flush */
+	if (caller == NULL || ((uintptr_t)caller & 3) != 0 || code[-3] != 0xf9422108 || code[-1] != 0xd63f0100) {
+		return false;
+	}
+	known = caller;
+	return true;
+}
+
+/* Everything is with the GPU: what is read from here on finds what was drawn. */
+static void
+read_pushed(struct eagl *e)
+{
+	e->touched_count = 0;
+	e->touched_lost = false;
+	e->read_wanted = false;
+}
+
+/* A flush held back is made after all. */
+static void
+read_settle(struct eagl *e)
+{
+	if (e->read_wanted) {
+		glFlush();
+		read_pushed(e);
+	}
+}
+
+/* glFlush by CoreAnimation; true: it was for a draw that reads the picture, and is held back until that. */
+static bool
+read_flush(struct eagl *e, const void *caller)
+{
+	bool own = false;
+
+	if (!picture_reads || driver_has_fb_fetch() || !reads_picture(caller)) {
+		return false;
+	}
+	for (unsigned unit = 0; unit < 8; unit++) {
+		own |= e->colour != 0 && e->bound[unit] == e->colour;
+	}
+	if (!own) {
+		e->reads_other++;               /* another name of the picture, perhaps: all of it, as before */
+		return false;
+	}
+	if (e->reads++ == 0) {
+		e->touched_lost = true;         /* (no account was kept until now) */
+	}
+	e->read_wanted = true;
+	if (picture_reads == 1) {
+		read_settle(e);
+	}
+	return true;
+}
+
+/* A program made anew or gone: its matrix is not known. */
+static void
+read_forget(struct eagl *e, GLuint program)
+{
+	e->placings[program % PLACINGS].program = 0;
+}
+
+static void
+read_matrix(struct eagl *e, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
+{
+	struct placing *p = &e->placings[e->program % PLACINGS];
+
+	if (e->program == 0) {
+		return;
+	}
+	if (p->program != e->program) {
+		p->program = e->program;
+		p->known = false;
+		p->location = glGetUniformLocation(e->program, "vertex_matrix");
+		p->own_place = glGetUniformLocation(e->program, "texmatD") >= 0;
+	}
+	if (p->location >= 0 && location == p->location) {
+		p->known = count == 1 && !transpose && value != NULL;
+		if (p->known) {
+			memcpy(p->matrix, value, sizeof(p->matrix));
+		}
+	}
+}
+
+/*
+ * Where a draw lands: up to READ_BOXES boxes (left, bottom, right, top) in the target's pixels, never
+ * outside the scissor's. 0: nowhere. -1: not known.
+ */
+static int
+draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count,
+    GLint boxes[READ_BOXES][4])
+{
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	const uint8_t *points = e->arrays[0].pointer;
+	size_t stride = e->arrays[0].stride != 0 ? (size_t)e->arrays[0].stride : (size_t)e->arrays[0].size * sizeof(GLfloat);
+	GLint view[4] = { 0 }, clip[4] = { 0 }, elements = 0;
+	bool scissored = glIsEnabled(GL_SCISSOR_TEST);
+	GLsizei each = mode == GL_TRIANGLES && count % 6 == 0 && count <= 6 * READ_BOXES ? 6 : count;
+	int found = 0;
+
+	if (e->program == 0 || p->program != e->program || !p->known || points == NULL || e->array_buffer != 0 ||
+	    e->arrays[0].type != GL_FLOAT || e->arrays[0].size < 2 || e->arrays[0].size > 4 || count <= 0 || count > 4096 ||
+	    mode == 0 /* points have a size */) {
+		return -1;
+	}
+	if (indices != NULL || type != 0) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+		if (elements != 0 || indices == NULL) {
+			return -1;
+		}
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	glGetIntegerv(GL_SCISSOR_BOX, clip);
+	for (GLsizei start = 0; start < count; start += each) {
+		GLfloat low[2] = { 1e9f, 1e9f }, high[2] = { -1e9f, -1e9f };
+		GLint *box = boxes[found];
+
+		for (GLsizei i = start; i < start + each; i++) {
+			unsigned vertex = type == 0 ? (unsigned)(first + i) : type == GL_UNSIGNED_SHORT ? ((const uint16_t *)indices)[i] :
+			    type == GL_UNSIGNED_BYTE ? ((const uint8_t *)indices)[i] : ((const uint32_t *)indices)[i];
+			GLfloat at[4] = { 0, 0, 0, 1 }, out[4];
+
+			memcpy(at, points + (size_t)vertex * stride, (size_t)e->arrays[0].size * sizeof(GLfloat));
+			for (unsigned row = 0; row < 4; row++) {
+				out[row] = p->matrix[row] * at[0] + p->matrix[4 + row] * at[1] + p->matrix[8 + row] * at[2] +
+				    p->matrix[12 + row] * at[3];
+			}
+			if (!(out[3] > 1e-6f)) {
+				return -1;
+			}
+			for (unsigned axis = 0; axis < 2; axis++) {
+				GLfloat place = (out[axis] / out[3] + 1) * 0.5f * (GLfloat)view[2 + axis] + (GLfloat)view[axis];
+
+				if (!(place > -1e6f && place < 1e6f)) {
+					return -1;
+				}
+				low[axis] = place < low[axis] ? place : low[axis];
+				high[axis] = place > high[axis] ? place : high[axis];
+			}
+		}
+		for (unsigned axis = 0; axis < 2; axis++) {
+			GLint from = view[axis], to = view[axis] + view[2 + axis];
+
+			if (scissored) {
+				from = clip[axis] > from ? clip[axis] : from;
+				to = clip[axis] + clip[2 + axis] < to ? clip[axis] + clip[2 + axis] : to;
+			}
+			box[axis] = (GLint)low[axis] - 2 > from ? (GLint)low[axis] - 2 : from;
+			box[2 + axis] = (GLint)high[axis] + 3 < to ? (GLint)high[axis] + 3 : to;
+		}
+		found += box[0] < box[2] && box[1] < box[3];
+	}
+	return found;
+}
+
+/* What was drawn into a texture since the last flush, for boxes to be added to; `make`: if none yet, begin one. */
+static struct touched *
+touched_of(struct eagl *e, GLuint texture, bool make)
+{
+	struct touched *t;
+
+	for (unsigned i = 0; i < e->touched_count; i++) {
+		if (e->touched[i].texture == texture) {
+			return &e->touched[i];
+		}
+	}
+	if (!make) {
+		return NULL;
+	}
+	if (e->touched_count == TOUCHED) {
+		e->touched_lost = true;
+		return NULL;
+	}
+	t = &e->touched[e->touched_count++];
+	t->texture = texture;
+	t->count = 0;
+	t->all = false;
+	return t;
+}
+
+static void
+touch(struct eagl *e, int count, GLint boxes[][4])
+{
+	struct touched *t;
+
+	if (e->colour == 0 || e->reads == 0 || (t = touched_of(e, e->colour, true)) == NULL || t->all) {
+		return;
+	}
+	if (count < 0) {
+		t->all = true;
+		return;
+	}
+	for (int i = 0; i < count; i++) {
+		if (t->count < TOUCHED_BOXES) {
+			memcpy(t->box[t->count++], boxes[i], sizeof(t->box[0]));
+		} else {
+			GLint *last = t->box[TOUCHED_BOXES - 1];
+
+			last[0] = boxes[i][0] < last[0] ? boxes[i][0] : last[0];
+			last[1] = boxes[i][1] < last[1] ? boxes[i][1] : last[1];
+			last[2] = boxes[i][2] > last[2] ? boxes[i][2] : last[2];
+			last[3] = boxes[i][3] > last[3] ? boxes[i][3] : last[3];
+		}
+	}
+}
+
+/* Before every draw: the flush held back for it, if what it reads was drawn since the last; and its own account. */
+static void
+read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	GLint boxes[READ_BOXES][4];
+	int found;
+
+	if (e->reads == 0) {
+		return;
+	}
+	found = draw_boxes(e, mode, type, indices, first, count, boxes);
+	if (e->read_wanted) {
+		const struct touched *t = touched_of(e, e->colour, false);
+		const struct placing *p = &e->placings[e->program % PLACINGS];
+		const GLint *met = NULL;
+		bool push = e->touched_lost || p->program != e->program || !p->own_place || (t != NULL && (found < 0 || t->all));
+
+		for (int i = 0; i < found && t != NULL && !push; i++) {
+			for (unsigned k = 0; k < t->count && met == NULL; k++) {
+				const GLint *b = t->box[k];
+				if (b[0] < boxes[i][2] && boxes[i][0] < b[2] && b[1] < boxes[i][3] && boxes[i][1] < b[3]) {
+					met = b;
+				}
+			}
+			push = met != NULL;
+		}
+		if (e->reads <= 24 || e->reads % 1024 < 16) {
+			say("poplar-gl: [10C.18] read %u, program %u, %d boxes, the first %d,%d to %d,%d; %u drawn since%s; %s %d,%d to %d,%d\n",
+			    e->reads, e->program, found, found > 0 ? boxes[0][0] : 0, found > 0 ? boxes[0][1] : 0, found > 0 ? boxes[0][2] : 0,
+			    found > 0 ? boxes[0][3] : 0, t != NULL ? t->count : 0, t != NULL && t->all ? " and more" : "",
+			    push ? "flushed for" : "not flushed", met != NULL ? met[0] : 0, met != NULL ? met[1] : 0,
+			    met != NULL ? met[2] : 0, met != NULL ? met[3] : 0);
+		}
+		e->reads_blind += found < 0;
+		if (push) {
+			e->reads_flushed++;
+			read_settle(e);
+		}
+		e->read_wanted = false;
+	}
+	touch(e, found, boxes);
+}
+
 static void
 drawing(struct eagl *e)
 {
@@ -1680,11 +1979,20 @@ my_glClear(void *context, GLbitfield mask)
 
 	EAGL_ENTER(e, 0x58);
 	drawing(e);
+	read_settle(e);
 	e->clears++;
 	if (eagl_tracing) {
 		eagl_trace("glClear(%#x)\n", mask);
 	}
 	clear_now(e);
+	if (e->reads != 0) {
+		GLint box[1][4] = { { 0 } };
+
+		glGetIntegerv(GL_SCISSOR_BOX, box[0]);
+		box[0][2] += box[0][0];
+		box[0][3] += box[0][1];
+		touch(e, glIsEnabled(GL_SCISSOR_TEST) ? 1 : -1, box);
+	}
 	if ((mask & GL_COLOR_BUFFER_BIT) && e->colour != 0) {
 		struct group_texture *g = group_of(e, e->colour);
 
@@ -1707,7 +2015,6 @@ my_glClear(void *context, GLbitfield mask)
 }
 
 /* While calls are written down: what a draw has left in the middle of what it drew into, and near its top. */
-#define GL_VIEWPORT             0x0ba2
 
 static void
 trace_pixels(struct eagl *e)
@@ -1747,8 +2054,6 @@ trace_pixels(struct eagl *e)
 
 #define GL_TEXTURE_INTERNAL_FORMAT      0x1003
 #define GL_TEXTURE0                     0x84c0
-#define GL_UNSIGNED_SHORT               0x1403
-#define GL_FLOAT                        0x1406
 
 /*
  * What a draw that is being written down is made of: the texture on the first unit, and the
@@ -3791,6 +4096,7 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
+	read_matrix(e, location, count, transpose, value);
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
@@ -3804,6 +4110,9 @@ my_glVertexAttribPointer(void *context, GLuint index, GLint size, GLenum type, G
 	EAGL_ENTER(e, 0x1000);
 	if (eagl_tracing) {
 		eagl_trace("glVertexAttribPointer(%u, %d, %#x, %d, %d, %p)\n", index, size, type, normalized, stride, pointer);
+	}
+	if (index == 0) {
+		glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &e->array_buffer);
 	}
 	if (index < 8) {
 		e->arrays[index].pointer = pointer;
@@ -3834,6 +4143,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (trace_placing || probe_layer(e, false)) {
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
+	read_before_draw(e, mode, 0, NULL, first, count);
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, first, 0, NULL);
 		glDrawArrays(mode, first, count);
@@ -3878,6 +4188,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	if (trace_placing || probe_layer(e, true)) {
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
+	read_before_draw(e, mode, type, indices, 0, count);
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, 0, type, indices);
 		glDrawElements(mode, count, type, indices);
@@ -3915,6 +4226,7 @@ my_glFinish(void *context)
 	clear_now(e);
 	uint64_t start = now_us();
 	glFinish();
+	read_pushed(e);
 	uint64_t elapsed = now_us() - start;
 	e->finishing += elapsed;
 	if (elapsed > 10000) say("poplar-gl: [d14g17] glFinish frame=%u draws=%u us=%llu\n",
@@ -3934,8 +4246,13 @@ my_glFlush(void *context)
 		eagl_trace("glFlush()\n");
 	}
 	clear_now(e);
+	if (read_flush(e, __builtin_return_address(0))) {
+		EAGL_LEAVE(e, 0x2d8);
+		return;
+	}
 	began = now_us();
 	glFlush();
+	read_pushed(e);
 	e->flushing += now_us() - began;
 	frame_end(e, false);
 	EAGL_LEAVE(e, 0x2d8);
@@ -3956,6 +4273,7 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	clear_now(e);
 	uint64_t start = now_us();
 	glFinish();
+	read_pushed(e);
 	uint64_t elapsed = now_us() - start;
 	e->finishing += elapsed;
 	if (elapsed > 10000) say("poplar-gl: [d14g17] glFinishObjectAPPLE frame=%u draws=%u object=%x name=%d us=%llu\n",
@@ -4372,6 +4690,7 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 		eagl_trace("glBindFramebuffer(%#x, %u)\n", target, framebuffer);
 	}
 	clear_now(e);                   /* (a clear put off is of what was drawn into until now) */
+	read_settle(e);
 	glBindFramebuffer(target, framebuffer);
 	if (target == GL_READ_FRAMEBUFFER) {
 		EAGL_LEAVE(e, 0x1508);
@@ -4406,6 +4725,7 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 
 	EAGL_ENTER(e, 0x1530);
 	clear_now(e);
+	read_settle(e);
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
 	}
@@ -4637,6 +4957,7 @@ my_glLinkProgram(void *context, GLuint program)
 
 	EAGL_ENTER(e, 0x12c0);
 	glLinkProgram(program);
+	read_forget(e, program);
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
 	e->programs++;
 	if (!good) {
@@ -4655,6 +4976,7 @@ my_glDeleteProgram(void *context, GLuint name)
 	EAGL_ENTER(e, 0x1280);
 	if (glIsProgram(name)) {
 		glDeleteProgram(name);
+		read_forget(e, name);
 	} else {
 		glDeleteShader(name);
 	}
@@ -5025,6 +5347,7 @@ install(void)
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;

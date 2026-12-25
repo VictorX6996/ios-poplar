@@ -267,6 +267,7 @@ jobs:
           grep -q 'since this loudness began' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'TAKES THE SAMPLES' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q '\[SPK5\]' xnu/bsd/dev/sweet_poplar_adsp.c
+          grep -q 'on at a gain of 9 dB' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'SWEET CLOCK: STAGE10B.8' xnu/bsd/dev/sweet_ufs.c
           grep -q 'sweet_spmi_rtc_seconds' xnu/bsd/dev/sweet_spmi.c
           grep -q ' locationd dasd' xnu/bsd/kern/kern_exec.c

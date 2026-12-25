@@ -1,0 +1,74 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -18,10 +18,10 @@
+  *   9  takes the codec out of reset and has the DSP switch SLIMbus on
+  *  10  takes our place on the bus, by its registers alone: nothing there reaches our memory
+  *  11  asks the bus's master for the codec's address, and the codec for its chip ID
+- * and for step 4, quiet tones of 0.5 s from each speaker, all of it off again afterwards:
++ * and for step 4, tones of 0.5 s from each speaker, all of it off again afterwards:
+  *  12  gives the codec its clock and wakes the amplifiers (WSA881x) on the codec's SoundWire
+  *  13  opens the way from the DSP's port over SLIMbus and the codec to them, and carries silence
+- *  14  switches them on at their lowest gain, plays, and takes everything down in the other order
++ *  14  switches them on, plays, and takes everything down in the other order
+  * and for step 5 the same way, kept open for what iOS writes to /dev/poplar-audio, behind a guard for the speakers;
+  * the amplifiers are on only while there is sound.
+  * The DSP then stays up and the thread goes on listening. One that does not come up is shut down.
+@@ -2042,10 +2042,10 @@
+ /* ---- step 4: short tones from both speakers, each louder than the last, and everything off again ---- */
+ 
+ /*
+- * Nothing protects the speakers here; on Android the DSP does. So the level is low in three places,
+- * and the two behind the samples are read back before an amplifier may start: the samples (-20, -14,
+- * -8 and -2 dB, one after the other), the codec's volume (-6 dB), the amplifiers' gain (0 dB, their
+- * lowest; Android goes up to 18). The loudest is 26 dB below what Android can play.
++ * Nothing protects the speakers here; on Android the DSP does. So the level is held in two places:
++ * the samples (-20, -14, -8 and -2 dB, one after the other) and the amplifiers' gain (9 dB, in steps
++ * of 1.5; Android goes up to 18). The codec's volume is 0 dB. The gain and the volume are read back
++ * before an amplifier may start. The loudest is 11 dB below what Android can play.
+  * The amplifiers' shutdown pins are ours: whatever fails, they go low first, and that needs nobody.
+  */
+ #define TONE_PERIODS            25u             /* 0.5 s for each speaker; 1 kHz, 20 cycles a period */
+@@ -2054,8 +2054,8 @@
+ #define QUEUED_MS               (PERIODS * 20u)
+ #define AMPS_MS                 9000u           /* they are never on for longer */
+ #define AMP_PIN(n)              PIN(65u + (n))  /* high: on. Left, right */
+-#define VOLUME                  0xfau           /* -6, in dB */
+-#define AMP_GAIN                0xc9u           /* 12 in the upper half: 0 dB; bit 3: by this register */
++#define VOLUME                  0u              /* in dB */
++#define AMP_GAIN                0x69u           /* 6 in the upper half: 9 dB (0: 18, 12: 0); bit 3: by this register */
+ #define AMP_OFF                 0x7cu           /* its default 0x74, and what wsa881x_init() adds */
+ #define AMP_ON                  0xfcu
+ #define DIV_CLK1                0xbu            /* the RPM's number for the codec's 9.6 MHz */
+@@ -2202,7 +2202,7 @@
+ 
+ /*
+  * In place of the speaker protection that Android has in the DSP; after HakiOS's drivers/board/guard.c.
+- * Full scale here is far below Android's loudest: the amplifiers stay at their lowest gain.
++ * Full scale here is 9 dB below Android's (AMP_GAIN), so the limits below are 9 dB stricter than HakiOS's.
+  */
+ static struct {
+ 	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
+@@ -2863,11 +2863,11 @@
+ 	return swr_ports(!bank, on);
+ }
+ 
+-/* The order of wsa881x_rdac_event() and wsa881x_spkr_pa_event(), but the gain stays at its lowest. */
++/* The order of wsa881x_rdac_event() and wsa881x_spkr_pa_event(), but the gain is AMP_GAIN from the start. */
+ static bool
+ amps_on(void)
+ {
+-	if (!tone_announce("the amplifiers, on at their lowest gain")) {
++	if (!tone_announce("the amplifiers, on at a gain of 9 dB")) {
+ 		return false;
+ 	}
+ 	for (uint32_t n = 0; n < 2; n++) {
+@@ -2886,7 +2886,7 @@
+ 			printf("SWEET ADSP: amplifier %u: gain register %#x\n", n, gain);
+ 		}
+ 		if ((gain & 0xf8) != (AMP_GAIN & 0xf8)) {
+-			printf("SWEET ADSP: [SPK4] THE GAIN IS NOT THE LOWEST: the amplifiers stay off\n");
++			printf("SWEET ADSP: [SPK4] THE GAIN IS NOT OURS: the amplifiers stay off\n");
+ 			return false;
+ 		}
+ 	}

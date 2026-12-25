@@ -96,7 +96,7 @@ You need no Mac and no Linux: GitHub builds the kernel, the graphics libraries a
 
 > **Read this first**
 > - **Everything on the phone is erased**: apps, photos and files.
-> - This is an experiment. You do it at your own risk, and iOS here is not safe for personal accounts.
+> - This is an experiment. You do it at your own risk.
 > - Made for and tested on the **Xperia XZ1 (`poplar`)**, KDDI SOV36. The **XZ1 Compact (`lilac`)** and **XZ Premium (`maple`)** are **untested**: they have the same chip but other screens, so expect to have to change the code. The phone's storage is erased there too.
 
 **What you need**

@@ -96,7 +96,7 @@ Bạn không cần Mac hay Linux: GitHub sẽ biên dịch nhân, thư viện đ
 
 > **Đọc phần này trước**
 > - **Mọi thứ trên điện thoại sẽ bị xoá**: ứng dụng, ảnh và tệp.
-> - Đây là bản thử nghiệm. Bạn tự chịu rủi ro, và iOS ở đây không an toàn cho tài khoản cá nhân.
+> - Đây là bản thử nghiệm. Bạn tự chịu rủi ro.
 > - Dự án được làm và thử trên **Xperia XZ1 (`poplar`)**, bản KDDI SOV36. **XZ1 Compact (`lilac`)** và **XZ Premium (`maple`)** **chưa được thử**: chúng dùng cùng con chip nhưng màn hình khác, nên nhiều khả năng bạn sẽ phải sửa mã. Bộ nhớ của những máy đó cũng sẽ bị xoá.
 
 **Cần chuẩn bị**

@@ -97,11 +97,11 @@ You need no Mac and no Linux: GitHub builds the kernel, the graphics libraries a
 > **Read this first**
 > - **Everything on the phone is erased**: apps, photos and files.
 > - This is an experiment. You do it at your own risk, and iOS here is not safe for personal accounts.
-> - Only the **Xperia XZ1 (`poplar`)** works, and only the KDDI SOV36 has been tested. Never use this on an XZ1 Compact (`lilac`) or XZ Premium (`maple`).
+> - Made for and tested on the **Xperia XZ1 (`poplar`)**, KDDI SOV36. The **XZ1 Compact (`lilac`)** and **XZ Premium (`maple`)** are **untested**: they have the same chip but other screens, so expect to have to change the code. The phone's storage is erased there too.
 
 **What you need**
 
-- The phone with its **bootloader already unlocked**, a USB cable and a Windows 10 or 11 PC with about **25 GB free**
+- The phone with its **bootloader already unlocked**, a USB cable and a Windows 10 or 11 PC with about **30 GB free**
 - A free [GitHub](https://github.com) account
 - A recovery for `poplar`, such as TWRP or OrangeFox, as an `.img` file
 
@@ -110,33 +110,37 @@ You need no Mac and no Linux: GitHub builds the kernel, the graphics libraries a
 Open **PowerShell** and run:
 
 ```powershell
-winget install Git.Git GitHub.cli Python.Python.3.13 Google.PlatformTools
+winget install Python.Python.3.13 Google.PlatformTools
 ```
 
 Close PowerShell and open it again, then:
 
 ```powershell
 python -m pip install lz4 zstandard ziglang
-gh auth login
 ```
 
 ### 2. Copy the repository and start the builds
 
+All of this is done in the browser, signed in to GitHub:
+
+1. Open [this repository](https://github.com/VictorX6996/ios-poplar) and press **Fork**, then **Create fork**. You now have your own copy.
+2. In your copy, open **Actions** and press the green button that enables workflows.
+3. Start three builds. For each one, choose it in the list on the left, press **Run workflow**, then the green **Run workflow** button:
+
+| Workflow | Settings |
+| --- | --- |
+| **xnu** | Leave everything as it is |
+| **mesa** | Set *Runner label* to `macos-15` |
+| **iOS 16 Root Image (poplar)** | None |
+
+Wait until all three have a green tick. The kernel and the iOS image each took 10 to 15 minutes here; waiting for a free machine can take longer.
+
+Meanwhile, download the code: on the first page of your copy press **Code → Download ZIP**. Then, in PowerShell:
+
 ```powershell
-gh repo fork VictorX6996/ios-poplar --clone
-cd ios-poplar
-$repo = "$(gh api user -q .login)/ios-poplar"
+Expand-Archive "$HOME\Downloads\ios-poplar-main.zip" $HOME
+cd $HOME\ios-poplar-main
 ```
-
-Open your copy on github.com, go to **Actions** and press the button that enables workflows. Then:
-
-```powershell
-gh workflow run xnu.yml -R $repo
-gh workflow run mesa.yml -R $repo -f runner=macos-15
-gh workflow run iosroot.yml -R $repo
-```
-
-Wait until all three are green on the **Actions** page. The kernel and the iOS image each took 10 to 15 minutes here; waiting for a free machine can take longer.
 
 ### 3. Back up the phone
 
@@ -157,21 +161,27 @@ This makes `backup\`, `dtb\` and `stock\`. **Copy `backup\` to another place too
 
 ### 4. Download what GitHub built
 
-In the same PowerShell window, inside the `ios-poplar` folder:
+On the **Actions** page open each finished build, scroll down to **Artifacts** and click the name to download it:
+
+| Build | File |
+| --- | --- |
+| **xnu** | `xnu-kernel.zip` |
+| **mesa** | `poplar-mesa-ios.zip` |
+| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, over 5 GB |
+
+Then unpack them in the same PowerShell window, inside the `ios-poplar-main` folder:
 
 ```powershell
-function Last($workflow) { gh run list -R $repo -w $workflow -s success -L 1 --json databaseId -q '.[0].databaseId' }
-gh run download (Last xnu.yml) -R $repo -n xnu-kernel -D build
-gh run download (Last mesa.yml) -R $repo -n poplar-mesa-ios -D build
-gh run download (Last iosroot.yml) -R $repo -n ios16-root-simg -D ios16-root-simg
+mkdir build, ios16-root-simg
+tar -xf "$HOME\Downloads\xnu-kernel.zip" -C build
+tar -xf "$HOME\Downloads\poplar-mesa-ios.zip" -C build
+tar -xf "$HOME\Downloads\ios16-root-simg.zip" -C ios16-root-simg
 python tools/unzstd_parts.py
 ```
 
-The last line makes `ios16-root.simg`, about 12 GB. The iOS image is Apple's, and files built in a public copy can be downloaded by others, so delete that run afterwards:
+The last line makes `ios16-root.simg`, about 12 GB. After that you can delete the three ZIP files.
 
-```powershell
-gh run delete (Last iosroot.yml) -R $repo
-```
+The iOS image is Apple's, and files built in a public copy can be downloaded by others. So delete that build once you have it: on the **Actions** page, press **…** next to it, then **Delete workflow run**.
 
 ### 5. Make the boot image
 
@@ -214,7 +224,7 @@ fastboot boot build/poplar-boot.img
 | Problem | Try |
 | --- | --- |
 | `fastboot devices` shows nothing | Another cable or USB port, then the *Android Bootloader Interface* driver in Windows Update's optional updates |
-| A build stays *queued* | Free machines are busy: wait. For Mesa, check that you gave `runner=macos-15` |
+| A build stays *queued* | Free machines are busy: wait. For Mesa, check that you chose `macos-15` as the runner |
 | `No module named ...` | Run the `pip install` line from step 1 again |
 | `stock/header.txt` or `stock/dtb` not found | Step 3 did not finish; run it again |
 | The phone restarts by itself, or an app hangs | It happens. Start it again, and read the log as shown [below](#boot-arguments-and-logs) |

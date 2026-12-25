@@ -97,11 +97,11 @@ Bạn không cần Mac hay Linux: GitHub sẽ biên dịch nhân, thư viện đ
 > **Đọc phần này trước**
 > - **Mọi thứ trên điện thoại sẽ bị xoá**: ứng dụng, ảnh và tệp.
 > - Đây là bản thử nghiệm. Bạn tự chịu rủi ro, và iOS ở đây không an toàn cho tài khoản cá nhân.
-> - Chỉ chạy trên **Xperia XZ1 (`poplar`)**, và mới thử trên bản KDDI SOV36. Tuyệt đối không dùng cho XZ1 Compact (`lilac`) hoặc XZ Premium (`maple`).
+> - Dự án được làm và thử trên **Xperia XZ1 (`poplar`)**, bản KDDI SOV36. **XZ1 Compact (`lilac`)** và **XZ Premium (`maple`)** **chưa được thử**: chúng dùng cùng con chip nhưng màn hình khác, nên nhiều khả năng bạn sẽ phải sửa mã. Bộ nhớ của những máy đó cũng sẽ bị xoá.
 
 **Cần chuẩn bị**
 
-- Điện thoại **đã mở khoá bootloader**, cáp USB và máy tính Windows 10 hoặc 11 còn trống khoảng **25 GB**
+- Điện thoại **đã mở khoá bootloader**, cáp USB và máy tính Windows 10 hoặc 11 còn trống khoảng **30 GB**
 - Một tài khoản [GitHub](https://github.com) miễn phí
 - Một bản recovery cho `poplar`, ví dụ TWRP hoặc OrangeFox, dạng tệp `.img`
 
@@ -110,33 +110,37 @@ Bạn không cần Mac hay Linux: GitHub sẽ biên dịch nhân, thư viện đ
 Mở **PowerShell** và chạy:
 
 ```powershell
-winget install Git.Git GitHub.cli Python.Python.3.13 Google.PlatformTools
+winget install Python.Python.3.13 Google.PlatformTools
 ```
 
 Đóng PowerShell rồi mở lại, sau đó chạy:
 
 ```powershell
 python -m pip install lz4 zstandard ziglang
-gh auth login
 ```
 
 ### 2. Sao chép kho mã và bắt đầu build
 
+Tất cả đều làm trong trình duyệt, sau khi đăng nhập GitHub:
+
+1. Mở [kho mã này](https://github.com/VictorX6996/ios-poplar), bấm **Fork** rồi **Create fork**. Bạn đã có bản sao của riêng mình.
+2. Trong bản sao đó, mở thẻ **Actions** và bấm nút màu xanh lá để cho phép chạy workflow.
+3. Chạy ba bản build. Với mỗi bản, chọn tên ở danh sách bên trái, bấm **Run workflow**, rồi bấm nút **Run workflow** màu xanh lá:
+
+| Workflow | Thiết lập |
+| --- | --- |
+| **xnu** | Giữ nguyên tất cả |
+| **mesa** | Chọn `macos-15` ở mục *Runner label* |
+| **iOS 16 Root Image (poplar)** | Không có |
+
+Đợi đến khi cả ba đều có dấu tích xanh. Ở đây, nhân và ảnh iOS mỗi thứ mất 10 đến 15 phút; thời gian chờ máy trống có thể lâu hơn.
+
+Trong lúc đợi, hãy tải mã về: ở trang đầu của bản sao, bấm **Code → Download ZIP**. Sau đó, trong PowerShell:
+
 ```powershell
-gh repo fork VictorX6996/ios-poplar --clone
-cd ios-poplar
-$repo = "$(gh api user -q .login)/ios-poplar"
+Expand-Archive "$HOME\Downloads\ios-poplar-main.zip" $HOME
+cd $HOME\ios-poplar-main
 ```
-
-Mở bản sao của bạn trên github.com, vào thẻ **Actions** và bấm nút cho phép chạy workflow. Sau đó:
-
-```powershell
-gh workflow run xnu.yml -R $repo
-gh workflow run mesa.yml -R $repo -f runner=macos-15
-gh workflow run iosroot.yml -R $repo
-```
-
-Đợi đến khi cả ba đều có dấu xanh trong trang **Actions**. Ở đây, nhân và ảnh iOS mỗi thứ mất 10 đến 15 phút; thời gian chờ máy trống có thể lâu hơn.
 
 ### 3. Sao lưu điện thoại
 
@@ -157,21 +161,27 @@ Lệnh này tạo các thư mục `backup\`, `dtb\` và `stock\`. **Hãy chép `
 
 ### 4. Tải các tệp GitHub đã build
 
-Vẫn trong cửa sổ PowerShell đó, tại thư mục `ios-poplar`:
+Trong trang **Actions**, mở từng bản build đã xong, kéo xuống mục **Artifacts** và bấm vào tên để tải:
+
+| Bản build | Tệp |
+| --- | --- |
+| **xnu** | `xnu-kernel.zip` |
+| **mesa** | `poplar-mesa-ios.zip` |
+| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, hơn 5 GB |
+
+Rồi giải nén trong cùng cửa sổ PowerShell, tại thư mục `ios-poplar-main`:
 
 ```powershell
-function Last($workflow) { gh run list -R $repo -w $workflow -s success -L 1 --json databaseId -q '.[0].databaseId' }
-gh run download (Last xnu.yml) -R $repo -n xnu-kernel -D build
-gh run download (Last mesa.yml) -R $repo -n poplar-mesa-ios -D build
-gh run download (Last iosroot.yml) -R $repo -n ios16-root-simg -D ios16-root-simg
+mkdir build, ios16-root-simg
+tar -xf "$HOME\Downloads\xnu-kernel.zip" -C build
+tar -xf "$HOME\Downloads\poplar-mesa-ios.zip" -C build
+tar -xf "$HOME\Downloads\ios16-root-simg.zip" -C ios16-root-simg
 python tools/unzstd_parts.py
 ```
 
-Dòng cuối tạo ra `ios16-root.simg`, khoảng 12 GB. Ảnh iOS này thuộc về Apple, mà tệp build trong bản sao công khai thì người khác cũng tải được, vì vậy hãy xoá lượt build đó sau khi tải xong:
+Dòng cuối tạo ra `ios16-root.simg`, khoảng 12 GB. Sau đó bạn có thể xoá ba tệp ZIP.
 
-```powershell
-gh run delete (Last iosroot.yml) -R $repo
-```
+Ảnh iOS này thuộc về Apple, mà tệp build trong bản sao công khai thì người khác cũng tải được. Vì vậy, khi đã tải xong hãy xoá bản build đó: trong trang **Actions**, bấm **…** bên cạnh nó rồi chọn **Delete workflow run**.
 
 ### 5. Tạo ảnh khởi động
 
@@ -214,7 +224,7 @@ fastboot boot build/poplar-boot.img
 | Vấn đề | Cách xử lý |
 | --- | --- |
 | `fastboot devices` không hiện gì | Đổi cáp hoặc cổng USB, rồi cài driver *Android Bootloader Interface* trong mục cập nhật tuỳ chọn của Windows Update |
-| Bản build cứ ở trạng thái *queued* | Máy miễn phí đang bận, hãy đợi. Với Mesa, kiểm tra xem bạn đã thêm `runner=macos-15` chưa |
+| Bản build cứ ở trạng thái *queued* | Máy miễn phí đang bận, hãy đợi. Với Mesa, kiểm tra xem bạn đã chọn runner `macos-15` chưa |
 | `No module named ...` | Chạy lại dòng `pip install` ở bước 1 |
 | Không tìm thấy `stock/header.txt` hoặc `stock/dtb` | Bước 3 chưa xong; hãy chạy lại |
 | Máy tự khởi động lại, hoặc ứng dụng bị treo | Chuyện này có thể xảy ra. Khởi động lại iOS, và đọc nhật ký theo cách ở [phần dưới](#tham-số-khởi-động-và-nhật-ký) |

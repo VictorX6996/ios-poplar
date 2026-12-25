@@ -1,106 +1,184 @@
-# ios-poplar — iOS 16 userland + XNU on Sony Xperia XZ1 (MSM8998 / Snapdragon 835)
+# ios-poplar
 
-Port of `xnu-8796` (macOS 13.5 / iOS 16.6 era) + unmodified **iPhone X iOS 16.7.16 (`20H392`, `D22AP` / `iPhone10,3`)** userland to the **Sony Xperia XZ1** (`poplar`, Sony Yoshino platform, Qualcomm **Snapdragon 835 / MSM8998**).
+**Apple's iOS 16 running on a Sony Xperia XZ1.**
 
-Built directly on:
-- [`MakrSas/ios-topaz`](https://github.com/MakrSas/ios-topaz) (Redmi Note 12 / SM6225 — ARMv8.0 Kryo 260 Silver/Gold cluster switching, LSE/`ldapr` emulation, no-PAN)
-- [`NWylynko/ios-flame`](https://github.com/NWylynko/ios-flame) (Pixel 4 / SM8150 — command-mode DSI autorefresh, non-32 MiB-aligned splash FB relocation, APSS watchdog keepalive)
-- Step-by-step porting guide: **[Port it to your phone | hackiosx](https://hackiosx.dev/porting)**
-- Sony Yoshino / Poplar kernel device trees: [`whatawurst/android_kernel_sony_msm8998` (`lineage-21`)](https://github.com/whatawurst/android_kernel_sony_msm8998/tree/lineage-21/arch/arm/boot/dts/qcom)
+This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
----
+As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with picture faults and without sound.
 
-## Hardware Summary: Xperia XZ1 (`poplar` / MSM8998) vs `ios-topaz` vs `ios-flame`
+> **Experimental bring-up, not a usable phone OS.** Installing it **erases everything in `userdata`**, Android's apps and files included. Apple's security model is mostly switched off, so don't put personal accounts or data on it. The kernel is started from RAM with `fastboot boot`; nothing is written to the boot partitions. Back up your phone first: the `TA`, `persist` and modem partitions are unique to each unit.
 
-| Subsystem | `ios-topaz` (SM6225) | `ios-flame` (SM8150) | **`ios-poplar` (Xperia XZ1 / MSM8998)** | Source DTS (`lineage-21`) |
-|---|---|---|---|---|
-| **SoC** | Snapdragon 685 (`SM6225`) | Snapdragon 855 (`SM8150`) | **Snapdragon 835 (`MSM8998 v2.1`)** | `msm8998-v2.1-yoshino-poplar_generic.dts` |
-| **CPU Clusters** | 4x Kryo 260 Silver (`0x0..0x3`, A53) + 4x Gold (`0x100..0x103`, A73) | 4x A55 + 3x A76 + 1x A76 Prime (`0x0..0x700`) | **4x Kryo 280 Silver (`0x0..0x3`, A53-based) + 4x Kryo 280 Gold (`0x100..0x103`, A73-based)** | `msm8998.dtsi` |
-| **ISA / 16K Pages** | ARMv8.0 (no LSE, no PAN; Silver lacks 16K granule -> boot on Gold `0x100`) | ARMv8.2 (LSE, PAN, 16K on all cores) | **ARMv8.0 (no LSE, no PAN; Silver lacks 16K granule -> boot on Gold `0x100`)** | `msm8998.dtsi` |
-| **GICv3** | GICD `0x0f200000`, GICR `0x0f300000` | GICD `0x17a00000`, GICR `0x17a60000` | **GICD `0x17a00000` (`0x10000`), GICR `0x17b00000` (`0x100000`, stride `0x20000`)** | `msm8998.dtsi:483` |
-| **Arch Timer** | `19.2 MHz`, virt PPI INTID `19` | `19.2 MHz`, virt PPI INTID `19` | **`19.2 MHz`, virt PPI INTID `19` (`<1 3 0xf08>`)** | `msm8998.dtsi:499` |
-| **Splash Framebuffer** | `0xe1000000` (`1080x2400`) | `0x9c400000` (`1080x2280`, in `0x9c000000` 32M block) | **`0x9d400000` (`0x2400000`, `1080x1920`, `+0x1400000` in `0x9c000000` 32M block)** | `msm8998-yoshino-common.dtsi:68` |
-| **Display Engine** | DPU (`0x05e00000`), DSI video mode | SDE 5.0 (`0x0ae00000`), DSI command mode | **MDP5 v1.16 (`0x0c900000`), DSI command mode (`dsi_cmd_mode`), `PP_0` at `0x0c971000`** | `msm8998-mdss.dtsi`, `dsi-panel-poplar.dtsi` |
-| **UFS Host** | `0x04804000` | `0x01d84000` | **`ufshc@1da4000` (`0x01da4000`, size `0x2700`, `300 MHz`)** | `msm8998.dtsi:2275` |
-| **APSS Watchdog** | — | `0x17c10000` | **`qcom,wdt@17817000` (`0x17817000`), `PS_HOLD 0x010ac000`, IMEM `0x146bf65c`** | `msm8998.dtsi:578,592,630` |
-| **pstore / ramoops** | — | `0xa0900000` | **`0xffc00000` (`pstore_reserve_mem`, size `0x100000`, console `0x40000`)** | `msm8998-yoshino-common.dtsi:61,158` |
-| **SPMI Arbiter / Keys** | v5 `0x01c40000` | v5 `0x0c440000` | **v3 `core 0x0800f000`, `chnls 0x08400000`, `obs 0x09400000`, `cnfg 0x0800a000`; PON `0x800`, Vol- `GPIO5 0xc400`, Vol+ `GPIO6 0xc500`** | `msm8998.dtsi:598`, `msm8998-yoshino-common.dtsi` |
-| **Touchscreen** | FocalTech `FT5452` (`0x38`) | STMicro `fts@49` | **Synaptics ClearPad RMI4 (`synaptics_clearpad@2c`) on BLSP1 QUP5 I2C (`0x0c179000`), IRQ GPIO 125, RST GPIO 89, VDDIO GPIO 133** | `msm8998-yoshino-poplar_common.dtsi:151` |
-| **USB Controller** | `0x04e00000` | `0x0a600000` | **DWC3 `0x0a800000` (`dwc3@a800000`), QUSB2 PHY `0x0c012000`** | `msm8998.dtsi` |
+> **Thanks to HakiOS.** The Metal driver, the AIR shader compiler, the OpenGL ES layer and the audio plug-in here started from HakiOS / [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel). See [Credits](#credits).
 
----
+## What works
 
-## Step-by-Step Porting Workflow (`hackiosx.dev/porting`)
+| Area | State |
+| --- | --- |
+| Boot | Sony's bootloader → `fastboot boot` of our shim → XNU → iOS |
+| CPU | The four Kryo 280 Gold cores (MPIDR `0x100`–`0x103`), 16K pages, 300 MHz to 2.36 GHz with thermal limits. The Silver cores are parked ([why](#why-only-the-gold-cores)) |
+| Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
+| Display | 1080×1920 command-mode panel through MDP5. iOS sees an iPhone X panel (1125×2436), scaled to fit |
+| GUI | Lock screen, home screen, wallpaper, Settings, Safari, Maps and other apps |
+| GPU | Adreno 540: CoreAnimation's OpenGL ES renderer on Mesa freedreno, and a Metal device for Maps and WebKit. A hung GPU is reset and carries on |
+| Touch and keys | Synaptics ClearPad touch, power and volume keys |
+| Wi-Fi | WCN3990, 2.4 and 5 GHz, joins on boot. The firmware comes from the phone's own partitions |
+| USB | Network link to a PC (`192.168.7.2`) with the live kernel log on UDP port 5140 |
+| Battery | Gauge, charging and USB-PD at 5 V and 9 V |
+| Brightness | Backlight control through PMI8998 |
+| Clock | Time kept across reboots with the PMIC's real-time clock |
+| Audio DSP | Starts and answers (`adsp=1`). First of five steps towards the speaker, so there is no sound yet |
 
-### Step 0 — Back up everything & collect the hardware description
-1. Boot the Xperia XZ1 into TWRP recovery (or rooted Android with `adb root`) and connect via USB.
-2. Run [`tools/step0-collect.ps1`](file:///d:/ios-port/tools/step0-collect.ps1):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
-   ```
-   This script:
-   - Backs up per-device partitions (`TA` Trim Area / DRM keys, `persist`, `modemst1`, `modemst2`, `fsg`, `fsc`, `ssd`, `boot`, `recovery`, `fotakernel`) into `backup/<timestamp>/`.
-   - Pulls the live `/sys/firmware/fdt` to `dtb/live.dtb` and unpacks `boot.img` into `stock/` using [`tools/unpack_bootv2.py`](file:///d:/ios-port/tools/unpack_bootv2.py).
-   - Runs [`tools/poplar-fdt-summary.py`](file:///d:/ios-port/tools/poplar-fdt-summary.py) on `dtb/live.dtb` to print the exact `/memory` banks, `/reserved-memory` + FDT header `/memreserve/` carve-outs, safe 32 MiB-aligned XNU RAM windows, and every address/IRQ needed for Steps 1–8.
+## What does not work (yet)
 
-### Step 1 & Step 2 — Get your own code running, a picture, and a log (`shim`)
-The bare-metal EL1/EL2 shim in [`shim/`](file:///d:/ios-port/shim/) is tailored for `poplar` (MSM8998):
-- **Screen**: [`shim/shim.c`](file:///d:/ios-port/shim/shim.c) + [`shim/sde.c`](file:///d:/ios-port/shim/sde.c) draws onto XBL's `cont_splash_mem` (`0x9d400000`, `1080x1920`, stride `4320`), enables MDP5 `PINGPONG_0` (`0x0c971030`) hardware autorefresh on the command-mode DSI panel, and kicks `CTL_0_START` (`0x0c90201c`) after each console flush.
-- **Persistent Log**:
-  1. Writes `ramoops` / `pstore` at `0xffc00000` ([`shim/ramlog.c`](file:///d:/ios-port/shim/ramlog.c)).
-  2. Writes `SHIMLOG1` to the last 2 MiB of `userdata` via polling UFS host controller at `0x01da4000` ([`shim/ufs.c`](file:///d:/ios-port/shim/ufs.c)), which scans LUNs `0..5` to locate `userdata`.
-- **Gold Core Switch**: If XBL boots on Silver core `0x0` (which lacks the 16 KB page granule `TGran16` required by XNU), [`shim/shim.c`](file:///d:/ios-port/shim/shim.c) wakes Gold CPU `0x100` (`cpu4`) via PSCI `CPU_ON` (`0xc4000003`) and parks CPU `0x0` before pre-initializing GICv3 (`0x17a00000` / `0x17b00000`) and jumping to XNU.
+- **No sound.** The audio DSP runs, but the path to the codec and the speaker amplifiers isn't written.
+- **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
+- **Boxes instead of some text and icons**, mostly in Settings and in YouTube's controls. A fix is in the tree but not yet confirmed on the phone.
+- **Video flickers green** in YouTube.
+- **Speed**: swiping runs at roughly 30 to 45 frames a second, and Maps is slower than that.
+- **Only 4 of 8 cores.**
+- **Security is off**: permissive code signing and sandbox, no data protection.
 
-Build and boot the standalone shim (requires WSL/Linux with `aarch64-linux-gnu-gcc` + `python3`):
-```bash
-bash shim/build.sh
-fastboot boot build/shim-boot.img
+## How poplar differs from topaz and flame
+
+| | ios-topaz | ios-flame | **ios-poplar** |
+| --- | --- | --- | --- |
+| Phone | Redmi Note 12 4G | Pixel 4 | **Xperia XZ1** |
+| SoC | SM6225, Snapdragon 685 | SM8150, Snapdragon 855 | **MSM8998, Snapdragon 835** |
+| CPU | 4× A53 + 4× A73 class, ARMv8.0 | 4× A55 + 4× A76 class, ARMv8.2 | **4× A53 + 4× A73 class, ARMv8.0** |
+| 16K pages | Gold only | All cores | **Gold only** |
+| Panel | 1080×2400, video mode | 1080×2280, command mode | **1080×1920, command mode** |
+| Splash framebuffer | `0x5c000000` | `0x9c400000` | **`0x9d400000`** |
+| UFS host | `0x04804000` | `0x01d84000` | **`0x01da4000`** |
+| Touch | FocalTech FT5452 | STMicro FTS | **Synaptics ClearPad, RMI4 over I²C** |
+| USB | `0x04e00000` | `0x0a600000` | **`0x0a800000`** |
+
+### Why only the Gold cores
+
+iOS uses 16K memory pages on every CPU, and the Silver cores can't translate them. The bootloader starts on a Silver core, so the shim wakes a Gold one, parks the first and starts XNU from there. Using all eight needs a 4K-page XNU, which is a later experiment.
+
+The cores are also ARMv8.0, while the iPhone X userland uses newer atomic instructions. The kernel is built for Cortex-A53 and emulates those when apps use them.
+
+## How it boots
+
 ```
-Pull the persistent log in TWRP using [`tools/poplar-log-pull.ps1`](file:///d:/ios-port/tools/poplar-log-pull.ps1):
+Sony bootloader (unlocked)
+  -> fastboot boot                     (RAM only)
+     -> shim on a Silver core: screen, log, wakes Gold CPU 0x100, parks
+        -> shim on Gold: GIC setup, unpacks the payload
+           -> XNU + Apple Device Tree + boot-args + /poplar files
+              -> UFS driver -> HFS+ root in userdata
+                 -> launchd -> backboardd + SpringBoard
+                    -> Mesa and Metal from /poplar
+```
+
+## Repository
+
+| Path | What |
+| --- | --- |
+| `shim/` | Bare-metal boot shim: screen, log, Gold hand-off, GIC setup, payload loader |
+| `xnu/patches/` | XNU patch series, applied in order by CI: sweet's `0001`–`0079`, topaz's `0080`–`0083`, poplar's `0084` and up |
+| `userland/gpu/` | OpenGL ES layer for CoreAnimation, Metal driver, injected fixes, GPU tests |
+| `userland/mesa/` | Mesa patches, the libdrm stand-in and the AIR (Metal shader) compiler |
+| `userland/audio/` | CoreAudio plug-in, waiting for a kernel audio device |
+| `tools/mkadt.py` | Apple Device Tree for poplar, with the iPhone X identity |
+| `tools/mkpayload.py`, `tools/pack_bootimg.py` | Pack the kernel, device tree and files into a boot image |
+| `tools/mkiosroot.sh`, `tools/sweet-root-tweaks.py` | Build and adjust the iOS root image |
+| `tools/step0-collect.ps1` | Back up the phone's unique partitions and collect its hardware description |
+| `tools/poplar-usbnet.ps1`, `tools/poplar-log-pull.ps1` | Read the kernel log live over USB, or from storage in TWRP |
+| `.github/workflows/` | CI builds: kernel, Mesa and Metal, iOS root |
+| [`NOTES.md`](NOTES.md) | Hardware notes: memory map, display, touch, Wi-Fi, charging, CPU clocks |
+
+## Not in git: what you need to get yourself
+
+These are Apple's, Sony's or Qualcomm's, or belong to one phone, so they can't be shared here.
+
+- **The phone**: an Xperia XZ1 (`poplar`) with an **unlocked bootloader**. Only the KDDI SOV36 has been tested. The XZ1 Compact (`lilac`) and XZ Premium (`maple`) are not supported.
+- **TWRP** or a rooted Android, for the backup and for reading logs.
+- **Your own backup**: `backup/`, plus the boot image unpacked into `stock/`. Keep these private, because they hold DRM keys and radio calibration for your phone.
+- **The iOS root**: made from Apple's iPhone X (`iPhone10,3`) 16.7.16 IPSW.
+- **The iPhone X device tree**: `DeviceTree.d22ap.im4p` from the same IPSW, decompressed to `research/ipsw-x/d22ap.adt`.
+- **Tools**: `fastboot`, Python 3 with the `lz4` module and, on Linux or WSL, `aarch64-linux-gnu-gcc`. The kernel and Mesa need a Mac, or the CI workflows here.
+
+## Run it
+
+**Flashing `userdata` erases everything on the phone's internal storage.**
+
+**1. Back up the phone** (Windows, phone in TWRP). The script also unpacks the boot image into `stock/`:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\poplar-log-pull.ps1 -Which shim
+powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
 ```
 
-### Step 3 — Describe the hardware to XNU (`ADT` & `xnu/patches`)
-- [`tools/mkadt.py`](file:///d:/ios-port/tools/mkadt.py) generates the Apple Device Tree (`poplar.adt`) describing:
-  - 4x Kryo 280 Gold cores (`MPIDR 0x100..0x103`)
-  - `19.2 MHz` timer (`clock-frequency = 19200000`)
-  - `/arm-io` (`0x0..0x20000000`) with `gic` (`0x17a00000`, `0x17b00000`), `ufs0` (`0x01da4000`), `wdt0`, and `disp0` (`0x9d400000`, `1080x1920`)
-  - `D22AP` / `iPhone10,3` model identity for iOS 16 userland compatibility
-- [`xnu/patches/`](file:///d:/ios-port/xnu/patches/) (`0001..0090`) + [`.github/workflows/xnu.yml`](file:///d:/ios-port/.github/workflows/xnu.yml) build `xnu-8796` with:
-  - `0080..0082`: ARMv8.0 (`-mcpu=cortex-a53`), no PAN, commpage `casa` -> `ldaxr/stxr`, userland LSE & `ldapr` trap emulator in `sleh.c`, Gold boot core `0x100`.
-  - `0083`: Write-combine console framebuffer mapping.
-  - [`0084-poplar-early-fb-watchdog-keys-scale.patch`](file:///d:/ios-port/xnu/patches/0084-poplar-early-fb-watchdog-keys-scale.patch): `poplar` early framebuffer (`0x9d400000` at `+0x1400000` inside `0x9c000000` 32M L2 block, `1080x1920`), MSM8998 APSS WDT keepalive (`0x17817000`), SPMI v3/v5 key driver (`0x0800f000`), and `1125x2436 -> 1080x1920` full-screen scaling in `SweetFramebuffer` + `SweetHID`.
-  - [`0085-poplar-touch-synaptics-rmi4-qup.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-synaptics-rmi4-qup.patch): `poplar` Synaptics ClearPad `S332U` RMI4 touch driver over BLSP1 QUP5 I2C (`0x0c179000`) + RPM GLINK LDO28/LDO14 voting (`bsd/dev/sweet_poplar_touch.c`).
-  - [`0086-poplar-wifi-probe.patch`](file:///d:/ios-port/xnu/patches/0086-poplar-wifi-probe.patch) + [`0087-stage-ath10k.sh`](file:///d:/ios-port/xnu/patches/0087-stage-ath10k.sh): Qualcomm WCN3990 Wi-Fi (`ath10k` SNOC, MPSS/QRTR/RMTFS/MSA, `vendor` `bdwlan.bin`, 2.4/5 GHz, 0-boot-arg default).
-  - [`0088-poplar-usb-dwc3.patch`](file:///d:/ios-port/xnu/patches/0088-poplar-usb-dwc3.patch): MSM8998 Synopsys DWC3 (`0x0a800000`) + QUSB2 PHY v2 (`0x0c012000`) USB CDC-NCM Ethernet (`ue0`, `192.168.7.2/24`) + live UDP `:5140` kernel console.
-  - [`0089-poplar-battery-pmi8998.patch`](file:///d:/ios-port/xnu/patches/0089-poplar-battery-pmi8998.patch): PMI8998 (`SID 2`) FG-gen3 fuel gauge + SMB2 charger + `usb-pdphy@1700` 5V/9V USB-PD Sink + Sony `tlv=0..5` thermal/taper modulation.
-  - [`0090-poplar-cpufreq-osm.patch`](file:///d:/ios-port/xnu/patches/0090-poplar-cpufreq-osm.patch): MSM8998 v2.1 Gold cluster (`perfcl`, `0x100..0x103`) 20-OPP DVFS (`300.0..2361.6 MHz` `TURBO_L1`, `PM8998 S13` `644..988 mV`), Silver cluster (`pwrcl`) `300 MHz` idle park + PLL gate, Android `schedutil` + `100 ms` touch boost, and `TSENS0` (`0x010ab000`) Gold thermal mitigation.
+**2. Build the kernel and the GPU userland** in your fork, then download the results:
 
-### Step 4 — CPU cores (SMP)
-- Pass `cpus=4` in boot-args (`shim/build.sh --boot-args "... cpus=4"`).
-- `SweetCPU` brings up Gold cores `0x101`, `0x102`, `0x103` via PSCI `CPU_ON` into `sweet_secondary_entry`.
+```sh
+gh workflow run xnu.yml -R YOU/ios-poplar
+gh workflow run mesa.yml -R YOU/ios-poplar -f runner=macos-15
+gh run download XNU_RUN_ID  -R YOU/ios-poplar -n xnu-kernel -D build
+gh run download MESA_RUN_ID -R YOU/ios-poplar -n poplar-mesa-ios -D build
+```
 
-### Step 5 — Storage and the iOS 16.7.16 (`20H392`) root filesystem
-- Build the HFS+ root image from the iPhone X iOS 16.7.16 (`20H392`) IPSW and flash to `userdata`:
-  ```bash
-  bash tools/mkiosroot.sh
-  fastboot flash userdata work/ios-root.sparse.img
-  ```
+**3. Build the iOS root** on Linux, with `apfs-fuse` and `hfsprogs`:
 
-### Step 6 — The Lock Screen (`backboardd` & `SpringBoard`)
-- `SweetFramebuffer` reports `1125x2436` (`375x812 @3x`) to `backboardd`/`SpringBoard` so UIKit loads the iPhone X status bar and layout assets, and scales the `1125x2436` surface onto the `1080x1920` panel (toggleable with `sweetfb_scale=0` or `sweetfb_native=1`).
+```sh
+sudo bash tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ios16-root.img 16G
+sudo mkdir -p /mnt/iosroot
+sudo mount -t hfsplus -o loop,force ios16-root.img /mnt/iosroot
+sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot
+sudo umount /mnt/iosroot
+img2simg ios16-root.img ios16-root.simg
+```
 
-### Step 7 — Touch and Buttons (Verified on Hardware)
-- **Buttons**: Polled read-only over MSM8998 SPMI PMIC Arbiter (`0x0800f000` / `0x09400000`) in `bsd/dev/sweet_keys.c` (Power on PON `0x0810`, Vol+ on PM8998 GPIO6 `0xc510`, Vol- on PM8998 GPIO5 `0xc410`).
-- **Touchscreen**: Synaptics ClearPad `S332U` RMI4 (`0x2c`) on BLSP1 QUP5 I2C (`0x0c179000`, active-LOW IRQ GPIO 125, RST GPIO 89, active-LOW VDDIO GPIO 133, RPM LDO28/14) feeding `SweetHIDTouch` (`1080x1920`).
+**4. Pack the boot image.** The payload goes in as the ramdisk, compressed so that it fits. If the downloads landed in subfolders of `build/`, adjust the paths:
 
-### Step 8 — Wi-Fi, USB Networking, Battery/USB-PD Charging, and CPU Frequency (Verified on Hardware)
-- **Wi-Fi (`en0`)**: Qualcomm WCN3990 (`ath10k` SNOC + MPSS/QRTR/RMTFS/MSA, `bdwlan.bin` from `vendor`, 2.4/5 GHz) auto-joins on boot with **0 Wi-Fi boot-args** (`0086` + `0087`).
-- **USB Networking & Live Console (`ue0`)**: Synopsys DWC3 (`0x0a800000`) + QUSB2 PHY v2 (`0x0c012000`) CDC-NCM Ethernet (`192.168.7.2/24`) streaming live XNU logs over UDP `:5140` to Windows via [`tools/poplar-usbnet.ps1`](file:///d:/ios-port/tools/poplar-usbnet.ps1) (`0088`).
-- **Battery & USB-PD Charging**: PMI8998 (`SID 2`) FG-gen3 (`0x4000`/`0x4100`) + SMB2 (`0x1000..0x1600`) + `usb-pdphy@1700` Sink supporting PC USB `SDP` (`500 mA`), `DCP`/Type-C (`1.5..2.0 A`), `USB-PD` `5 V` and `9 V` (`15.3 W`), and Sony `tlv=0..5` dynamic thermal & taper modulation (`0089`).
-- **CPU Frequency & Power Management**: Gold cluster (`perfcl`, `0x100..0x103`) 20-OPP DVFS (`300.0..2361.6 MHz` `TURBO_L1`, atomic 2-byte `PM8998 S13` `644..988 mV`, `800/880 mV` `APM` + `MEM_ACC` crossover), unused Silver cluster (`pwrcl`) `300 MHz` park + PLL gate, Android `schedutil` + `100 ms` touch boost, and `TSENS0` (`0x010ab000`) Gold core thermal mitigation (`75/82/90 C`, `0090`).
-- **Clean 0-Wi-Fi-arg XNU boot-args** (detailed in [`NOTES.md`](file:///d:/ios-port/NOTES.md)):
-  ```text
-  debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1
-  ```
+```sh
+python3 tools/mkadt.py build/poplar.adt
+python3 tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin \
+    --stage build/poplar-stage9c.tar \
+    --cmdline 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
+python3 tools/compress-stage-payload.py build/payload.bin build/payload-lz4.bin
+EMBED_PAYLOAD=0 bash shim/build.sh "$PWD/build/payload-lz4.bin" "$PWD/build/poplar-boot.img"
+```
+
+**5. Flash the root once, then boot:**
+
+```sh
+fastboot flash userdata ios16-root.simg
+fastboot boot build/poplar-boot.img
+```
+
+The phone goes back to its normal boot image at the next restart, so run the last command each time you want iOS.
+
+| Boot-arg | Effect |
+| --- | --- |
+| `cpus=4` | All four Gold cores |
+| `rd=ufsroot0 ufsrw=1` | Root in `userdata`, writable |
+| `metal=1`, `metal_webgl=1`, `metal_align=1` | Metal device, its use by WebKit, and the surface alignment the GPU needs |
+| `poplar_inject=LIB,NAMES` | Processes that load our fixes |
+| `sweetfb_noconsole=1` | Stop drawing kernel text once iOS shows its first frame |
+| `adsp=1` | Start the audio DSP (off by default, makes no sound) |
+
+Keep the whole line under 600 bytes: the shim has no room for more.
+
+To watch the kernel log live over USB on Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu-usb.txt
+```
+
+## Roadmap
+
+1. **Speaker**: ~~start the audio DSP~~, stream silence, reach the codec, a quiet test tone, then a CoreAudio device with a limiter.
+2. **Boxes and green frames**: confirm the texture fix on the phone.
+3. **Speed**: faster Maps and home screen, then CoreAnimation on Metal.
+4. **All eight cores**: an XNU with 4K pages, as an experiment.
+
+## Credits
+
+Based on [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), which put XNU on a Qualcomm phone with the iPhone X userland, on [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) for ARMv8.0 and the Gold hand-off, and on [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame) for command-mode panels. The [HackiOS porting guide](https://hackiosx.dev/porting) shows the way through it all.
+
+The Metal driver and the AIR compiler come from HakiOS (MIT; see the `ORIGIN` and `LICENSE` files in [`userland/gpu/metal`](userland/gpu/metal) and [`userland/mesa/air`](userland/mesa/air)). The audio plug-in is adapted from HackiOS and ios-topaz (MIT).
+
+Also built on Apple's open-source releases, [Mesa](https://mesa3d.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), and the Sony kernel sources kept by [whatawurst](https://github.com/whatawurst/android_kernel_sony_msm8998).
+
+This repository's own code is under the [MIT licence](LICENSE); the patches to XNU and Mesa change code that keeps its own licence. iOS itself is Apple's and is not distributed here.

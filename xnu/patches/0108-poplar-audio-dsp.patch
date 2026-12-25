@@ -1,0 +1,1152 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_poplar_touch.c		standard
+ bsd/dev/sweet_poplar_wifi_probe.c	standard
++bsd/dev/sweet_poplar_adsp.c	standard
+ bsd/dev/poplar_gic.c		standard
+ bsd/dev/poplar_qmi.c		standard
+ bsd/dev/poplar_lx.c			standard
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -0,0 +1,1091 @@
++/*
++ * The audio DSP (LPASS, "adsp"), started and spoken to: step 1 of the speaker. Silent.
++ *
++ * boot-arg adsp=1 asks for it; without that nothing here is touched. A thread waits adsp_delay
++ * seconds (default 40), then:
++ *   1  finds our shared-memory partition with the DSP and checks the image in the modem partition
++ *   2  makes our items there: SMP2P (429), GLINK's descriptor (478) and our queue (479)
++ *   3  has TrustZone take the image's header and its place, and copies the image there
++ *   4  has TrustZone check the image and start the DSP, and waits for its "up"
++ *   5  takes up GLINK and answers the channels IPCRTR and apr_audio_svc
++ *   6  asks the DSP's core service whether the audio services are up, and for their versions
++ * The DSP then stays up and the thread goes on listening. One that does not come up is shut down.
++ *
++ * Sources: Sony's kernel (subsys-pil-tz.c, smp2p.c, glink_smem_native_xprt.c, apr*.c), the phone's
++ * device tree (qcom,lpass@17300000), and HakiOS's drivers/board/adsp.c for the order of things.
++ * The clocks, SLIMbus and the codec are the DSP's or a later step's: no LPASS register is read here.
++ */
++#ifndef ADSP_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/vm_types.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void ml_io_unmap(vm_offset_t virt_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern bool poplar_rpm_mss_proxy_votes(void);
++/* bsd/dev/sweet_poplar_wifi_probe.c: files of the modem partition's /IMAGE directory */
++extern bool poplar_modem_image_file(const char *name, uint32_t *cluster, uint32_t *size);
++extern int poplar_modem_image_read(uint32_t cluster, uint32_t size, void *to);
++#endif
++extern void sweet_poplar_adsp_init(void);
++
++#define ADSP_PA                 0x8b200000u     /* pil_adsp_region */
++#define ADSP_SIZE               0x01a00000u
++#define SMEM_PA                 0x86000000u
++#define SMEM_SIZE               0x00200000u
++#define SMEM_TOC_PA             (SMEM_PA + SMEM_SIZE - 0x1000u)
++#define HWLOCK_PA               0x01f43000u     /* TCSR mutex 3: shared memory's */
++#define IPC_PA                  0x17911000u
++#define IPC_REG                 0x08u
++#define IPC_ADSP_GLINK          (1u << 9)
++#define IPC_ADSP_SMP2P          (1u << 10)
++#define HOST_APPS               0u
++#define HOST_ADSP               2u
++#define PAS_ADSP                1u
++#define MAP_DEVICE              7u              /* VM_WIMG_IO */
++#define MAP_COMBINED            6u              /* VM_WIMG_WCOMB */
++
++#define SMEM_TOC_MAGIC          0x434f5424u
++#define SMEM_PART_MAGIC         0x54525024u
++#define SMEM_CANARY             0xa5a5u
++#define ITEM_CRASH_REASON       423u
++#define ITEM_SMP2P_OURS         429u            /* 427 + 0 * 8 + 2 */
++#define ITEM_SMP2P_THEIRS       443u            /* 427 + 2 * 8 + 0 */
++#define ITEM_GLINK_MARKS        478u
++#define ITEM_GLINK_OURS         479u
++#define ITEM_GLINK_THEIRS       480u
++#define GLINK_QUEUE_SIZE        0x4000u
++
++#define SMP2P_MAGIC             0x504d5324u
++#define SMP2P_SIZE              340u
++#define DSP_FATAL               (1u << 0)       /* bits of the DSP's entry "slave-kernel" */
++#define DSP_READY               (1u << 1)
++
++static struct {
++	vm_offset_t part, lock, ipc;
++	uint32_t part_size, line;
++	uint32_t smp2p_ours, smp2p_theirs, state;
++	uint32_t marks, tx, tx_size, rx, rx_size;
++	bool started;
++} adsp;
++
++/* ---- registers and shared memory ---- */
++
++#ifndef ADSP_TEST
++static uint32_t
++rd32(vm_offset_t base, uint32_t offset)
++{
++	uint32_t value = *(volatile uint32_t *)(base + offset);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return value;
++}
++
++static void
++wr32(vm_offset_t base, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(base + offset) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static uint64_t
++now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0];
++	register uint64_t x1 __asm__("x1") = a[1];
++	register uint64_t x2 __asm__("x2") = a[2];
++	register uint64_t x3 __asm__("x3") = a[3];
++	register uint64_t x4 __asm__("x4") = a[4];
++	register uint64_t x5 __asm__("x5") = a[5];
++	register uint64_t x6 __asm__("x6") = a[6];
++	register uint64_t x7 __asm__("x7") = a[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3;
++	a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++}
++
++static uint32_t
++header_to_memory(uint8_t *header, uint32_t size)
++{
++	for (uint32_t i = 0; i < size; i += 64) {
++		__asm__ volatile ("dc cvac, %0" :: "r"(header + i) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint64_t pa = ((uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)header) << PAGE_SHIFT) |
++	    ((uintptr_t)header & PAGE_MASK);
++	return (pa >> 32) == 0 ? (uint32_t)pa : 0;
++}
++#endif
++
++/* Sony's scm_call2(): a call TrustZone broke off is taken up again, one it was too busy for is made again. */
++static bool
++trustzone(const char *what, uint32_t command, uint32_t arguments, uint64_t a, uint64_t b, uint64_t c)
++{
++	uint64_t r[8] = { 0 };
++
++	for (unsigned tries = 0; tries < 20; tries++) {
++		uint64_t session = 0;
++		r[0] = 0x42000200u | command;
++		for (unsigned n = 0; n < (1u << 20); n++) {
++			r[1] = arguments; r[2] = a; r[3] = b; r[4] = c; r[5] = 0; r[6] = session; r[7] = 0;
++			smc(r);
++			if (r[0] != 1) {
++				break;
++			}
++			session = r[6];
++		}
++		if ((int32_t)r[0] != -12) {
++			break;
++		}
++		sleep_ms(30);
++	}
++	printf("SWEET ADSP: TrustZone, %s: %d, answer %#llx\n", what, (int32_t)r[0], r[1]);
++	return r[0] == 0 && r[1] == 0;
++}
++
++/* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
++static void
++announce(const char *what)
++{
++	printf("SWEET ADSP: next: %s\n", what);
++	sleep_ms(2200);
++}
++
++static uint32_t
++part_rd(uint32_t offset)
++{
++	return rd32(adsp.part, offset);
++}
++
++static void
++part_wr(uint32_t offset, uint32_t value)
++{
++	wr32(adsp.part, offset, value);
++}
++
++static void
++ring(uint32_t bit)
++{
++	wr32(adsp.ipc, IPC_REG, bit);
++}
++
++static bool
++find_partition(void)
++{
++	vm_offset_t toc = ml_io_map_unmappable(SMEM_TOC_PA, 0x1000, MAP_DEVICE);
++
++	if (toc == 0 || rd32(toc, 0) != SMEM_TOC_MAGIC) {
++		return false;
++	}
++	uint32_t count = rd32(toc, 8);
++	for (uint32_t i = 0; i < count && i < 84; i++) {
++		uint32_t at = 32 + 48 * i, offset = rd32(toc, at), size = rd32(toc, at + 4), hosts = rd32(toc, at + 12);
++		if (hosts != (HOST_APPS | HOST_ADSP << 16) && hosts != (HOST_ADSP | HOST_APPS << 16)) {
++			continue;
++		}
++		if (size < 0x1000 || size > SMEM_SIZE || offset > SMEM_SIZE - size || ((offset | size) & 7)) {
++			return false;
++		}
++		adsp.line = rd32(toc, at + 16);
++		adsp.part_size = size;
++		adsp.part = ml_io_map_unmappable(SMEM_PA + offset, size, MAP_DEVICE);
++		if (adsp.part == 0 || part_rd(0) != SMEM_PART_MAGIC) {
++			return false;
++		}
++		printf("SWEET ADSP: partition %u at +%#x, %#x bytes, line %u, free %#x..%#x\n", i, offset, size, adsp.line,
++		    part_rd(12), part_rd(16));
++		return true;
++	}
++	return false;
++}
++
++/* An item of the partition: the uncached ones grow from its start, the cached ones from its end. 0: not there. */
++static uint32_t
++item_find(uint32_t item, uint32_t *size_out)
++{
++	uint32_t size = adsp.part_size, low = part_rd(12), high = part_rd(16);
++
++	if (low > size || high > size || low > high) {
++		return 0;
++	}
++	for (uint32_t at = 32; at + 16 <= low;) {
++		uint32_t tag = part_rd(at), bytes = part_rd(at + 4), pads = part_rd(at + 8);
++		uint32_t data = at + 16 + (pads >> 16);
++		if ((tag & 0xffff) != SMEM_CANARY || bytes > size || data > low || bytes > low - data ||
++		    (pads & 0xffff) > bytes || (data & 3)) {
++			return 0;
++		}
++		if (tag >> 16 == item) {
++			*size_out = bytes - (pads & 0xffff);
++			return data;
++		}
++		at = data + bytes;
++	}
++	uint32_t line = adsp.line >= 16 && adsp.line <= 256 ? adsp.line : 32, step = (16 + line - 1) / line * line;
++	for (uint32_t at = size; at >= high + step;) {
++		uint32_t head = at - step, tag = part_rd(head), bytes = part_rd(head + 4), pad = part_rd(head + 8) & 0xffff;
++		if ((tag & 0xffff) != SMEM_CANARY || bytes > head - high || pad > bytes || (bytes & 3)) {
++			return 0;
++		}
++		if (tag >> 16 == item) {
++			*size_out = bytes - pad;
++			return head - bytes;
++		}
++		at = head - bytes;
++	}
++	return 0;
++}
++
++/* Sony allocates all three of ours uncached. The DSP does not run yet, so nobody else is in this partition. */
++static uint32_t
++item_make(uint32_t item, uint32_t bytes)
++{
++	uint32_t have = 0, at = item_find(item, &have), round = (bytes + 7) & ~7u;
++	bool locked = false;
++
++	if (at != 0) {
++		printf("SWEET ADSP: item %u is there, %u bytes\n", item, have);
++		return have >= bytes ? at : 0;
++	}
++	for (unsigned ms = 0; ms < 1000 && !locked; ms++) {
++		wr32(adsp.lock, 0, 1);
++		locked = rd32(adsp.lock, 0) == 1;
++		if (!locked) {
++			sleep_ms(1);
++		}
++	}
++	if (!locked) {
++		printf("SWEET ADSP: shared memory's lock is held by %u\n", rd32(adsp.lock, 0));
++		return 0;
++	}
++	uint32_t low = part_rd(12), high = part_rd(16);
++	if (low >= 32 && high <= adsp.part_size && low <= high && high - low >= 16 + round) {
++		part_wr(low, SMEM_CANARY | item << 16);
++		part_wr(low + 4, round);
++		part_wr(low + 8, round - bytes);
++		part_wr(low + 12, 0);
++		for (uint32_t i = 0; i < round; i += 4) {
++			part_wr(low + 16 + i, 0);
++		}
++		part_wr(12, low + 16 + round);
++	}
++	wr32(adsp.lock, 0, 0);
++	at = item_find(item, &have);
++	printf("SWEET ADSP: item %u %s at +%#x\n", item, at != 0 ? "made" : "NOT made", at);
++	return at;
++}
++
++static void
++put_name(uint32_t at, const char *name)
++{
++	uint32_t words[4] = { 0 };
++
++	strlcpy((char *)words, name, sizeof(words));
++	for (unsigned i = 0; i < 4; i++) {
++		part_wr(at + 4 * i, words[i]);
++	}
++}
++
++static bool
++make_items(void)
++{
++	uint32_t at = adsp.smp2p_ours = item_make(ITEM_SMP2P_OURS, SMP2P_SIZE);
++
++	adsp.marks = item_make(ITEM_GLINK_MARKS, 32);
++	adsp.tx = item_make(ITEM_GLINK_OURS, GLINK_QUEUE_SIZE);
++	adsp.tx_size = GLINK_QUEUE_SIZE;
++	if (at == 0 || adsp.marks == 0 || adsp.tx == 0) {
++		return false;
++	}
++	part_wr(adsp.marks + 4, 0);
++	part_wr(adsp.marks + 8, 0);
++	for (uint32_t i = 0; i < SMP2P_SIZE; i += 4) {
++		part_wr(at + i, 0);
++	}
++	put_name(at + 20, "master-kernel");
++	part_wr(at + 8, HOST_APPS | HOST_ADSP << 16);
++	part_wr(at + 12, 16 | 1u << 16);
++	part_wr(at, SMP2P_MAGIC);
++	part_wr(at + 4, 1 | 1u << 8);           /* version 1, with the restart acknowledged; last: it makes the item valid */
++	ring(IPC_ADSP_SMP2P);
++	return true;
++}
++
++/* The words of the DSP when it gives up: in our partition, or in the memory all processors share. */
++static void
++show_crash_reason(void)
++{
++	char text[96];
++	uint32_t size = 0, at = item_find(ITEM_CRASH_REASON, &size);
++	vm_offset_t base = adsp.part;
++
++	if (at == 0) {
++		base = ml_io_map_unmappable(SMEM_PA, 0xc1000, MAP_DEVICE);
++		uint32_t entry = 0xd0 + 16 * ITEM_CRASH_REASON;
++		if (base == 0 || rd32(base, 0) == SMEM_PART_MAGIC || rd32(base, entry) == 0) {
++			printf("SWEET ADSP: it left no reason\n");
++			return;
++		}
++		at = rd32(base, entry + 4);
++		size = rd32(base, entry + 8);
++		if ((at & 3) || at < 0x20d0 || at >= 0xc1000 || size > 0xc1000 - at) {
++			return;
++		}
++	}
++	uint32_t n = 0;
++	for (; n < size && n < sizeof(text) - 1; n++) {
++		uint8_t c = (uint8_t)(rd32(base, at + (n & ~3u)) >> (8 * (n & 3)));
++		if (c == 0) {
++			break;
++		}
++		text[n] = c >= 32 && c < 127 ? (char)c : '.';
++	}
++	text[n] = 0;
++	printf("SWEET ADSP: its reason: %s\n", text);
++}
++
++/* What the DSP says in SMP2P: up, given up; a restart it reports is acknowledged. */
++static void
++smp2p_look(void)
++{
++	uint32_t size = 0, at = adsp.smp2p_theirs;
++
++	if (at == 0) {
++		at = item_find(ITEM_SMP2P_THEIRS, &size);
++		if (at == 0 || size < SMP2P_SIZE) {
++			return;
++		}
++		adsp.smp2p_theirs = at;
++	}
++	if (part_rd(at) != SMP2P_MAGIC) {
++		return;
++	}
++	uint32_t flags = part_rd(adsp.smp2p_ours + 16), want = (part_rd(at + 16) & 1) << 1;
++	if ((flags & 2) != want) {
++		part_wr(adsp.smp2p_ours + 16, (flags & ~2u) | want);
++		ring(IPC_ADSP_SMP2P);
++	}
++	uint32_t count = part_rd(at + 12) >> 16;
++	for (uint32_t i = 0; i < count && i < 16; i++) {
++		uint32_t name[5] = { 0 }, entry = at + 20 + 20 * i;
++		for (unsigned w = 0; w < 4; w++) {
++			name[w] = part_rd(entry + 4 * w);
++		}
++		if (strncmp((const char *)name, "slave-kernel", 16) != 0) {
++			continue;
++		}
++		uint32_t state = part_rd(entry + 16);
++		if (state != adsp.state) {
++			printf("SWEET ADSP: its state is %#x%s%s\n", state, state & DSP_READY ? " up" : "",
++			    state & DSP_FATAL ? " GIVEN UP" : "");
++			if ((state & ~adsp.state) & DSP_FATAL) {
++				show_crash_reason();
++			}
++			adsp.state = state;
++		}
++	}
++}
++
++/* ---- the image ---- */
++
++struct segment {
++	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
++};
++
++#define MAX_SEGMENTS            32u
++static uint8_t image_header[16384] __attribute__((aligned(4096)));
++static uint32_t image_header_size, image_base, image_size;
++static struct segment image_segment[MAX_SEGMENTS];
++static uint32_t image_cluster[MAX_SEGMENTS], image_segments;
++
++static bool
++loaded(const struct segment *s)
++{
++	return s->type == 1 && (s->flags & 0x07000000u) != 0x02000000u && s->memory_size != 0;
++}
++
++static bool
++check_image(void)
++{
++	uint32_t cluster = 0, size = 0, low = ~0u, high = 0, files = 0;
++	uint16_t entry_size, entries;
++	uint32_t table;
++
++	if (!poplar_modem_image_file("adsp.mdt", &cluster, &size) || size < 52 || size > sizeof(image_header) ||
++	    poplar_modem_image_read(cluster, size, image_header) != 0) {
++		printf("SWEET ADSP: adsp.mdt cannot be read\n");
++		return false;
++	}
++	image_header_size = size;
++	memcpy(&table, image_header + 28, 4);
++	memcpy(&entry_size, image_header + 42, 2);
++	memcpy(&entries, image_header + 44, 2);
++	if (memcmp(image_header, "\177ELF\1", 5) != 0 || entry_size != sizeof(struct segment) || entries == 0 ||
++	    entries > MAX_SEGMENTS || table > size || entries * sizeof(struct segment) > size - table) {
++		printf("SWEET ADSP: adsp.mdt is not such a header\n");
++		return false;
++	}
++	memcpy(image_segment, image_header + table, entries * sizeof(struct segment));
++	image_segments = entries;
++	for (uint32_t i = 0; i < entries; i++) {
++		const struct segment *s = &image_segment[i];
++		if (!loaded(s)) {
++			continue;
++		}
++		if (s->file_size > s->memory_size || s->paddr + s->memory_size < s->paddr || !(s->flags & 0x08000000u)) {
++			printf("SWEET ADSP: segment %u makes no sense\n", i);
++			return false;
++		}
++		low = MIN(low, s->paddr);
++		high = MAX(high, s->paddr + s->memory_size);
++		if (s->file_size != 0) {
++			char name[16];
++			snprintf(name, sizeof(name), "adsp.b%02u", i);
++			if (!poplar_modem_image_file(name, &image_cluster[i], &size) || size != s->file_size) {
++				printf("SWEET ADSP: %s is missing or has another size\n", name);
++				return false;
++			}
++			files += size;
++		}
++	}
++	image_base = low;
++	image_size = high > low ? (high - low + 0xfff) & ~0xfffu : 0;
++	if (image_size == 0 || image_size > ADSP_SIZE) {
++		printf("SWEET ADSP: the image does not fit (%#x bytes)\n", image_size);
++		return false;
++	}
++	printf("SWEET ADSP: image whole: %u segments, %u bytes of files, %#x from %#x goes to %#x\n", entries, files, image_size,
++	    low, ADSP_PA);
++	return true;
++}
++
++static bool
++copy_image(void)
++{
++	vm_offset_t to = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, MAP_COMBINED);
++	bool good = to != 0;
++
++	if (!good) {
++		return false;
++	}
++	for (uint32_t i = 0; i < ADSP_SIZE; i += 8) {
++		*(volatile uint64_t *)(to + i) = 0;
++	}
++	for (uint32_t i = 0; i < image_segments && good; i++) {
++		const struct segment *s = &image_segment[i];
++		if (loaded(s) && s->file_size != 0) {
++			int error = poplar_modem_image_read(image_cluster[i], s->file_size, (void *)(to + (s->paddr - image_base)));
++			if (error != 0) {
++				printf("SWEET ADSP: adsp.b%02u: error %d\n", i, error);
++				good = false;
++			}
++		}
++	}
++	__sync_synchronize();
++	ml_io_unmap(to, ADSP_SIZE);             /* before TrustZone closes this memory to us */
++	return good;
++}
++
++static void
++shut_down(void)
++{
++	(void)trustzone("shut it down", 6, 1, PAS_ADSP, 0, 0);
++	adsp.started = false;
++}
++
++static bool
++start_dsp(void)
++{
++	uint32_t header = header_to_memory(image_header, image_header_size);
++
++	if (header == 0) {
++		printf("SWEET ADSP: the header has no 32-bit address\n");
++		return false;
++	}
++	announce("power votes, and TrustZone takes the image's header");
++	if (!poplar_rpm_mss_proxy_votes()) {
++		return false;
++	}
++	if (!trustzone("take the header", 1, 2 | 2u << 6, PAS_ADSP, header, 0)) {
++		return false;
++	}
++	if (!trustzone("take its place", 2, 3, PAS_ADSP, ADSP_PA, image_size) || !copy_image()) {
++		shut_down();
++		return false;
++	}
++	announce("TrustZone checks the image and starts the audio DSP");
++	uint64_t began = now_ms();
++	adsp.started = trustzone("check and start", 5, 1, PAS_ADSP, 0, 0);
++	if (!adsp.started) {
++		shut_down();
++		return false;
++	}
++	while (now_ms() - began < 10000 && !(adsp.state & (DSP_READY | DSP_FATAL))) {
++		smp2p_look();
++		sleep_ms(1);
++	}
++	bool up = (adsp.state & (DSP_READY | DSP_FATAL)) == DSP_READY;
++	printf("SWEET ADSP: [SPK1] the audio DSP is %s after %llu ms\n", up ? "UP" : "NOT up", now_ms() - began);
++	if (!up) {
++		show_crash_reason();
++		shut_down();
++	}
++	return up;
++}
++
++/* ---- GLINK ---- */
++
++enum {
++	G_VERSION, G_VERSION_ACK, G_OPEN, G_CLOSE, G_OPEN_ACK, G_INTENT, G_DONE, G_INTENT_REQUEST, G_INTENT_REQUEST_ACK, G_DATA,
++	G_CLOSE_ACK = 11, G_DATA_MORE, G_READ_NOTIFY, G_DONE_REUSE, G_SIGNALS
++};
++#define MAX_INTENTS             32u
++#define MAX_PACKET              4096u
++
++struct channel {
++	const char *name;
++	uint32_t intents, intent_size;          /* what we give the DSP to send into */
++	uint32_t theirs;                        /* the DSP's number for it */
++	bool asked, acknowledged, open;
++	bool dropping;
++	struct {
++		uint32_t id, size;
++		bool there, busy;
++	} into[MAX_INTENTS];                    /* what the DSP gave us to send into */
++	uint32_t fill;
++	uint8_t packet[MAX_PACKET];
++};
++
++enum { IPCRTR, APR, CHANNELS };
++static struct channel channels[CHANNELS] = {
++	[IPCRTR] = { .name = "IPCRTR", .intents = 5, .intent_size = 2048 },
++	[APR] = { .name = "apr_audio_svc", .intents = 8, .intent_size = 512 },
++};
++static bool glink_agreed, glink_broken;
++static unsigned glink_lines;
++
++static uint32_t
++queue_unread(void)
++{
++	uint32_t tail = part_rd(adsp.marks + 8), head = part_rd(adsp.marks + 12);
++
++	return tail >= adsp.rx_size || head >= adsp.rx_size ? 0 : head >= tail ? head - tail : adsp.rx_size - tail + head;
++}
++
++static void
++queue_peek(uint32_t offset, void *to, uint32_t count)
++{
++	uint32_t at = (part_rd(adsp.marks + 8) + offset) % adsp.rx_size;
++
++	for (uint32_t i = 0; i < count; i++, at = (at + 1) % adsp.rx_size) {
++		((uint8_t *)to)[i] = (uint8_t)(part_rd(adsp.rx + (at & ~3u)) >> (8 * (at & 3)));
++	}
++}
++
++static bool
++glink_say(uint32_t command, uint32_t one, uint32_t two, const void *more, uint32_t more_size)
++{
++	uint32_t whole = (8 + more_size + 7) & ~7u, head = part_rd(adsp.marks + 4);
++	uint32_t first[2] = { command | one << 16, two };
++
++	for (unsigned ms = 0;; ms++) {
++		uint32_t tail = part_rd(adsp.marks);
++		if (head >= adsp.tx_size || (head & 7) || tail >= adsp.tx_size) {
++			return false;
++		}
++		if ((tail <= head ? adsp.tx_size - head + tail : tail - head) >= whole + 16) {
++			break;
++		}
++		if (ms >= 200) {
++			printf("SWEET ADSP: no room in our queue\n");
++			return false;
++		}
++		sleep_ms(1);
++	}
++	for (uint32_t i = 0; i < whole; i += 4) {
++		uint32_t word = 0;
++		if (i < 8) {
++			word = first[i / 4];
++		} else if (i - 8 < more_size) {
++			memcpy(&word, (const uint8_t *)more + (i - 8), MIN(4, more_size - (i - 8)));
++		}
++		part_wr(adsp.tx + (head + i) % adsp.tx_size, word);
++	}
++	part_wr(adsp.marks + 4, (head + whole) % adsp.tx_size);
++	ring(IPC_ADSP_GLINK);
++	return true;
++}
++
++static struct channel *
++channel_of(uint32_t theirs)
++{
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		if (channels[c].theirs == theirs && theirs != 0) {
++			return &channels[c];
++		}
++	}
++	return NULL;
++}
++
++static uint32_t
++channel_ours(const struct channel *c)
++{
++	return (uint32_t)(c - channels) + 1;
++}
++
++static void apr_packet(const uint8_t *data, uint32_t size);
++static void router_packet(const uint8_t *data, uint32_t size);
++
++static void
++channel_opened(struct channel *c)
++{
++	if (c->theirs == 0 || !c->acknowledged || c->open) {
++		return;
++	}
++	c->open = true;
++	printf("SWEET ADSP: channel %s is open\n", c->name);
++	uint32_t words[2 * 8];
++	for (uint32_t i = 0; i < c->intents; i++) {
++		words[2 * i] = c->intent_size;
++		words[2 * i + 1] = i + 1;
++	}
++	(void)glink_say(G_INTENT, channel_ours(c), c->intents, words, 8 * c->intents);
++}
++
++/* One message of the DSP's; false: there is none that is whole. */
++static bool
++glink_hear(void)
++{
++	uint32_t waiting = queue_unread(), word[4] = { 0 };
++	uint64_t whole = 8;
++
++	if (glink_broken || waiting < 8) {
++		return false;
++	}
++	queue_peek(0, word, 8);
++	uint32_t command = word[0] & 0xffff, one = word[0] >> 16, two = word[1];
++	if (command == G_OPEN) {
++		whole += two;
++	} else if (command == G_INTENT) {
++		whole += 8ull * two;
++	} else if (command == G_DATA || command == G_DATA_MORE) {
++		if (waiting < 16) {
++			return false;
++		}
++		queue_peek(8, word + 2, 8);
++		whole = 16ull + word[2];
++	}
++	whole = (whole + 7) & ~7ull;
++	if (whole >= adsp.rx_size || command > G_SIGNALS) {
++		printf("SWEET ADSP: message %u %u %#x is not understood: no more is read\n", command, one, two);
++		glink_broken = true;
++		return false;
++	}
++	if (whole > waiting) {
++		return false;
++	}
++
++	struct channel *c = channel_of(one);
++	char name[33] = { 0 };
++	struct { uint32_t size, id; } intent;
++	switch (command) {
++	case G_OPEN:
++		queue_peek(8, name, MIN(two, sizeof(name) - 1));
++		break;
++	case G_INTENT:
++		for (uint32_t i = 0; c != NULL && i < two; i++) {
++			unsigned slot = MAX_INTENTS;
++			queue_peek(8 + 8 * i, &intent, 8);
++			for (unsigned n = 0; n < MAX_INTENTS; n++) {
++				if (c->into[n].there && c->into[n].id == intent.id) {
++					slot = n;
++					break;
++				}
++				if (!c->into[n].there && slot == MAX_INTENTS) {
++					slot = n;
++				}
++			}
++			if (slot < MAX_INTENTS) {
++				c->into[slot].id = intent.id;
++				c->into[slot].size = intent.size;
++				c->into[slot].there = true;
++				c->into[slot].busy = false;
++			}
++		}
++		break;
++	case G_DATA:
++	case G_DATA_MORE:
++		if (c == NULL) {
++			break;
++		}
++		if (c->dropping || word[2] > MAX_PACKET - c->fill) {
++			c->dropping = true;
++		} else {
++			queue_peek(16, c->packet + c->fill, word[2]);
++			c->fill += word[2];
++		}
++		break;
++	default:
++		break;
++	}
++	part_wr(adsp.marks + 8, (part_rd(adsp.marks + 8) + (uint32_t)whole) % adsp.rx_size);
++
++	switch (command) {
++	case G_VERSION:
++		(void)glink_say(G_VERSION_ACK, 1, two & 1, NULL, 0);
++		break;
++	case G_VERSION_ACK:
++		glink_agreed = one == 1;
++		printf("SWEET ADSP: GLINK version %u, features %#x\n", one, two);
++		break;
++	case G_OPEN:
++		for (unsigned i = 0; i < CHANNELS; i++) {
++			if (strcmp(name, channels[i].name) == 0) {
++				c = &channels[i];
++				c->theirs = one;
++			}
++		}
++		if (glink_lines++ < 24) {
++			for (unsigned i = 0; name[i] != 0; i++) {
++				name[i] = name[i] >= 32 && name[i] < 127 ? name[i] : '.';
++			}
++			printf("SWEET ADSP: it opens %s as %u\n", name, one);
++		}
++		(void)glink_say(G_OPEN_ACK, one, 0, NULL, 0);
++		if (c != NULL && c->theirs == one) {
++			if (!c->asked) {
++				c->asked = true;
++				(void)glink_say(G_OPEN, channel_ours(c), (uint32_t)strlen(c->name) + 1, c->name,
++				    (uint32_t)strlen(c->name) + 1);
++			}
++			channel_opened(c);
++		}
++		break;
++	case G_OPEN_ACK:                        /* names our number, as does a closing's acknowledgement */
++		if (one >= 1 && one <= CHANNELS) {
++			channels[one - 1].acknowledged = true;
++			channel_opened(&channels[one - 1]);
++		}
++		break;
++	case G_CLOSE:
++		(void)glink_say(G_CLOSE_ACK, one, 0, NULL, 0);
++		if (c != NULL) {
++			printf("SWEET ADSP: it closes %s\n", c->name);
++			if (c->asked) {
++				(void)glink_say(G_CLOSE, channel_ours(c), 0, NULL, 0);
++			}
++			c->theirs = c->fill = 0;
++			c->asked = c->acknowledged = c->open = c->dropping = false;
++			bzero(c->into, sizeof(c->into));
++		}
++		break;
++	case G_DONE:
++	case G_DONE_REUSE:
++		for (unsigned n = 0; c != NULL && n < MAX_INTENTS; n++) {
++			if (c->into[n].there && c->into[n].id == two) {
++				c->into[n].busy = false;
++				c->into[n].there = command == G_DONE_REUSE;
++			}
++		}
++		break;
++	case G_INTENT_REQUEST:                  /* ours are given back after each packet: no more of them are needed */
++		if (c != NULL) {
++			printf("SWEET ADSP: %s: it wants %u bytes of us\n", c->name, two);
++			(void)glink_say(G_INTENT_REQUEST_ACK, channel_ours(c), 0, NULL, 0);
++		}
++		break;
++	case G_DATA:
++	case G_DATA_MORE:
++		if (c != NULL && word[3] == 0) {
++			uint32_t size = c->dropping ? 0 : c->fill;
++			c->fill = 0;
++			c->dropping = false;
++			if (size != 0) {
++				(c == &channels[APR] ? apr_packet : router_packet)(c->packet, size);
++			}
++			(void)glink_say(G_DONE_REUSE, channel_ours(c), two, NULL, 0);
++		}
++		break;
++	case G_READ_NOTIFY:
++		ring(IPC_ADSP_GLINK);
++		break;
++	default:
++		break;
++	}
++	return true;
++}
++
++static void
++listen(void)
++{
++	smp2p_look();
++	if (adsp.rx == 0) {
++		uint32_t size = 0, at = item_find(ITEM_GLINK_THEIRS, &size);
++		if (at == 0 || size < 1024 || (size & 7)) {
++			return;
++		}
++		adsp.rx = at;
++		adsp.rx_size = size;
++		printf("SWEET ADSP: its queue is at +%#x, %#x bytes\n", at, size);
++	}
++	for (unsigned n = 0; n < 256 && glink_hear(); n++) {
++	}
++}
++
++static bool
++channel_send(struct channel *c, const void *data, uint32_t size)
++{
++	uint8_t frame[8 + 128];
++	uint32_t words[2] = { size, 0 };
++
++	if (size > sizeof(frame) - 8) {
++		return false;
++	}
++	for (unsigned ms = 0; ms < 2000 && c->open && !(adsp.state & DSP_FATAL); ms++) {
++		for (unsigned n = 0; n < MAX_INTENTS; n++) {
++			if (!c->into[n].there || c->into[n].busy || c->into[n].size < size) {
++				continue;
++			}
++			memcpy(frame, words, 8);
++			memcpy(frame + 8, data, size);
++			c->into[n].busy = glink_say(G_DATA, channel_ours(c), c->into[n].id, frame, 8 + size);
++			return c->into[n].busy;
++		}
++		if (ms == 0) {
++			(void)glink_say(G_INTENT_REQUEST, channel_ours(c), size, NULL, 0);
++		}
++		sleep_ms(1);
++		listen();
++	}
++	printf("SWEET ADSP: %s: the DSP gave us nothing to send into\n", c->name);
++	return false;
++}
++
++/* ---- the router of QMI services: its hello is answered, and what it has is written down ---- */
++
++static bool router_greeted, router_answered;
++static uint32_t router_node, router_services;
++
++static void
++router_packet(const uint8_t *data, uint32_t size)
++{
++	uint32_t head[8], body[5] = { 0 };
++
++	if (size < sizeof(head)) {
++		return;
++	}
++	memcpy(head, data, sizeof(head));
++	if (head[0] != 1 || head[5] > size - sizeof(head)) {
++		return;
++	}
++	memcpy(body, data + sizeof(head), MIN(head[5], sizeof(body)));
++	if (head[1] == 2) {
++		router_node = head[2];
++		router_greeted = true;          /* answered outside of glink_hear(): an answer may have to wait */
++	} else if (head[1] == 4 && router_services++ < 24) {
++		printf("SWEET ADSP: it has service %#x, instance %#x, at %u:%u\n", body[1], body[2], body[3], body[4]);
++	} else if (head[1] == 10) {
++		printf("SWEET ADSP: it looks for service %#x\n", body[1]);
++	}
++}
++
++static void
++router_hello(void)
++{
++	uint32_t hello[8 + 5] = { 1, 2, 1, 0xfffffffeu, 0, 20, router_node, 0xfffffffeu, 2 };
++
++	if (router_greeted && !router_answered && channels[IPCRTR].open) {
++		router_answered = true;
++		printf("SWEET ADSP: hello of node %u %s\n", router_node,
++		    channel_send(&channels[IPCRTR], hello, sizeof(hello)) ? "answered" : "NOT answered");
++	}
++}
++
++/* ---- APR: the audio services' own protocol ---- */
++
++#define APR_CORE                3u
++#define AVCS_GET_VERSIONS       0x00012905u
++#define AVCS_GET_STATE          0x0001290cu
++#define AVCS_GET_STATE_ANSWER   0x0001290du
++
++static struct {
++	uint32_t token;                         /* of the question; 0: none is open */
++	uint32_t opcode, size, words[64];
++	bool there;
++} answer;
++
++static void
++apr_packet(const uint8_t *data, uint32_t size)
++{
++	uint16_t kind, length;
++	uint32_t token, opcode, head, first[2] = { 0 };
++
++	if (size < 20) {
++		return;
++	}
++	memcpy(&kind, data, 2);
++	memcpy(&length, data + 2, 2);
++	memcpy(&token, data + 12, 4);
++	memcpy(&opcode, data + 16, 4);
++	head = ((kind >> 4) & 15) * 4;
++	if (head < 20 || length < head || length > size) {
++		printf("SWEET ADSP: APR packet makes no sense (%#x, %u of %u bytes)\n", kind, length, size);
++		return;
++	}
++	memcpy(first, data + head, MIN(length - head, sizeof(first)));
++	if (glink_lines++ < 60) {
++		printf("SWEET ADSP: APR from service %u: %#x, token %u, %u bytes: %#x %#x\n", data[4], opcode, token, length - head,
++		    first[0], first[1]);
++	}
++	if (token != 0 && token == answer.token && !answer.there) {
++		bzero(answer.words, sizeof(answer.words));
++		answer.size = MIN(length - head, sizeof(answer.words));
++		memcpy(answer.words, data + head, answer.size);
++		answer.opcode = opcode;
++		answer.there = true;
++	}
++}
++
++static bool
++apr_ask(uint32_t service, uint32_t opcode, uint32_t ms)
++{
++	static uint32_t token;
++	/* a command (2) with a header of 5 words; from the processor (domain 5) to the DSP (4) */
++	uint32_t packet[5] = { 2u << 8 | 5u << 4 | 20u << 16, service | 5u << 8, service | 4u << 8, ++token, opcode };
++
++	answer.there = false;
++	answer.token = token;
++	if (channel_send(&channels[APR], packet, sizeof(packet))) {
++		for (uint32_t waited = 0; waited < ms && !answer.there; waited++) {
++			listen();
++			sleep_ms(1);
++		}
++	}
++	answer.token = 0;
++	return answer.there;
++}
++
++static bool
++ask_services(void)
++{
++	uint64_t began = now_ms();
++	uint32_t asked = 0, state = 0;
++
++	while (now_ms() - began < 20000 && state != 1 && channels[APR].open && !(adsp.state & DSP_FATAL)) {
++		asked++;
++		if (apr_ask(APR_CORE, AVCS_GET_STATE, 500) && answer.opcode == AVCS_GET_STATE_ANSWER) {
++			state = answer.words[0];
++		}
++		router_hello();
++		if (state != 1) {
++			sleep_ms(200);
++		}
++	}
++	printf("SWEET ADSP: [SPK1] the audio services are %s after %llu ms, %u questions\n", state == 1 ? "UP" : "NOT up",
++	    now_ms() - began, asked);
++	if (apr_ask(APR_CORE, AVCS_GET_VERSIONS, 1000)) {
++		for (uint32_t i = 0; i < answer.size / 4; i += 8) {
++			const uint32_t *w = &answer.words[i];           /* a multiple of 8 words is there, zeroes at the end */
++			printf("SWEET ADSP: versions (%#x) +%u: %#x %#x %#x %#x %#x %#x %#x %#x\n", answer.opcode, i, w[0], w[1], w[2],
++			    w[3], w[4], w[5], w[6], w[7]);
++		}
++	}
++	return state == 1;
++}
++
++/* ---- the steps ---- */
++
++static bool
++bring_up(void)
++{
++	adsp.lock = ml_io_map_unmappable(HWLOCK_PA, 0x1000, MAP_DEVICE);
++	adsp.ipc = ml_io_map_unmappable(IPC_PA, 0x1000, MAP_DEVICE);
++	if (adsp.lock == 0 || adsp.ipc == 0 || !find_partition()) {
++		printf("SWEET ADSP: no shared memory with the audio DSP\n");
++		return false;
++	}
++	uint32_t size = 0;
++	if (item_find(ITEM_SMP2P_THEIRS, &size) != 0) {
++		printf("SWEET ADSP: it has run since the phone was reset: left alone\n");
++		return false;
++	}
++	if (!check_image()) {
++		return false;
++	}
++	announce("our items in shared memory");
++	if (!make_items() || !start_dsp()) {
++		return false;
++	}
++	(void)glink_say(G_VERSION, 1, 1, NULL, 0);
++	uint64_t began = now_ms();
++	while (now_ms() - began < 10000 && !channels[APR].open && !glink_broken && !(adsp.state & DSP_FATAL)) {
++		listen();
++		router_hello();
++		sleep_ms(1);
++	}
++	printf("SWEET ADSP: [SPK1] GLINK %s, IPCRTR %s, apr_audio_svc %s after %llu ms (marks %u %u %u %u)\n",
++	    glink_agreed ? "agreed" : "NOT agreed", channels[IPCRTR].open ? "open" : "closed", channels[APR].open ? "OPEN" : "CLOSED",
++	    now_ms() - began, part_rd(adsp.marks), part_rd(adsp.marks + 4), part_rd(adsp.marks + 8), part_rd(adsp.marks + 12));
++	return channels[APR].open && ask_services();
++}
++
++#ifndef ADSP_TEST
++static void
++adsp_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint32_t wait = 40;
++
++	(void)PE_parse_boot_argn("adsp_delay", &wait, sizeof(wait));
++	sleep_ms(MIN(wait, 600) * 1000);
++	printf("SWEET ADSP: [SPK1] start\n");
++	bool good = bring_up();
++	printf("SWEET ADSP: [SPK1] step 1 %s\n", good ? "PASSED" : "FAILED");
++	while (adsp.started && !(adsp.state & DSP_FATAL)) {
++		listen();
++		router_hello();
++		sleep_ms(20);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++sweet_poplar_adsp_init(void)
++{
++	uint32_t wanted = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || wanted != 1) {
++		return;
++	}
++	if (kernel_thread_start(adsp_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "poplar-adsp");
++		thread_deallocate(thread);
++	}
++}
++#endif
+diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe.c
+--- a/bsd/dev/sweet_poplar_wifi_probe.c
++++ b/bsd/dev/sweet_poplar_wifi_probe.c
+@@ -1951,6 +1951,22 @@
+ 		}
+ 	}
+ 	return 0;
++}
++
++/* For the audio DSP's start (sweet_poplar_adsp.c): the tables read here do not change once found. */
++bool poplar_modem_image_file(const char *name, uint32_t *cluster, uint32_t *size);
++int poplar_modem_image_read(uint32_t cluster, uint32_t size, void *to);
++
++bool
++poplar_modem_image_file(const char *name, uint32_t *cluster, uint32_t *size)
++{
++	return s_fat16_valid && sweet_modem_fat16_lookup_filename(name, cluster, size);
++}
++
++int
++poplar_modem_image_read(uint32_t cluster, uint32_t size, void *to)
++{
++	return sweet_modem_fat16_read(cluster, size, to);
+ }
+ 
+ static void
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -57,6 +57,7 @@
+ extern void sweet_touch_init(void);
+ extern void sweet_poplar_touch_init(void);
+ extern void sweet_poplar_wifi_probe(void);
++extern void sweet_poplar_adsp_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_init(void);
+ extern void poplar_adreno_init(void);
+@@ -781,6 +782,7 @@
+ 	sweet_keys_init();
+ 	sweet_poplar_touch_init();
+ 	sweet_poplar_wifi_probe();
++	sweet_poplar_adsp_init();
+ 	sweet_usb_probe();
+ 	poplar_adreno_init();
+ 	if (hw == 1) {

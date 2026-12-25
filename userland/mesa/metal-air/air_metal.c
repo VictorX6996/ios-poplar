@@ -8639,6 +8639,7 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
    struct pipe_context *pipe = render->device->pipe;
    struct pipe_rasterizer_state key = {
       .half_pixel_center = 1, .bottom_edge_rule = 1,
+      .line_width = 1.0f, .point_size = 1.0f,
       .clip_halfz = render->rast_halfz, .multisample = render->rast_multisample,
       .scissor = draw->scissor != NULL,
       .cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
@@ -9150,14 +9151,19 @@ rwa_render_create(struct rwa_device *device,
     */
    render->rast_halfz = zs_format != 0;
    render->rast_multisample = samples > 1;
+   /* Metal's lines are one pixel wide and there is no call to make them otherwise. Left at 0,
+    * freedreno sends a half width of 0, and CoreAnimation draws the round corners it clips
+    * by as one line per row of pixels. */
    render->rast = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         .line_width = 1.0f, .point_size = 1.0f,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1 });
    render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         .line_width = 1.0f, .point_size = 1.0f,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1, .scissor = 1 });
    if (!render->blend || !render->dsa || !render->rast) {

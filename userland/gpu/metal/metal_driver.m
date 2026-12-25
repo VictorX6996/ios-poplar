@@ -5318,13 +5318,12 @@ enum {
 };
 
 /*
- * Stage 10C.11: why corners CoreAnimation clips for WebKit come out square. It draws the clip's mask
- * into colour attachment 1 (labels with S1: a clear, a fill, then coverage multiplied in) and reads
- * it back while it draws the picture (labels with M1). Round corners are the masks drawn with a mesh
- * (Lln); 10C.10 showed that those without one, spinners and fades, are right. Said for meshes on small
- * targets only: the shape the draw was given, and the mask as the picture finds it. Every other clip has
- * its mask looked at before and after the mesh as well; a look ends the pass, so the clips between show
- * it undisturbed.
+ * Stage 10C.12: are corners CoreAnimation clips for WebKit round. It draws the clip's mask into colour
+ * attachment 1 (labels with S1: a clear, a fill, then coverage multiplied in) and reads it back while it
+ * draws the picture (labels with M1). Round corners are the masks drawn with lines (Lln), one for each
+ * row of pixels. Said for those on small targets only: the lines the draw was given, and the mask as the
+ * picture finds it. Every other clip has its mask looked at before and after the lines as well; a look
+ * ends the pass, so the clips between show it undisturbed.
  */
 static void
 rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned clip, const char *when)
@@ -5339,7 +5338,7 @@ rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned c
 		return;
 	}
 	if (MESA(texture_read, color[1], 0, 0, origin, whole, mask, (size_t)w * 4, error, sizeof(error)) != 0) {
-		rw_print("[10C.11] clip %u mask %s unreadable: %s\n", clip, when, error);
+		rw_print("[10C.12] clip %u mask %s unreadable: %s\n", clip, when, error);
 		free(mask);
 		return;
 	}
@@ -5352,97 +5351,53 @@ rw_clip_mask(HakiosMetalWork *work, struct rwa_texture *const *color, unsigned c
 		}
 		*at++ = r + 1 < ROWS ? '/' : '\0';
 	}
-	rw_print("[10C.11] clip %u mask %s %ux%u %s\n", clip, when, w, h, rows);
+	rw_print("[10C.12] clip %u mask %s %ux%u %s\n", clip, when, w, h, rows);
 	free(mask);
 }
 
-/* what a mask draw was given: a mesh's triangles by what they are worth, or a quad's boxes */
+/* what a mask draw was given: how many pixels its lines cover, by what they are worth, and the first few */
 static void
-rw_clip_shape(HakiosMetalWork *work, const char *label, unsigned clip)
+rw_clip_lines(HakiosMetalWork *work, const char *label, unsigned clip)
 {
 	id buffer = work->vertexBufferCount > 1 ? work->vertexBuffers[1] : nil;
 	const uint8_t *bytes = buffer != nil && [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
 	const size_t length = bytes != NULL ? [buffer length] : 0, offset = work->vertexBufferOffsets[1];
-	const uint8_t *indices = work->indexBuffer != nil ? [work->indexBuffer contents] : NULL;
-	const size_t index_length = indices != NULL ? [work->indexBuffer length] : 0;
-	const size_t index_size = work->indexType ? 4 : 2;
-	const BOOL mesh = strstr(label, "Lln") != NULL;
+	/* 0: no coverage at either end, 1: some, 2: full */
+	unsigned count[3] = { 0 }, outside = 0, slanted = 0, said = 0;
+	float covered[3] = { 0 }, low = INFINITY, high = -INFINITY;
+	char first[256] = "";
 
-	rw_print("[10C.11] clip %u draw %s prim=%u start=%u n=%u x%u base=%u,%d index=%d cull=%u,%u scissor=%d:%u,%u,%u,%u "
-	    "view=%d:%.0f,%.0f,%.0f,%.0f clears=%x buf=%zu+%zu\n", clip, label, work->primitive, work->vertexStart,
-	    work->vertexCount, work->instanceCount, work->baseInstance, work->baseVertex, indices != NULL, work->cullMode,
-	    work->winding, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2], work->scissor[3],
-	    work->hasViewport, work->viewport[0], work->viewport[1], work->viewport[2], work->viewport[3], work->clearMask,
-	    length, offset);
-	if (!mesh) {
-		for (unsigned i = 0; i < work->instanceCount && i < 4; i++) {
-			size_t at = offset + 16 * ((size_t)work->baseInstance + i);
-			float box[4];
+	for (unsigned i = 0; i + 1 < work->vertexCount; i += 2) {
+		size_t at = offset + 16 * ((size_t)work->vertexStart + i);
+		float p[2][2];
+		__fp16 half[2][4];
 
-			if (at + sizeof(box) > length) {
-				break;
-			}
-			memcpy(box, bytes + at, sizeof(box));
-			rw_print("[10C.11] clip %u box %u: %g %g %g %g\n", clip, i, box[0], box[1], box[2], box[3]);
-		}
-		return;
-	}
-	/* 0: no coverage at any corner, 1: some, 2: full */
-	unsigned count[3] = { 0 }, flat = 0, outside = 0, turn[2] = { 0 };
-	float area[3] = { 0 }, low[2] = { INFINITY, INFINITY }, high[2] = { -INFINITY, -INFINITY }, first[6][3] = { { 0 } };
-
-	for (unsigned t = 0; t + 2 < work->vertexCount && work->primitive == MTLPrimitiveTypeTriangle; t += 3) {
-		float p[3][2], a[3];
-		BOOL whole = YES;
-
-		for (unsigned k = 0; k < 3; k++) {
-			uint32_t v = work->vertexStart + t + k;
-			__fp16 half[4];
-
-			if (indices != NULL) {
-				size_t from = work->indexBufferOffset + (size_t)(t + k) * index_size;
-				uint16_t narrow = 0;
-
-				if (from + index_size > index_length) {
-					whole = NO;
-					break;
-				}
-				memcpy(index_size == 4 ? (void *)&v : (void *)&narrow, indices + from, index_size);
-				v = (index_size == 4 ? v : narrow) + (uint32_t)work->baseVertex;
-			}
-			if (offset + 16 * (size_t)v + 16 > length) {
-				whole = NO;
-				break;
-			}
-			memcpy(p[k], bytes + offset + 16 * (size_t)v, 8);
-			memcpy(half, bytes + offset + 16 * (size_t)v + 8, 8);
-			a[k] = half[3];
-			if (t + k < 6) {
-				first[t + k][0] = p[k][0], first[t + k][1] = p[k][1], first[t + k][2] = a[k];
-			}
-			for (unsigned d = 0; d < 2; d++) {
-				low[d] = MIN(low[d], p[k][d]), high[d] = MAX(high[d], p[k][d]);
-			}
-		}
-		if (!whole) {
+		if (at + 32 > length) {
 			outside++;
 			continue;
 		}
-		float twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
-		unsigned worth = a[0] <= 0 && a[1] <= 0 && a[2] <= 0 ? 0 : a[0] >= 1 && a[1] >= 1 && a[2] >= 1 ? 2 : 1;
-
-		if (twice == 0) {
-			flat++;
-			continue;
+		for (unsigned k = 0; k < 2; k++) {
+			memcpy(p[k], bytes + at + 16 * k, 8);
+			memcpy(half[k], bytes + at + 16 * k + 8, 8);
 		}
-		turn[twice > 0]++;
+		float a = half[0][3], b = half[1][3];
+		unsigned worth = a <= 0 && b <= 0 ? 0 : a >= 1 && b >= 1 ? 2 : 1;
+
 		count[worth]++;
-		area[worth] += fabsf(twice) / 2;
+		covered[worth] += fabsf(p[1][0] - p[0][0]);
+		slanted += p[0][1] != p[1][1];
+		low = MIN(low, p[0][1]), high = MAX(high, p[0][1]);
+		if (said < sizeof(first) - 1 && i < 12) {
+			int n = snprintf(first + said, sizeof(first) - said, " %g-%g,%g:%.2f-%.2f", p[0][0], p[1][0], p[0][1], a, b);
+
+			said += n > 0 ? (unsigned)n : 0;
+		}
 	}
-	rw_print("[10C.11] clip %u mesh none=%u/%.0f some=%u/%.0f full=%u/%.0f flat=%u outside=%u turns=%u,%u box=%g,%g-%g,%g "
-	    "first=%g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g\n", clip, count[0], area[0], count[1], area[1], count[2], area[2],
-	    flat, outside, turn[0], turn[1], low[0], low[1], high[0], high[1], first[0][0], first[0][1], first[0][2],
-	    first[1][0], first[1][1], first[1][2], first[2][0], first[2][1], first[2][2], first[3][0], first[3][1], first[3][2]);
+	rw_print("[10C.12] clip %u draw %s prim=%u n=%u index=%d scissor=%d:%u,%u,%u,%u clears=%x none=%u/%.0f some=%u/%.0f "
+	    "full=%u/%.0f slanted=%u outside=%u rows=%g-%g first%s\n", clip, label, work->primitive, work->vertexCount,
+	    work->indexBuffer != nil, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2],
+	    work->scissor[3], work->clearMask, count[0], covered[0], count[1], covered[1], count[2], covered[2], slanted,
+	    outside, low, high, first);
 }
 
 /* before each draw: the number of the clip whose mask is to be looked at once the draw is made, or 0 */
@@ -5461,16 +5416,16 @@ rw_clip_before(HakiosMetalWork *work, struct rwa_texture *const *color, const ch
 	    [work->color[1] pixelFormat] != MTLPixelFormatBGRA8Unorm) {
 		return 0;
 	}
-	if (strstr(label, "S1X") != NULL && strstr(label, "Lln") != NULL && draws < 8) {
+	if (strstr(label, "S1LlnX") != NULL && draws < 8) {
 		draws++;
 		if (clip % 2 == 0) {
 			rw_clip_mask(work, color, clip, "before");
 		}
-		rw_clip_shape(work, label, clip);
+		rw_clip_lines(work, label, clip);
 		return clip % 2 == 0 ? clip : 0;
 	}
 	if (strstr(label, "M1") != NULL && draws > 0) {
-		rw_print("[10C.11] clip %u used by %s\n", clip, label);
+		rw_print("[10C.12] clip %u used by %s\n", clip, label);
 		rw_clip_mask(work, color, clip, "used");
 		clip++;
 		draws = 0;

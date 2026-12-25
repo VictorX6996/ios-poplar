@@ -26,11 +26,11 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Battery | Gauge, charging and USB-PD at 5 V and 9 V |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
-| Audio DSP | Starts and answers (`adsp=1`). First of five steps towards the speaker, so there is no sound yet |
+| Audio DSP | Starts, takes a silent stream and reaches the WCD9335 codec (`adsp=1` to `3`). Three of five steps towards the speaker, so there is no sound yet |
 
 ## What does not work (yet)
 
-- **No sound.** The audio DSP runs, but the path to the codec and the speaker amplifiers isn't written.
+- **No sound.** The audio DSP runs and the codec answers, but the path to the speaker amplifiers isn't written.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
 - **Speed**: swiping runs at roughly 30 to 45 frames a second, and Maps is slower than that.
 - **Only 4 of 8 cores.**
@@ -166,7 +166,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, reach the codec, a quiet test tone, then a CoreAudio device with a limiter.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, a quiet test tone, then a CoreAudio device with a limiter.
 2. **Speed**: less work in the background daemons, no scaling on the CPU, then CoreAnimation on Metal.
 3. **All eight cores**: an XNU with 4K pages, as an experiment.
 

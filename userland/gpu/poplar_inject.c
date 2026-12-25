@@ -1744,6 +1744,153 @@ springboard_screen_kind(void)
 	    ((long (*)(void))(uintptr_t)code)());
 }
 
+typedef struct { double top, left, bottom, right; } screen_insets;
+typedef struct { double x, y, width, height; } screen_rect;
+
+/*
+ * The iPhone 6 has a home button, so its safe area ends at the screen's end and the home bar lies over
+ * the apps' toolbars. Apps are given the room for the bar, as much as an iPhone with one has when it is
+ * held sideways: 21 points. The top stays at the status bar's 20.
+ */
+#define HOME_BAR_ROOM   21.0
+
+static id (*original_edge_info)(id, SEL);
+
+static id
+springboard_edge_info(id self, SEL sel)
+{
+	static id with_bar;
+	static dispatch_once_t once;
+	id info = original_edge_info(self, sel);
+
+	if (info == nil) {
+		return nil;
+	}
+	dispatch_once(&once, ^{
+		double room = HOME_BAR_ROOM;
+		id made = ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("copy"));
+		id insets = ((id (*)(Class, SEL))objc_msgSend)(
+		    objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper"), sel_registerName("alloc"));
+		CFNumberRef allowance = CFNumberCreate(NULL, kCFNumberDoubleType, &room);
+
+		insets = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(insets,
+		    sel_registerName("initWithTop:left:bottom:right:"), 20.0, 0.0, room, 0.0);
+		((void (*)(id, SEL, id))objc_msgSend)(made, sel_registerName("setSafeAreaInsetsPortrait:"), insets);
+		((void (*)(id, SEL, id))objc_msgSend)(made, sel_registerName("setHomeAffordanceOverlayAllowance:"),
+		    (id)allowance);
+		CFRelease(allowance);
+		with_bar = made;
+		console_say("poplar-inject: [10C.12] apps keep %.0f points clear for the home bar\n", room);
+	});
+	return with_bar;
+}
+
+static void
+home_bar_fixes(void)
+{
+	Class c = objc_getClass("UISApplicationSupportDisplayEdgeInfo");
+	Method m = c != Nil ? class_getClassMethod(c, sel_registerName("sb_thisDeviceDisplayEdgeInfo")) : NULL;
+
+	if (m == NULL || strcmp(method_getTypeEncoding(m), "@16@0:8") != 0 ||
+	    checked_method("UISApplicationSupportDisplayEdgeInfo", "setSafeAreaInsetsPortrait:", "v24@0:8@16") == NULL ||
+	    checked_method("UISApplicationSupportDisplayEdgeInfo", "setHomeAffordanceOverlayAllowance:",
+	    "v24@0:8@16") == NULL ||
+	    checked_method("UISApplicationSupportDisplayEdgeInsetsWrapper", "initWithTop:left:bottom:right:",
+	    "@48@0:8d16d24d32d40") == NULL) {
+		console_say("poplar-inject: [10C.12] room for the home bar left alone\n");
+		return;
+	}
+	original_edge_info = (id (*)(id, SEL))method_getImplementation(m);
+	method_setImplementation(m, (IMP)springboard_edge_info);
+}
+
+/*
+ * On the iPhone 6's home screen the last row's names end 34 points above the dock and the Search button,
+ * 30 high, starts 7 points inside them. The six rows are moved up and a point and a half closer together.
+ */
+static void (*original_layout_insets)(id, SEL, screen_insets);
+
+static void
+home_screen_insets(id self, SEL sel, screen_insets in)
+{
+	if (in.top == 30 && in.left == 27 && in.bottom == 137 && in.right == 27) {
+		static int told;
+
+		in.top = 24;
+		in.bottom = 150;
+		if (!told) {
+			told = 1;
+			console_say("poplar-inject: [10C.12] home screen rows moved clear of Search\n");
+		}
+	}
+	original_layout_insets(self, sel, in);
+}
+
+/*
+ * The lock screen has no size and no place for the flashlight and camera buttons on a 375x667 screen,
+ * as the iPhones with one had none: both are 0, a button of no size in the corner. They get the size an
+ * iPhone X gives them, and its distance from the sides.
+ */
+static void (*original_quick_actions)(id, SEL);
+
+static void
+quick_actions_layout(id self, SEL sel)
+{
+	static const char *const buttons[] = { "flashlightButton", "cameraButton" };
+	const double size = 50, from_side = 46, from_bottom = 40;
+	double (*inset)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	static int told;
+
+	original_quick_actions(self, sel);
+	if (inset(self, sel_registerName("_insetX")) != 0 || inset(self, sel_registerName("_insetY")) != 0) {
+		return;
+	}
+	screen_rect whole = ((screen_rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+	for (int i = 0; i < 2; i++) {
+		id button = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName(buttons[i]));
+
+		if (button == nil) {
+			continue;
+		}
+		screen_rect at = ((screen_rect (*)(id, SEL))objc_msgSend)(button, sel_registerName("frame"));
+		bool left = at.x + at.width / 2 < whole.x + whole.width / 2;
+
+		at.x += left ? from_side : -(from_side + size);
+		at.y -= from_bottom + size;
+		at.width += size;
+		at.height += size;
+		((void (*)(id, SEL, screen_rect))objc_msgSend)(button, sel_registerName("setFrame:"), at);
+		if (told < 2) {
+			told++;
+			console_say("poplar-inject: [10C.12] %s at %.0f,%.0f %.0fx%.0f of %.0fx%.0f\n", buttons[i], at.x,
+			    at.y, at.width, at.height, whole.width, whole.height);
+		}
+	}
+}
+
+static void
+springboard_layout_fixes(void)
+{
+	(void)dlopen("/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet", RTLD_LAZY);
+	Method rows = checked_method("SBIconListGridLayoutConfiguration", "setPortraitLayoutInsets:",
+	    "v48@0:8{UIEdgeInsets=dddd}16");
+	Method quick = checked_method("CSQuickActionsView", "_layoutQuickActionButtons", "v16@0:8");
+
+	home_bar_fixes();
+	if (rows != NULL) {
+		original_layout_insets = (void (*)(id, SEL, screen_insets))method_getImplementation(rows);
+		method_setImplementation(rows, (IMP)home_screen_insets);
+	}
+	if (quick != NULL && checked_method("CSQuickActionsView", "_insetX", "d16@0:8") != NULL &&
+	    checked_method("CSQuickActionsView", "_insetY", "d16@0:8") != NULL &&
+	    checked_method("CSQuickActionsView", "flashlightButton", "@16@0:8") != NULL &&
+	    checked_method("CSQuickActionsView", "cameraButton", "@16@0:8") != NULL) {
+		original_quick_actions = (void (*)(id, SEL))method_getImplementation(quick);
+		method_setImplementation(quick, (IMP)quick_actions_layout);
+	}
+	console_say("poplar-inject: [10C.12] layouts for 375x667 without a home button armed\n");
+}
+
 /* The home screen's own override of the same, left from before the above was found. */
 static CFStringRef
 springboard_screen_type(id self, SEL sel)
@@ -1760,6 +1907,7 @@ springboard_fixes(void)
 
 	springboard_screen_kind();
 	cover_sheet_fixes();
+	springboard_layout_fixes();
 	/* its +initialize gives the class its getters: let that go first */
 	if (defaults != Nil) {
 		(void)((Class (*)(Class, SEL))objc_msgSend)(defaults, sel_registerName("class"));

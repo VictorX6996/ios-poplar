@@ -1,0 +1,47 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -2758,7 +2758,7 @@
+ 	    !bus_get(sound.interface, 0x61, &p[2], 1)) {
+ 		return false;
+ 	}
+-	printf("SWEET ADSP: [10C.17] the codec's ports, %s: %#x, faults %#x %#x\n", when, p[0], p[1], p[2]);
++	printf("SWEET ADSP: [10C.18] the codec's ports, %s: %#x, faults %#x %#x\n", when, p[0], p[1], p[2]);
+ 	return true;
+ }
+ 
+@@ -2848,14 +2848,14 @@
+ 
+ /*
+  * The ports opened again, now that the codec's paths run and could take the samples: a port that was
+- * flooded before that may have stopped for good. As Sony has them, then each with its own channel
+- * alone, then Sony's way again; the first without a fault stays.
++ * flooded before that may have stopped for good. Each with its own channel, then with both (as Sony has
++ * them), then with its own again; the first without a fault stays.
+  */
+ static bool
+ ports_again(void)
+ {
+-	static const uint8_t payload[3][2] = { { 3, 3 }, { 1, 2 }, { 3, 3 } };
+-	static const char *const how[3] = { "opened again", "opened again, each alone", "opened a third time" };
++	static const uint8_t payload[3][2] = { { 1, 2 }, { 3, 3 }, { 1, 2 } };
++	static const char *const how[3] = { "opened again", "opened again, each with both channels", "opened a third time" };
+ 	uint8_t faults = 0;
+ 
+ 	if (!ports_watch("with the paths open", &faults)) {
+@@ -2876,12 +2876,13 @@
+ static bool
+ path_open(void)
+ {
+-	static const uint8_t both[2] = { 3, 3 };
++	/* each port its own channel: with both, as Sony has it, the ports overflowed and nothing was heard (Stage 10C.17) */
++	static const uint8_t own[2] = { 1, 2 };
+ 	static const struct setting supplies[] = {
+ 		{ 0x06d3, 0xc0, 0x00 }, { 0x06d6, 0xc0, 0x00 }, { 0x06c7, 0xff, 0x00 }, { C_RX_SUPPLIES, 0x01, 0x01 },
+ 	};
+ 
+-	if (!tone_announce("the sound's channels on the bus, to the codec") || !channels_open(both)) {
++	if (!tone_announce("the sound's channels on the bus, to the codec") || !channels_open(own)) {
+ 		return false;
+ 	}
+ 	sound.supplies = true;

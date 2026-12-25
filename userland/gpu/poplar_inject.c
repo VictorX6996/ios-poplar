@@ -1362,6 +1362,46 @@ media_enqueue(id layer, SEL cmd, CMSampleBufferRef sample)
 	original_enqueue(layer,cmd,sample);
 }
 
+struct player_probe {
+	id       player;        /* retained until the last look */
+	unsigned number, looks;
+};
+
+/* Is a player that was told to play playing? Six looks in 20 s: its clock, and what it waits for. */
+static void
+player_look(void *arg)
+{
+	static const unsigned next_ms[] = { 1000, 1500, 2500, 5000, 10000 };
+	struct player_probe *probe = arg;
+	id player = probe->player;
+	id item = ((id (*)(id, SEL))objc_msgSend)(player, sel_registerName("currentItem"));
+	id error = item ? ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("error")) : NULL;
+	CFStringRef reason = (CFStringRef)(void *)((id (*)(id, SEL))objc_msgSend)(player,
+	    sel_registerName("reasonForWaitingToPlay"));
+	CMTime now = ((CMTime (*)(id, SEL))objc_msgSend)(player, sel_registerName("currentTime"));
+	char why[64] = "-";
+
+	if (reason) {
+		(void)CFStringGetCString(reason, why, sizeof(why), kCFStringEncodingUTF8);
+	}
+	fprintf(stderr, "poplar-inject: [10C.7] player %u look %u time=%.2f rate=%.2f control=%ld wait=%s item=%ld keepup=%d empty=%d error=%ld ticks=%llu\n",
+	    probe->number, probe->looks, CMTimeGetSeconds(now),
+	    ((float (*)(id, SEL))objc_msgSend)(player, sel_registerName("rate")),
+	    ((long (*)(id, SEL))objc_msgSend)(player, sel_registerName("timeControlStatus")), why,
+	    item ? ((long (*)(id, SEL))objc_msgSend)(item, sel_registerName("status")) : -1l,
+	    item ? ((BOOL (*)(id, SEL))objc_msgSend)(item, sel_registerName("isPlaybackLikelyToKeepUp")) : 0,
+	    item ? ((BOOL (*)(id, SEL))objc_msgSend)(item, sel_registerName("isPlaybackBufferEmpty")) : 0,
+	    error ? ((long (*)(id, SEL))objc_msgSend)(error, sel_registerName("code")) : 0l,
+	    (unsigned long long)mach_absolute_time());
+	if (probe->looks < sizeof(next_ms) / sizeof(next_ms[0])) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)next_ms[probe->looks++] * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), probe, player_look);
+		return;
+	}
+	CFRelease((CFTypeRef)(void *)player);
+	free(probe);
+}
+
 static void
 media_rate(id player, SEL cmd, float rate)
 {
@@ -1372,6 +1412,16 @@ media_rate(id player, SEL cmd, float rate)
 		    rate,(long long)now.value,now.timescale,(unsigned long long)mach_absolute_time());
 	}
 	original_rate(player,cmd,rate);
+	static unsigned players;
+	if (rate > 0 && class_getInstanceMethod(object_getClass(player), sel_registerName("reasonForWaitingToPlay"))) {
+		unsigned number = __atomic_fetch_add(&players, 1, __ATOMIC_RELAXED);
+		struct player_probe *probe = number < 8 ? calloc(1, sizeof(*probe)) : NULL;
+		if (probe) {
+			probe->player = (id)(void *)CFRetain((CFTypeRef)(void *)player);
+			probe->number = number;
+			dispatch_async_f(dispatch_get_main_queue(), probe, player_look);
+		}
+	}
 }
 
 static BOOL

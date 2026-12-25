@@ -4,7 +4,7 @@
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, without sound.
+As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with quiet sound from **both speakers**.
 
 > **Experimental bring-up, not a usable phone OS.** Installing it **erases everything in `userdata`**, Android's apps and files included. Apple's security model is mostly switched off, so don't put personal accounts or data on it. The kernel is started from RAM with `fastboot boot`; nothing is written to the boot partitions. Back up your phone first: the `TA`, `persist` and modem partitions are unique to each unit.
 
@@ -17,7 +17,7 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Boot | Sony's bootloader → `fastboot boot` of our shim → XNU → iOS |
 | CPU | The four Kryo 280 Gold cores (MPIDR `0x100`–`0x103`), 16K pages, 300 MHz to 2.36 GHz with thermal limits. The Silver cores are parked ([why](#why-only-the-gold-cores)) |
 | Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
-| Display | 1080×1920 command-mode panel through MDP5. iOS sees 1125×2001, an iPhone X's width in the panel's own shape, scaled to fit |
+| Display | 1080×1920 command-mode panel through MDP5. iOS sees 1125×2001, an iPhone X's width in the panel's own shape, scaled to fit. Pictures are sent in step with the panel's 60 Hz pulse, without tearing |
 | GUI | Lock screen, home screen, wallpaper, Settings, Safari, Maps and other apps |
 | GPU | Adreno 540: CoreAnimation's OpenGL ES renderer on Mesa freedreno, and a Metal device for Maps and WebKit. A hung GPU is reset and carries on |
 | Touch and keys | Synaptics ClearPad touch, power and volume keys |
@@ -26,13 +26,13 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Battery | Gauge, charging and USB-PD at 5 V and 9 V |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
-| Audio DSP | Starts, takes a silent stream and reaches the WCD9335 codec (`adsp=1` to `3`). Three of five steps towards the speaker, so there is no sound yet |
+| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). Much quieter than Android for now |
 
 ## What does not work (yet)
 
-- **No sound.** The audio DSP runs and the codec answers, but the path to the speaker amplifiers isn't written.
+- **Sound is quiet.** The amplifiers run at their lowest gain, because Android's speaker protection isn't there. Only the two speakers work: no headphones, earpiece or microphone.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
-- **Speed**: swiping runs at roughly 30 to 45 frames a second, and Maps is slower than that.
+- **Speed**: swiping the home screen draws roughly 10 to 20 pictures a second, held back by the CPU's share of drawing and not by the GPU. Safari video reaches about 53, and Maps is slow.
 - **Only 4 of 8 cores.**
 - **Security is off**: permissive code signing and sandbox, no data protection.
 
@@ -77,7 +77,7 @@ Sony bootloader (unlocked)
 | `xnu/patches/` | XNU patch series, applied in order by CI: sweet's `0001`–`0079`, topaz's `0080`–`0083`, poplar's `0084` and up |
 | `userland/gpu/` | OpenGL ES layer for CoreAnimation, Metal driver, injected fixes, GPU tests |
 | `userland/mesa/` | Mesa patches, the libdrm stand-in and the AIR (Metal shader) compiler |
-| `userland/audio/` | CoreAudio plug-in, waiting for a kernel audio device |
+| `userland/audio/` | CoreAudio plug-in that plays through `/dev/poplar-audio` |
 | `tools/mkadt.py` | Apple Device Tree for poplar, with the iPhone X identity |
 | `tools/mkpayload.py`, `tools/pack_bootimg.py` | Pack the kernel, device tree and files into a boot image |
 | `tools/mkiosroot.sh`, `tools/sweet-root-tweaks.py` | Build and adjust the iOS root image |
@@ -154,7 +154,7 @@ The phone goes back to its normal boot image at the next restart, so run the las
 | `metal=1`, `metal_webgl=1`, `metal_align=1` | Metal device, its use by WebKit, and the surface alignment the GPU needs |
 | `poplar_inject=LIB,NAMES` | Processes that load our fixes |
 | `sweetfb_noconsole=1` | Stop drawing kernel text once iOS shows its first frame |
-| `adsp=1`, `adsp=2` | Start the audio DSP; with 2, also send it three seconds of silence as a test. Off by default, neither makes a sound |
+| `adsp=5` | iOS's sound to the speakers. Off by default; `1` to `4` are the earlier test steps, and `4` plays test tones |
 
 Keep the whole line under 600 bytes: the shim has no room for more.
 
@@ -166,9 +166,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, a quiet test tone, then a CoreAudio device with a limiter.
-2. **Speed**: less work in the background daemons, no scaling on the CPU, then CoreAnimation on Metal.
-3. **All eight cores**: an XNU with 4K pages, as an experiment.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, then raise the loudness step by step towards Android's.
+2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
+3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, then cheaper checks for changed surfaces, less CPU work for each change of drawing target, and CoreAnimation on Metal.
+4. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits
 

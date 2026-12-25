@@ -274,9 +274,14 @@ jobs:
           grep -q 'sweet_pmap_written' xnu/osfmk/arm/pmap/pmap.c
           grep -q 'writes are noticed by page' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'kPoplarWritten' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q 'SWEET GROW: \[10C.23\]' xnu/bsd/kern/sweet_stage.c
+          grep -q 'sweet_ufs_fs_blocks() \* UFS_BLOCK' xnu/bsd/dev/sweet_ufs.c
+          grep -q 'overage_blocks > 0' xnu/bsd/sweet_hfs/core/hfs_resize.c
           grep -qF '!defined(APPLE_ARM64_ARCH_FAMILY) && !defined(ARM64_BOARD_CONFIG_SWEET)' xnu/osfmk/arm64/cpu.c
           grep -q 'surfaceStale(b, bos\[i\].flags' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q '\[10C.24\]' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[10C.25\] busy' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q 'gpu_wr(0x046bu, 6u)' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'AegirPoster.appex' xnu/bsd/kern/sweet_stage.c
           grep -q 'poplar_virtual_audio' xnu/bsd/kern/sweet_stage.c

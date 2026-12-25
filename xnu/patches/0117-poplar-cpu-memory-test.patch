@@ -1,0 +1,244 @@
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -60,6 +60,7 @@
+ bool poplar_rpm_ddr(uint32_t khz);
+ bool poplar_rpm_scaling(void);
+ void poplar_clocks_look(const char *when);
++bool sweet_pmap_share(vm_offset_t va, vm_size_t size, bool inner);
+ void sweet_cpufreq_frame_boost(void);
+ uint32_t sweet_cpufreq_measured_mhz(void);
+ 
+@@ -1372,6 +1373,187 @@
+ 	md->release();
+ }
+ 
++/* ---- Stage 10C.14: what the CPU makes of its caches and of memory ---- */
++
++typedef uint64_t (*cpu_work)(uint8_t *to, uint8_t *from, uint64_t size);
++
++struct cpu_took {
++	uint64_t ns;
++	uint32_t mhz;   /* the clock right after it */
++};
++
++/* as XNU's memcpy() does it, with hints that the lines are not needed again */
++static uint64_t
++cpu_copy_hinted(uint8_t *to, uint8_t *from, uint64_t size)
++{
++	for (uint64_t at = 0; at < size; at += 64u) {
++		__asm__ volatile("ldnp x8, x9, [%1]\n ldnp x10, x11, [%1, #16]\n ldnp x12, x13, [%1, #32]\n ldnp x14, x15, [%1, #48]\n"
++		    "stnp x8, x9, [%0]\n stnp x10, x11, [%0, #16]\n stnp x12, x13, [%0, #32]\n stnp x14, x15, [%0, #48]"
++		    :: "r"(to + at), "r"(from + at) : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "memory");
++	}
++	return 0;
++}
++
++/* as Linux does it */
++static uint64_t
++cpu_copy_plain(uint8_t *to, uint8_t *from, uint64_t size)
++{
++	for (uint64_t at = 0; at < size; at += 64u) {
++		__asm__ volatile("ldp x8, x9, [%1]\n ldp x10, x11, [%1, #16]\n ldp x12, x13, [%1, #32]\n ldp x14, x15, [%1, #48]\n"
++		    "stp x8, x9, [%0]\n stp x10, x11, [%0, #16]\n stp x12, x13, [%0, #32]\n stp x14, x15, [%0, #48]"
++		    :: "r"(to + at), "r"(from + at) : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "memory");
++	}
++	return 0;
++}
++
++/* and with the lines asked for 512 bytes ahead: no better than plain if the CPU's own prefetch works */
++static uint64_t
++cpu_copy_ahead(uint8_t *to, uint8_t *from, uint64_t size)
++{
++	for (uint64_t at = 0; at < size; at += 64u) {
++		__asm__ volatile("prfm pldl1keep, [%1, #512]\n"
++		    "ldp x8, x9, [%1]\n ldp x10, x11, [%1, #16]\n ldp x12, x13, [%1, #32]\n ldp x14, x15, [%1, #48]\n"
++		    "stp x8, x9, [%0]\n stp x10, x11, [%0, #16]\n stp x12, x13, [%0, #32]\n stp x14, x15, [%0, #48]"
++		    :: "r"(to + at), "r"(from + at) : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "memory");
++	}
++	return 0;
++}
++
++static uint64_t
++cpu_read(__unused uint8_t *to, uint8_t *from, uint64_t size)
++{
++	for (uint64_t at = 0; at < size; at += 64u) {
++		__asm__ volatile("ldp x8, x9, [%0]\n ldp x10, x11, [%0, #16]\n ldp x12, x13, [%0, #32]\n ldp x14, x15, [%0, #48]"
++		    :: "r"(from + at) : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "memory");
++	}
++	return 0;
++}
++
++static uint64_t
++cpu_write(uint8_t *to, __unused uint8_t *from, uint64_t size)
++{
++	for (uint64_t at = 0; at < size; at += 64u) {
++		__asm__ volatile("stp xzr, xzr, [%0]\n stp xzr, xzr, [%0, #16]\n stp xzr, xzr, [%0, #32]\n stp xzr, xzr, [%0, #48]"
++		    :: "r"(to + at) : "memory");
++	}
++	return 0;
++}
++
++/* loads that each need the one before: size bytes, laid out by cpu_look() */
++static uint64_t
++cpu_chase(__unused uint8_t *to, uint8_t *from, __unused uint64_t size)
++{
++	uint32_t at = 0;
++
++	for (uint32_t i = 0; i < 20000u; i++) {
++		at = *(volatile uint32_t *)(from + 64u * (uint64_t)at);
++	}
++	return at;
++}
++
++/* size additions that each need the one before: one a cycle */
++static uint64_t
++cpu_add(__unused uint8_t *to, __unused uint8_t *from, uint64_t size)
++{
++	uint64_t sum = 0;
++
++	for (uint64_t i = 0; i < size; i += 16u) {
++		__asm__ volatile("add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++		    "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++		    "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
++		    "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1" : "+r"(sum));
++	}
++	return sum;
++}
++
++/* the best of four */
++static struct cpu_took
++cpu_time(cpu_work work, uint8_t *to, uint8_t *from, uint64_t size)
++{
++	struct cpu_took best = { ~0ULL, 0u };
++
++	for (unsigned n = 0; n < 4u; n++) {
++		uint64_t ns = 0, adds = 0;
++
++		sweet_cpufreq_frame_boost();
++		uint64_t start = mach_absolute_time();
++		(void)work(to, from, size);
++		uint64_t end = mach_absolute_time();
++		(void)cpu_add(NULL, NULL, 100000u);
++		absolutetime_to_nanoseconds(mach_absolute_time() - end, &adds);
++		absolutetime_to_nanoseconds(end - start, &ns);
++		if (ns < best.ns) {
++			best.ns = ns != 0u ? ns : 1u;
++			best.mhz = adds != 0u ? (uint32_t)(100000000ULL / adds) : 0u;
++		}
++	}
++	return best;
++}
++
++static void
++cpu_copies(const char *how, uint8_t *p, uint64_t half)
++{
++	static const struct {
++		const char *name;
++		cpu_work work;
++	} works[] = {
++		{ "hinted copy", cpu_copy_hinted }, { "plain copy", cpu_copy_plain }, { "copy asking ahead", cpu_copy_ahead },
++		{ "read", cpu_read }, { "write", cpu_write },
++	};
++
++	for (unsigned w = 0; w < sizeof(works) / sizeof(works[0]); w++) {
++		struct cpu_took took = cpu_time(works[w].work, p + half, p, half);
++		IOLog("SWEET CPU: [10C.14] %s: %s %llu MB/s at %u MHz\n", how, works[w].name, half * 1000ULL / took.ns, took.mhz);
++	}
++}
++
++static void
++cpu_look(void)
++{
++	static const uint32_t sizes[] = { 16u << 10, 256u << 10, 1u << 20, 4u << 20, 16u << 20 };
++	const uint32_t half = 8u << 20;
++	uint64_t control, translation, kinds, type, levels, geometry[3];
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut, 2u * half, PAGE_SIZE);
++
++	if (md == NULL) {
++		return;
++	}
++	__asm__ volatile("mrs %0, SCTLR_EL1\n mrs %1, TCR_EL1\n mrs %2, MAIR_EL1\n mrs %3, CTR_EL0\n mrs %4, CLIDR_EL1"
++	    : "=r"(control), "=r"(translation), "=r"(kinds), "=r"(type), "=r"(levels));
++	for (uint64_t c = 0; c < 3u; c++) {     /* L1 data, L1 instructions, L2 */
++		__asm__ volatile("msr CSSELR_EL1, %1\n isb\n mrs %0, CCSIDR_EL1" : "=r"(geometry[c]) : "r"(c));
++	}
++	IOLog("SWEET CPU: [10C.14] SCTLR %#llx TCR %#llx MAIR %#llx CTR %#llx CLIDR %#llx caches %#llx %#llx %#llx\n",
++	    control, translation, kinds, type, levels, geometry[0], geometry[1], geometry[2]);
++
++	uint8_t *p = (uint8_t *)md->getBytesNoCopy();
++	bzero(p, 2u * half);
++	for (unsigned n = 0; n < 6u; n++) {
++		sweet_cpufreq_frame_boost();
++		IOSleep(20);
++	}
++	for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
++		const uint32_t lines = sizes[s] / 64u;
++
++		for (uint32_t i = 0; i < lines; i++) {
++			*(volatile uint32_t *)(p + 64u * (uint64_t)i) = (i * 100005u + 12345u) % lines;
++		}
++		struct cpu_took took = cpu_time(cpu_chase, NULL, p, sizes[s]);
++		IOLog("SWEET CPU: [10C.14] a load in %u KB: %llu.%llu ns at %u MHz\n", sizes[s] >> 10, took.ns / 20000u,
++		    took.ns / 2000u % 10u, took.mhz);
++	}
++	cpu_copies("outer shareable", p, half);
++	/* the same pages as Linux maps them, and back */
++	sweet_dcache_flush((vm_offset_t)p, 2u * half);
++	if (sweet_pmap_share((vm_offset_t)p, 2u * half, true)) {
++		cpu_copies("inner shareable", p, half);
++	}
++	sweet_dcache_flush((vm_offset_t)p, 2u * half);
++	(void)sweet_pmap_share((vm_offset_t)p, 2u * half, false);
++	md->release();
++}
++
+ static bool
+ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
+ {
+@@ -2109,6 +2291,7 @@
+ 			poplar_clocks_look(scaled ? "with scaling" : "after scaling failed");
+ 			ddr_time(scaled ? "with scaling" : "after scaling failed");
+ 		}
++		cpu_look();
+ 	}
+ 	if (!step3_smmu_and_buffers(&fw, smmu_impl != 0u) || max_step < 4u) {
+ 		if (max_step < 4u) {
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -14299,3 +14299,33 @@
+ }
+ 
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * Map wired kernel memory that nobody else is using inner shareable, as Linux does, or outer
++ * shareable, as XNU does: for a test of what the difference costs. Its lines are to be out of the
++ * caches. Invalid in between, as the architecture asks of such a change. False: some was not
++ * mapped by pages, and is as it was.
++ */
++extern bool sweet_pmap_share(vm_offset_t va, vm_size_t size, bool inner);
++bool
++sweet_pmap_share(vm_offset_t va, vm_size_t size, bool inner)
++{
++	bool all = true;
++
++	for (vm_offset_t at = va; at < va + size; at += PAGE_SIZE) {
++		pt_entry_t *ptep = pmap_pte(kernel_pmap, at);
++
++		if (ptep == PT_ENTRY_NULL || (*ptep & ARM_PTE_TYPE_VALID) != ARM_PTE_TYPE_VALID) {
++			all = false;
++			continue;
++		}
++		pt_entry_t pte = (*ptep & ~ARM_PTE_SHMASK) | ARM_PTE_SH(inner ? SH_INNER_MEMORY : SH_OUTER_MEMORY);
++
++		write_pte_strong(ptep, ARM_PTE_TYPE_FAULT);
++		flush_mmu_tlb_region(at, PAGE_SIZE);
++		write_pte_strong(ptep, pte);
++	}
++	return all;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

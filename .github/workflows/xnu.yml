@@ -266,6 +266,7 @@ jobs:
           grep -q 'CPUFREQ_TURBO_WARM' xnu/bsd/dev/sweet_cpufreq.c
           grep -q 'since this loudness began' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'TAKES THE SAMPLES' xnu/bsd/dev/sweet_poplar_adsp.c
+          grep -q '\[SPK5\]' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'SWEET CLOCK: STAGE10B.8' xnu/bsd/dev/sweet_ufs.c
           grep -q 'sweet_spmi_rtc_seconds' xnu/bsd/dev/sweet_spmi.c
           grep -q ' locationd dasd' xnu/bsd/kern/kern_exec.c
@@ -285,6 +286,7 @@ jobs:
           grep -q 'gpu_us=' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'waitForFlush' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'fPresentedSwapID' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'IN STEP with the panel' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweet_memfloor_apply' xnu/bsd/kern/kern_memorystatus.c
           grep -q 'MACH_SEND_INVALID_DEST' xnu/osfmk/kern/task.c
           grep -q 'MACH_SEND_TIMED_OUT' xnu/osfmk/kern/task.c

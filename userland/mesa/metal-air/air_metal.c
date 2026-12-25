@@ -1251,6 +1251,31 @@ widen_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /*
+ * The A5xx draws three pixels of a quad for one that a triangle covers, PIXLODENABLE or not: the two at
+ * the top and the lower left, all a coarse derivative needs. The A6xx has a bit for the fourth
+ * (LODPIXMASK, from need_full_quad), Mesa knows none for the A5xx. A fine derivative takes the lower
+ * right one for the pixels beside it and got what was left in its register: every second pixel along
+ * an edge two triangles share came out wrong (YouTube's Subscribe button). So: coarse ones there.
+ */
+static void
+coarse_derivatives(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_ddx_fine)
+               intr->intrinsic = nir_intrinsic_ddx_coarse;
+            else if (intr->intrinsic == nir_intrinsic_ddy_fine)
+               intr->intrinsic = nir_intrinsic_ddy_coarse;
+         }
+      }
+   }
+}
+
+/*
  * Whether a fragment shader looks at the pixels beside its own: a derivative, or a sample that picks
  * its own level of detail. nir_shader_gather_info says so elsewhere and does not run here, and ir3
  * takes its need_pixlod (PIXLODENABLE) from nothing else: without it the pixels outside a triangle are
@@ -1434,8 +1459,11 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       }
       screen->finalize_nir(screen, nir, true);
    }
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      if (!strcmp(screen->get_name(screen), "FD540"))
+         coarse_derivatives(nir);
       say_quads(nir);
+   }
 }
 
 /* -- function constants: rwa_constants_register ------------------------------------------- */

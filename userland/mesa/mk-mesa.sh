@@ -206,6 +206,7 @@ install_name_tool -id /poplar/lib/libOSMesa.8.dylib "${OUT_LIB}"
 
 nm -gU "${OUT_LIB}" > "${WORK}/osmesa-syms.txt"
 nm "${RAW_LIB}" > "${WORK}/osmesa-raw-syms.txt"
+cp "${WORK}/osmesa-raw-syms.txt" "${OUT}/osmesa-raw-syms.txt"
 awk '$3 ~ /^_gl/ { print substr($3, 2) }' "${WORK}/osmesa-syms.txt" | sort -u > "${OUT}/exported-gl.txt"
 cp "${SRC}/src/mapi/glapi/registry/gl.xml" "${OUT}/gl.xml"
 

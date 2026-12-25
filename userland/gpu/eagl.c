@@ -52,7 +52,7 @@
  * wait_for_frames), glfetch=0 keeps EXT_shader_framebuffer_fetch from CoreAnimation (see
  * fetch_offered), glgroup=0 leaves vibrant layers inside groups as they were (see group_draw_begin()), glprecision=0 leaves the shaders' "lowp" and "mediump" as they are (see all_highp), glenv=NAME=VALUE puts that into the environment for the library to find
  * (its own switches: FD_MESA_DEBUG=sysmem, say), vblur=0 blurs nothing whose radius varies and
- * vblur=2 paints such blurs by their masks instead (see vblur_on), glframes=1 writes a line for
+ * vblur=2 paints such blurs by their masks instead (see vblur_on), glsamples=0 notes nothing of where the time goes in Mesa (see sampler()), glframes=1 writes a line for
  * every frame (see frame_end()).
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -60,9 +60,13 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/semaphore.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -455,6 +459,173 @@ static const char *eagl_slot_name(unsigned offset);
 static void census_report(void);
 static void clear_now(struct eagl *e);
 
+/*
+ * Where the processor is in Mesa (Stage 10C.20): in a busy picture, one of 8, a thread stops the drawing one each
+ * millisecond, notes its program counter and callers, and lets it go. The log gets offsets, "m" in Mesa and "g"
+ * in here; the names are in osmesa-raw-syms.txt of the same build. In front: T the first draw into a target, P the
+ * first with a program, D another, or the slot of another call.
+ */
+#define SAMPLES_MOST    2400
+#define SAMPLES_FROM    1000            /* the pictures before belong to the start */
+#define SAMPLE_DEEP     9
+static struct {
+	semaphore_t wake;
+	thread_act_t thread;
+	uintptr_t low, high, mesa, mesa_end, here, here_end;
+	volatile unsigned frame, inside;
+	unsigned targets;
+	volatile unsigned told;
+	bool off, on;
+} samples;
+
+static unsigned
+sample_take(uintptr_t *at, unsigned *inside)
+{
+	arm_thread_state64_t state;
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	unsigned n = 0;
+
+	/* (nothing here may need a lock: the thread that is stopped may hold it) */
+	if (thread_suspend(samples.thread) != KERN_SUCCESS) {
+		return 0;
+	}
+	*inside = samples.inside;
+	if (*inside != 0 && thread_get_state(samples.thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
+		uintptr_t from = arm_thread_state64_get_sp(state), frame = arm_thread_state64_get_fp(state);
+		at[n++] = arm_thread_state64_get_pc(state);
+		at[n++] = arm_thread_state64_get_lr(state);
+		while (n < SAMPLE_DEEP && from >= samples.low && frame >= from && frame % 8 == 0 && frame <= samples.high - 16) {
+			at[n++] = ((const uintptr_t *)frame)[1];
+			from = frame + 16;
+			frame = ((const uintptr_t *)frame)[0];
+		}
+	}
+	thread_resume(samples.thread);
+	return n;
+}
+
+static int
+sample_text(char *line, size_t room, const uintptr_t *at, unsigned n, unsigned inside)
+{
+	int length = inside < 256 ? snprintf(line, room, " %x", inside) : snprintf(line, room, " %c", (char)(inside >> 8));
+
+	for (unsigned k = 0; k < n && length < (int)room; k++) {
+		uintptr_t a = at[k];
+		bool mesa = a >= samples.mesa && a < samples.mesa_end, here = a >= samples.here && a < samples.here_end;
+		length += mesa || here ? snprintf(line + length, room - (size_t)length, "%c%lx", mesa ? 'm' : 'g',
+		    (unsigned long)(a - (mesa ? samples.mesa : samples.here))) : snprintf(line + length, room - (size_t)length, "-");
+	}
+	return length < (int)room ? length : (int)room - 1;
+}
+
+static void *
+sampler(void *unused)
+{
+	mach_timebase_info_data_t base;
+
+	(void)unused;
+	mach_timebase_info(&base);
+	uint64_t between = 1000000ull * base.denom / base.numer;
+	for (;;) {
+		char line[170];
+		int length = 0;
+		unsigned held = 0;
+
+		semaphore_wait(samples.wake);
+		unsigned frame = samples.frame;
+		for (unsigned look = 0; look < 80 && samples.frame == frame && samples.told < SAMPLES_MOST; look++) {
+			uintptr_t at[SAMPLE_DEEP];
+			unsigned inside = 0, n;
+
+			mach_wait_until(mach_absolute_time() + between);
+			if (samples.inside == 0 || (n = sample_take(at, &inside)) == 0) {
+				continue;
+			}
+			samples.told++;
+			length += sample_text(line + length, 80, at, n, inside);
+			if (++held == 2) {
+				say("poplar-gl: [10C.20] at%s\n", line);
+				length = 0;
+				held = 0;
+			}
+		}
+		if (held != 0) {
+			say("poplar-gl: [10C.20] at%s\n", line);
+		}
+	}
+	return NULL;
+}
+
+/* The end of the text of the library that `address' is in, and its beginning. */
+static bool
+sample_library(const void *address, uintptr_t *begins, uintptr_t *ends)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fbase == NULL) {
+		return false;
+	}
+	const struct mach_header_64 *header = info.dli_fbase;
+	const uint8_t *command = (const uint8_t *)(header + 1);
+	for (uint32_t i = 0; i < header->ncmds; i++, command += ((const struct load_command *)command)->cmdsize) {
+		const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+		if (segment->cmd == LC_SEGMENT_64 && strcmp(segment->segname, "__TEXT") == 0) {
+			*begins = (uintptr_t)header;
+			*ends = *begins + segment->vmsize;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+samples_begin(void)
+{
+	pthread_attr_t attributes;
+	pthread_t thread;
+
+	samples.off = true;
+	samples.high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+	samples.low = samples.high - pthread_get_stacksize_np(pthread_self());
+	samples.thread = pthread_mach_thread_np(pthread_self());
+	if (!sample_library(dlsym(RTLD_DEFAULT, "OSMesaCreateContextAttribs"), &samples.mesa, &samples.mesa_end) ||
+	    !sample_library((const void *)&samples_begin, &samples.here, &samples.here_end) ||
+	    semaphore_create(mach_task_self(), &samples.wake, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+		say("poplar-gl: [10C.20] no samples: a library or the semaphore is missing\n");
+		return;
+	}
+	pthread_attr_init(&attributes);
+	pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+	samples.on = pthread_create(&thread, &attributes, sampler, NULL) == 0;
+	samples.off = !samples.on;
+	pthread_attr_destroy(&attributes);
+	say("poplar-gl: [10C.20] samples of the drawing thread: %s\n", samples.on ? "on" : "no thread for them");
+}
+
+/* A draw, of `kind' (struct draw_cost); the 10th target of a picture makes it a busy one. */
+static void
+sample_draw(unsigned frame, unsigned kind)
+{
+	if (samples.off) {
+		return;
+	}
+	samples.inside = (unsigned)"TPD"[kind] << 8;
+	if (samples.frame != frame) {
+		samples.frame = frame;
+		samples.targets = 0;
+	}
+	if (frame % 8 != 4 || frame < SAMPLES_FROM || kind != 0 || samples.told >= SAMPLES_MOST || ++samples.targets != 10) {
+		return;
+	}
+	if (!samples.on) {
+		samples_begin();
+	}
+	if (samples.on && samples.thread == pthread_mach_thread_np(pthread_self())) {
+		semaphore_signal(samples.wake);
+	}
+}
+
 static void
 eagl_enter(struct eagl *e, unsigned offset)
 {
@@ -466,6 +637,7 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
+	samples.inside = offset / 8;
 	e->gl_t0 = now_us();
 	if (slow_calls_us != 0) {
 		call_began_us = e->gl_t0;
@@ -489,6 +661,7 @@ eagl_leave(struct eagl *e, unsigned offset)
 		}
 		slot_us[offset / 8] += dt;
 	}
+	samples.inside = 0;
 	if (slow_calls_us != 0) {
 		uint64_t now = now_us();
 
@@ -950,6 +1123,7 @@ draw_begins(const struct eagl *e)
 
 	cost.target = e->colour;
 	cost.program = e->program;
+	sample_draw(e->frames, c.kind);
 	c.wall = now_us();
 	cost.around += c.wall - e->gl_t0;
 	c.processor = c.sampled ? thread_us() : 0;
@@ -961,6 +1135,7 @@ draw_ends(const struct draw_cost *c)
 {
 	uint64_t took = now_us() - c->wall;
 
+	samples.inside = 0x220 / 8;             /* the call around it again */
 	cost.us[c->kind] += took;
 	cost.draws[c->kind]++;
 	cost.slow[c->kind] += took >= 1000;
@@ -991,6 +1166,45 @@ cost_say(const struct eagl *e)
 	cost.looks = cost.changed = 0;
 }
 
+/*
+ * A sum of a memory: 64 bytes at a time in 16 lanes, which NEON does several times as fast as 8 bytes one after the
+ * other (Stage 10C.20). Each step can be undone, so one changed word always changes the sum; the totals are there
+ * because a change of a high bit can be taken back by another 64 bytes on.
+ */
+static uint64_t
+added_up(const uint8_t *base, size_t size)
+{
+	typedef uint32_t lanes __attribute__((vector_size(16)));
+	lanes sum[8], data[4];                  /* 4 sums, and the totals of all that each of them has been */
+	uint64_t all = size, word;
+	size_t at = 0;
+
+	for (unsigned i = 0; i < 4; i++) {
+		sum[i] = sum[i + 4] = (lanes){ 4 * i + 1, 4 * i + 2, 4 * i + 3, 4 * i + 4 };
+	}
+	for (; at + sizeof(data) <= size; at += sizeof(data)) {
+		__builtin_prefetch(base + at + 640);
+		memcpy(data, base + at, sizeof(data));
+		for (unsigned i = 0; i < 4; i++) {
+			sum[i] = (sum[i] ^ data[i]) * 0x9e3779b1u;
+			sum[i] ^= sum[i] >> 15;
+			sum[i + 4] += sum[i];
+		}
+	}
+	for (size_t i = 0; i < sizeof(sum) || at + 8 <= size;) {
+		if (i < sizeof(sum)) {
+			memcpy(&word, (const uint8_t *)sum + i, 8);
+			i += 8;
+		} else {
+			memcpy(&word, base + at, 8);
+			at += 8;
+		}
+		all = (all ^ word) * 0x9e3779b97f4a7c15ull;
+		all ^= all >> 29;
+	}
+	return all;
+}
+
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -998,7 +1212,7 @@ surface_changed(struct eagl *e, struct image *image)
 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	uint64_t sum = size, word;
+	uint64_t sum;
 
 	if (IOSurfaceGetPlaneCount(surface) > 0) {
 		trace_plane(e, image, false);
@@ -1017,11 +1231,7 @@ surface_changed(struct eagl *e, struct image *image)
 	}
 	image->looked = e->frames + 1;
 	uint64_t began = now_us();
-	for (size_t at = 0; at + 8 <= size; at += 8) {
-		memcpy(&word, base + at, 8);
-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-		sum ^= sum >> 29;
-	}
+	sum = added_up(base, size);
 	cost.looked_us += now_us() - began;
 	cost.looked_bytes += size;
 	cost.looks++;
@@ -5433,6 +5643,7 @@ install(void)
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		samples.off = strstr(arguments, "glsamples=0") != NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

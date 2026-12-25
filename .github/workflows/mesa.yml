@@ -91,6 +91,8 @@ jobs:
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'handleDisplayBrightnessUpdate:'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL callbacks'
           strings userland/.dist/libpoplar-gl.dylib | grep -q 'gllayers=1'
+          test "$(grep -c ' t ' userland/.dist/osmesa-raw-syms.txt)" -gt 1000
+          grep -q ' t _my_glDrawElements' userland/.dist/gl-raw-syms.txt
           rm -f userland/.dist/tar-list.txt
 
       - name: Upload poplar-mesa-ios artifact
@@ -102,6 +104,8 @@ jobs:
             userland/.dist/exported-gl.txt
             userland/.dist/libOSMesa.8.dylib
             userland/.dist/libpoplar-gl.dylib
+            userland/.dist/osmesa-raw-syms.txt
+            userland/.dist/gl-raw-syms.txt
             userland/.dist/libpoplar-inject.dylib
             userland/.dist/gl_test
             userland/.dist/PoplarAudio

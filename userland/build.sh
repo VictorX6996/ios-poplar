@@ -69,6 +69,7 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 	-o "${OUT}/poplar/lib/libpoplar-gl.dylib" \
 	"${USERLAND_DIR}/gpu/eagl.c" \
 	"${USERLAND_DIR}/gpu/gl_osmesa.c"
+nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 "${STRIP_BIN}" -x "${OUT}/poplar/lib/libpoplar-gl.dylib"
 /usr/bin/codesign -f -s - "${OUT}/poplar/lib/libpoplar-gl.dylib"
 
@@ -193,6 +194,7 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/PoplarMetal.bundle
 
 cp "${OUT}/exported-gl.txt" "${DIST}/exported-gl.txt"
+cp "${OUT}/osmesa-raw-syms.txt" "${OUT}/gl-raw-syms.txt" "${DIST}/"
 cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${DIST}/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${DIST}/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${DIST}/libpoplar-inject.dylib"

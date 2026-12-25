@@ -58,6 +58,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -68,6 +70,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "poplar_gl.h"
@@ -133,6 +136,9 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_FRAMEBUFFER                  0x8d40
 #define GL_SYNC_GPU_COMMANDS_COMPLETE   0x9117
 #define GL_SYNC_FLUSH_COMMANDS_BIT      0x00000001
+
+#define ASKED_KINDS     32              /* kinds of frames told apart by who asked for them (asked_for()) */
+#define ASKED_FROM      16              /* ... the callers kept of each */
 
 #define VBLUR_LEVELS    8               /* levels of a blur whose radius varies, the picture itself included */
 #define VBLUR_CHAINS    6               /* ... such blurs kept track of at a time */
@@ -320,6 +326,18 @@ struct eagl {
 	uint64_t all_calls, all_draws, all_triangles, readback_us, wait_us, attach_us, flush_us, frame_us;
 	uint64_t gl_us, gl_t0;                               /* time inside GL calls */
 	unsigned most_calls, most_triangles;
+	struct asked {                  /* a kind of frame: into what, how much, and who asked (asked_for()) */
+		void *from[ASKED_FROM];
+		int depth;
+		uint32_t surface;       /* the last of them */
+		unsigned surfaces;      /* how often that was another than before */
+		GLsizei width, height;
+		unsigned size;          /* 0: up to 5 draws, 1: up to 20, 2: more */
+		unsigned count;         /* since the last lines about them, as are the times */
+		uint64_t wall_us, cpu_us;
+	} asked[ASKED_KINDS];
+	unsigned asked_count, asked_lost, asked_told;
+	uint64_t asked_cpu;             /* this thread's time at the last frame's end */
 	const char *sources[64];        /* the text of the shaders being made, by name modulo this */
 	bool fragment[64];              /* ... and which of the two kinds each is */
 	unsigned plain_said;
@@ -510,6 +528,104 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 	}
 }
 
+/*
+ * Who asks for frames: at the home screen there are a dozen for each picture shown, most of them small
+ * (Stage 10C.16). A kind is a target's size, an amount and a chain of callers. The time of the processor is all of
+ * this thread's since the frame before, so it includes what CoreAnimation does between them.
+ */
+static void
+asked_for(struct eagl *e, const struct image *target, uint64_t wall_us)
+{
+	void *from[ASKED_FROM];
+	int depth = backtrace(from, ASKED_FROM);
+	unsigned size = e->draws <= 5 ? 0 : e->draws <= 20 ? 1 : 2, i;
+	uint32_t surface = target != NULL ? IOSurfaceGetID(target->surface) : 0;
+	GLsizei width = target != NULL ? target->width : 0, height = target != NULL ? target->height : 0;
+	uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1000;
+
+	depth = depth < 0 ? 0 : depth;
+	for (i = 0; i < e->asked_count; i++) {
+		const struct asked *a = &e->asked[i];
+		if (a->width == width && a->height == height && a->size == size && a->depth == depth &&
+		    memcmp(a->from, from, (size_t)depth * sizeof(from[0])) == 0) {
+			break;
+		}
+	}
+	bool fresh = i == e->asked_count;
+	if (i == ASKED_KINDS) {
+		/* full: in place of one that there were none of lately */
+		for (i = 0; i < ASKED_KINDS && e->asked[i].count != 0; i++) {
+		}
+	}
+	if (i == ASKED_KINDS) {
+		e->asked_lost++;
+	} else {
+		struct asked *a = &e->asked[i];
+		if (fresh) {
+			char line[200];         /* (a longer one is cut on its way to the log) */
+			int n = 0;
+
+			e->asked_count += i == e->asked_count;
+			memcpy(a->from, from, (size_t)depth * sizeof(from[0]));
+			a->depth = depth;
+			a->size = size;
+			a->width = width;
+			a->height = height;
+			a->surface = surface;
+			a->surfaces = 0;
+			for (int k = 0; k < depth && e->asked_told < 96; k++) {     /* (the log has room for so many) */
+				Dl_info info;
+				const char *name = dladdr(from[k], &info) && info.dli_fname != NULL ? strrchr(info.dli_fname, '/') : NULL;
+				n += snprintf(line + n, sizeof(line) - (size_t)n, " %.10s+%#lx", name != NULL ? name + 1 : "?",
+				    (unsigned long)((char *)from[k] - (name != NULL ? (char *)info.dli_fbase : (char *)0)));
+				if (k % 6 == 5 || k == depth - 1) {
+					say("poplar-gl: [10C.17] kind %u, asked for by%s\n", i, line);
+					n = 0;
+				}
+			}
+			e->asked_told++;
+		}
+		a->surfaces += a->surface != surface;
+		a->surface = surface;
+		a->count++;
+		a->wall_us += wall_us;
+		a->cpu_us += cpu > e->asked_cpu && e->asked_cpu != 0 ? cpu - e->asked_cpu : 0;
+	}
+	e->asked_cpu = cpu;
+}
+
+/* The six kinds there were most of since the last time, and the counts from nothing again. */
+static void
+asked_say(struct eagl *e)
+{
+	static const char *const sizes[] = { "up to 5", "up to 20", "more" };
+
+	for (unsigned line = 0; line < 6; line++) {
+		struct asked *most = NULL;
+		for (unsigned i = 0; i < e->asked_count; i++) {
+			if (e->asked[i].count != 0 && (most == NULL || e->asked[i].count > most->count)) {
+				most = &e->asked[i];
+			}
+		}
+		if (most == NULL) {
+			break;
+		}
+		say("poplar-gl: [10C.17] to frame %u: %u of kind %u, surface %u (%u changes), %d x %d, %s draws; %llu us each, processor %llu us\n",
+		    e->frames, most->count, (unsigned)(most - e->asked), most->surface, most->surfaces, most->width, most->height,
+		    sizes[most->size], most->wall_us / most->count, most->cpu_us / most->count);
+		most->count = most->surfaces = 0;
+		most->wall_us = most->cpu_us = 0;
+	}
+	for (unsigned i = 0; i < e->asked_count; i++) {
+		e->asked[i].count = e->asked[i].surfaces = 0;
+		e->asked[i].wall_us = e->asked[i].cpu_us = 0;
+	}
+	if (e->asked_lost != 0) {
+		say("poplar-gl: [10C.17] and %u of kinds there was no room for\n", e->asked_lost);
+		e->asked_lost = 0;
+	}
+}
+
 static void
 summary(struct eagl *e)
 {
@@ -541,6 +657,10 @@ summary(struct eagl *e)
 		    eagl_slot_name(top[0] * 8), slot_us[top[0]], eagl_slot_name(top[1] * 8),
 		    slot_us[top[1]], eagl_slot_name(top[2] * 8), slot_us[top[2]], eagl_slot_name(top[3] * 8), slot_us[top[3]],
 		    eagl_slot_name(top[4] * 8), slot_us[top[4]]);
+	}
+	asked_say(e);
+	if (e->frames != 30 && e->frames % 2000 != 0) {
+		return;                         /* a process may write 1800 lines, and these are sixty */
 	}
 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
 		say("poplar-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
@@ -1348,10 +1468,14 @@ frame_end(struct eagl *e, bool finished)
 	static unsigned unfollowed;
 	uint64_t before, waited, after;
 	unsigned copied = 0, in_place = 0;
+	const struct image *target = NULL;
 
 	clear_now(e);
 	before = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
+		if (e->images[i].target && e->images[i].drawn && (target == NULL || e->images[i].width > target->width)) {
+			target = &e->images[i];
+		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
 			static __thread unsigned mirrors, full;
 			if (e->images[i].width >= 700 && e->images[i].height >= 1200) full++;
@@ -1403,6 +1527,7 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	asked_for(e, target, after - e->began);
 	static __thread unsigned slow_reports;
 	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0 ||
 	    (after - e->began > 25000 && slow_reports++ < 32))) {

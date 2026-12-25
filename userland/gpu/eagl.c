@@ -251,8 +251,9 @@ struct eagl {
 	id object;                      /* the EAGLContext */
 	struct poplar_gl *gl;
 	unsigned long api;
-	struct image images[256];
-	unsigned image_count;
+	struct image *images;           /* the textures with an IOSurface; it grows, so no pointer into it outlives image_new() */
+	GLuint *image_names;            /* ... and their names alone, which are looked through at every bind */
+	unsigned image_count, image_room;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -551,11 +552,37 @@ static struct image *
 image_of(struct eagl *e, GLuint texture)
 {
 	for (unsigned i = 0; i < e->image_count; i++) {
-		if (e->images[i].texture == texture) {
+		if (e->image_names[i] == texture) {
 			return &e->images[i];
 		}
 	}
 	return NULL;
+}
+
+/*
+ * Room for more. A texture that finds none stays empty, and that is seen: 256 were too few for
+ * a video with its controls (a picture without its colours is green, a sign without its mask a box).
+ */
+static bool
+images_grow(struct eagl *e)
+{
+	unsigned room = e->image_room != 0 ? 2 * e->image_room : 256;
+	struct image *images = realloc(e->images, room * sizeof(*images));
+	GLuint *names;
+
+	if (images == NULL) {
+		return false;
+	}
+	e->images = images;
+	if ((names = realloc(e->image_names, room * sizeof(*names))) == NULL) {
+		return false;
+	}
+	e->image_names = names;
+	e->image_room = room;
+	if (room > 256) {
+		say("poplar-gl: [10C.8] room for %u textures with IOSurfaces\n", room);
+	}
+	return true;
 }
 
 static struct image *
@@ -564,10 +591,11 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 	struct image *image = image_of(e, texture);
 
 	if (image == NULL) {
-		if (e->image_count == sizeof(e->images) / sizeof(e->images[0])) {
+		if (e->image_count == e->image_room && !images_grow(e)) {
 			say("poplar-gl: more textures with IOSurfaces than there is room for\n");
 			return NULL;
 		}
+		e->image_names[e->image_count] = texture;
 		image = &e->images[e->image_count++];
 	} else {
 		if (image->mirror != 0) {
@@ -592,7 +620,9 @@ image_forget(struct eagl *e, GLuint texture)
 			glDeleteTextures(1, &image->mirror);
 		}
 		CFRelease(image->surface);
-		*image = e->images[--e->image_count];
+		e->image_count--;
+		e->image_names[image - e->images] = e->image_names[e->image_count];
+		*image = e->images[e->image_count];
 	}
 }
 
@@ -4604,6 +4634,8 @@ my_dealloc(id self, SEL selector)
 			current = NULL;
 		}
 		poplar_gl_destroy(e->gl);
+		free(e->images);
+		free(e->image_names);
 		free(e);
 	}
 	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, selector);

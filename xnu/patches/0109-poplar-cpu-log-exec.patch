@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -98,6 +98,7 @@
+ 
+ struct cpulog_task {
+ 	uint64_t id;            /* the process's unique id; 0 = free */
++	const void *task;       /* an exec makes a new task of the same id, and the old one ends */
+ 	uint64_t ran;
+ 	bool     seen, gone;
+ };
+@@ -116,14 +117,14 @@
+ 
+ /* With the lock held: count what a process ran since it was last looked at. */
+ static void
+-cpulog_count(uint64_t id, const char *name, uint64_t ran, bool ends)
++cpulog_count(uint64_t id, const void *task, const char *name, uint64_t ran, bool ends)
+ {
+ 	struct cpulog_task *t = NULL, *room = NULL;
+ 	struct cpulog_name *n = NULL;
+ 	uint64_t more;
+ 
+ 	for (uint32_t i = 0; i < CPULOG_TASKS && t == NULL; i++) {
+-		if (cpulog_tasks[i].id == id) {
++		if (cpulog_tasks[i].id == id && cpulog_tasks[i].task == task) {
+ 			t = &cpulog_tasks[i];
+ 		} else if (cpulog_tasks[i].id == 0 && room == NULL) {
+ 			room = &cpulog_tasks[i];
+@@ -135,7 +136,7 @@
+ 			return;
+ 		}
+ 		t = room;
+-		*t = (struct cpulog_task){ .id = id };
++		*t = (struct cpulog_task){ .id = id, .task = task };
+ 	}
+ 	t->seen = true;
+ 	if (t->gone) {
+@@ -169,7 +170,7 @@
+ 	uint64_t ran = sweet_task_time(proc_task(p));
+ 
+ 	lck_mtx_lock(&cpulog_lock);
+-	cpulog_count(proc_uniqueid(p) + 1, p->p_comm, ran, true);
++	cpulog_count(proc_uniqueid(p) + 1, proc_task(p), p->p_comm, ran, true);
+ 	lck_mtx_unlock(&cpulog_lock);
+ }
+ 
+@@ -181,7 +182,7 @@
+ 	if (task != TASK_NULL) {
+ 		uint64_t ran = sweet_task_time(task);
+ 		lck_mtx_lock(&cpulog_lock);
+-		cpulog_count(proc_uniqueid(p) + 1, p->p_comm, ran, false);
++		cpulog_count(proc_uniqueid(p) + 1, task, p->p_comm, ran, false);
+ 		lck_mtx_unlock(&cpulog_lock);
+ 	}
+ 	return PROC_RETURNED;
+@@ -262,11 +263,11 @@
+ 			was[c] = is;
+ 		}
+ 		lck_mtx_lock(&cpulog_lock);
+-		cpulog_count(proc_uniqueid(kernproc) + 1, "kernel_task", sweet_task_time(kernel_task), false);
++		cpulog_count(proc_uniqueid(kernproc) + 1, kernel_task, "kernel_task", sweet_task_time(kernel_task), false);
+ 		cpulog_line(line, sizeof(line), now - then, idle);
+ 		lck_mtx_unlock(&cpulog_lock);
+ 		then = now;
+-		printf("SWEET CPU: [10C.7] %s\n", line);
++		printf("SWEET CPU: [10C.8] %s\n", line);
+ 	}
+ }
+ 

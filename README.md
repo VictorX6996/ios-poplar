@@ -162,23 +162,25 @@ This makes `backup\`, `dtb\` and `stock\`. **Copy `backup\` to another place too
 
 On the **Actions** page open each finished build, scroll down to **Artifacts** and click the name to download it:
 
-| Build | File |
-| --- | --- |
-| **xnu** | `xnu-kernel.zip` |
-| **mesa** | `poplar-mesa-ios.zip` |
-| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, over 5 GB |
+| Build | File | Extract into |
+| --- | --- | --- |
+| **xnu** | `xnu-kernel.zip` | `build` |
+| **mesa** | `poplar-mesa-ios.zip` | `build` |
+| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, over 5 GB | `ios16-root-simg` |
 
-Then unpack them in the same PowerShell window, inside the `ios-poplar-main` folder:
+Then unzip them:
+
+1. In the `ios-poplar-main` folder, next to `README.md`, make two new folders: `build` and `ios16-root-simg`.
+2. Right-click each ZIP file, choose **Extract All…**, press **Browse…**, pick its folder from the table and press **Extract**.
+3. Check that `build` holds `kernel.development.sweet` and `poplar-stage9c.tar`, and that `ios16-root-simg` holds files ending in `part-00`, `part-01` and so on. They must be directly in these folders, not in a folder inside them.
+
+Then put the iOS image together, in the PowerShell window from step 2:
 
 ```powershell
-mkdir build, ios16-root-simg
-tar -xf "$HOME\Downloads\xnu-kernel.zip" -C build
-tar -xf "$HOME\Downloads\poplar-mesa-ios.zip" -C build
-tar -xf "$HOME\Downloads\ios16-root-simg.zip" -C ios16-root-simg
 python tools/unzstd_parts.py
 ```
 
-The last line makes `ios16-root.simg`, about 12 GB. After that you can delete the three ZIP files.
+This makes `ios16-root.simg`, about 12 GB. After that you can delete the three ZIP files.
 
 The iOS image is Apple's, and files built in a public copy can be downloaded by others. So delete that build once you have it: on the **Actions** page, press **…** next to it, then **Delete workflow run**.
 

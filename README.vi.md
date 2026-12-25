@@ -162,23 +162,25 @@ Lệnh này tạo các thư mục `backup\`, `dtb\` và `stock\`. **Hãy chép `
 
 Trong trang **Actions**, mở từng bản build đã xong, kéo xuống mục **Artifacts** và bấm vào tên để tải:
 
-| Bản build | Tệp |
-| --- | --- |
-| **xnu** | `xnu-kernel.zip` |
-| **mesa** | `poplar-mesa-ios.zip` |
-| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, hơn 5 GB |
+| Bản build | Tệp | Giải nén vào |
+| --- | --- | --- |
+| **xnu** | `xnu-kernel.zip` | `build` |
+| **mesa** | `poplar-mesa-ios.zip` | `build` |
+| **iOS 16 Root Image (poplar)** | `ios16-root-simg.zip`, hơn 5 GB | `ios16-root-simg` |
 
-Rồi giải nén trong cùng cửa sổ PowerShell, tại thư mục `ios-poplar-main`:
+Rồi giải nén:
+
+1. Trong thư mục `ios-poplar-main`, cạnh tệp `README.md`, tạo hai thư mục mới: `build` và `ios16-root-simg`.
+2. Bấm chuột phải vào từng tệp ZIP, chọn **Extract All…** (Giải nén tất cả), bấm **Browse…**, chọn đúng thư mục trong bảng rồi bấm **Extract**.
+3. Kiểm tra: `build` phải có `kernel.development.sweet` và `poplar-stage9c.tar`, còn `ios16-root-simg` phải có các tệp kết thúc bằng `part-00`, `part-01`, v.v. Các tệp phải nằm ngay trong hai thư mục này, không nằm trong một thư mục con.
+
+Sau đó ghép ảnh iOS lại, trong cửa sổ PowerShell đã mở ở bước 2:
 
 ```powershell
-mkdir build, ios16-root-simg
-tar -xf "$HOME\Downloads\xnu-kernel.zip" -C build
-tar -xf "$HOME\Downloads\poplar-mesa-ios.zip" -C build
-tar -xf "$HOME\Downloads\ios16-root-simg.zip" -C ios16-root-simg
 python tools/unzstd_parts.py
 ```
 
-Dòng cuối tạo ra `ios16-root.simg`, khoảng 12 GB. Sau đó bạn có thể xoá ba tệp ZIP.
+Lệnh này tạo ra `ios16-root.simg`, khoảng 12 GB. Sau đó bạn có thể xoá ba tệp ZIP.
 
 Ảnh iOS này thuộc về Apple, mà tệp build trong bản sao công khai thì người khác cũng tải được. Vì vậy, khi đã tải xong hãy xoá bản build đó: trong trang **Actions**, bấm **…** bên cạnh nó rồi chọn **Delete workflow run**.
 

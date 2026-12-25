@@ -392,6 +392,20 @@ static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
 static uint64_t slot_us[SLOTS];         /* topaz: time spent in each entry */
+
+/*
+ * Where a draw's time goes (Stage 10C.19): in Mesa for the first draw into a target, the first with a program, and
+ * the others; and around Mesa, in here. Of every 8th frame's draws also the processor's time: less than that is waiting.
+ */
+struct eagl;
+static void cost_say(const struct eagl *e);
+static struct {
+	uint64_t us[3], sampled[3], processor[3], around;
+	unsigned draws[3], slow[3];
+	GLuint target, program;
+	uint64_t looked_us, looked_bytes, filled_us;
+	unsigned looks, changed;
+} cost;
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
 /*
@@ -691,6 +705,7 @@ summary(struct eagl *e)
 		say("poplar-gl: [10C.18] to frame %u: %u reads of the picture, %u flushed for, %u of them not known where; %u of another texture\n",
 		    e->frames, e->reads, e->reads_flushed, e->reads_blind, e->reads_other);
 	}
+	cost_say(e);
 	asked_say(e);
 	if (e->frames != 30 && e->frames % 2000 != 0) {
 		return;                         /* a process may write 1800 lines, and these are sixty */
@@ -916,6 +931,66 @@ trace_plane(struct eagl *e, struct image *image, bool upload)
 
 static void trace_mutation(struct eagl *e, const char *op);
 
+static uint64_t
+thread_us(void)
+{
+	return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1000;
+}
+
+struct draw_cost {
+	unsigned kind;
+	bool sampled;
+	uint64_t wall, processor;
+};
+
+static struct draw_cost
+draw_begins(const struct eagl *e)
+{
+	struct draw_cost c = { .kind = cost.target != e->colour ? 0 : cost.program != e->program ? 1 : 2, .sampled = e->frames % 8 == 0 };
+
+	cost.target = e->colour;
+	cost.program = e->program;
+	c.wall = now_us();
+	cost.around += c.wall - e->gl_t0;
+	c.processor = c.sampled ? thread_us() : 0;
+	return c;
+}
+
+static void
+draw_ends(const struct draw_cost *c)
+{
+	uint64_t took = now_us() - c->wall;
+
+	cost.us[c->kind] += took;
+	cost.draws[c->kind]++;
+	cost.slow[c->kind] += took >= 1000;
+	if (c->sampled) {
+		cost.processor[c->kind] += thread_us() - c->processor;
+		cost.sampled[c->kind] += took;
+	}
+}
+
+static void
+cost_say(const struct eagl *e)
+{
+	static const char *const kinds[3] = { "first into a target", "first with a program", "others" };
+
+	for (unsigned k = 0; k < 3; k++) {
+		say("poplar-gl: [10C.19] to frame %u: draws, %s: %u in %llu us, %u of them 1 ms or more; sampled: %llu us, the processor's %llu\n",
+		    e->frames, kinds[k], cost.draws[k], cost.us[k], cost.slow[k], cost.sampled[k], cost.processor[k]);
+	}
+	say("poplar-gl: [10C.19] to frame %u: %llu us before the draws in here; surfaces looked at %u times, %llu KB in %llu us, %u had "
+	    "changed; filling textures %llu us\n", e->frames, cost.around, cost.looks, cost.looked_bytes / 1024, cost.looked_us,
+	    cost.changed, cost.filled_us);
+	memset(cost.us, 0, sizeof(cost.us));
+	memset(cost.sampled, 0, sizeof(cost.sampled));
+	memset(cost.processor, 0, sizeof(cost.processor));
+	memset(cost.draws, 0, sizeof(cost.draws));
+	memset(cost.slow, 0, sizeof(cost.slow));
+	cost.around = cost.looked_us = cost.looked_bytes = cost.filled_us = 0;
+	cost.looks = cost.changed = 0;
+}
+
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -941,15 +1016,20 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
+	uint64_t began = now_us();
 	for (size_t at = 0; at + 8 <= size; at += 8) {
 		memcpy(&word, base + at, 8);
 		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
 		sum ^= sum >> 29;
 	}
+	cost.looked_us += now_us() - began;
+	cost.looked_bytes += size;
+	cost.looks++;
 	if (sum == image->sum) {
 		image->quiet++;
 		return false;
 	}
+	cost.changed++;
 	image->sum = sum;
 	image->quiet = 0;
 	return true;
@@ -1966,7 +2046,9 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared &&
 	    (!image->target ? IOSurfaceGetSeed(image->surface) != image->seed || surface_changed(e, image) :
 	    image->wrapped && !image->painted && surface_changed(e, image))) {
+		uint64_t began = now_us();
 		surface_to_texture(e, image);
+		cost.filled_us += now_us() - began;
 	}
 	EAGL_LEAVE(e, 0x30);
 }
@@ -4152,7 +4234,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
 			trace_effective(e, mode, count, first, 0, NULL);
+			struct draw_cost c = draw_begins(e);
 			glDrawArrays(mode, first, count);
+			draw_ends(&c);
 		}
 		if (plain) {
 			plain_draw_end(e, enabled);
@@ -4197,7 +4281,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
 			trace_effective(e, mode, count, 0, type, indices);
+			struct draw_cost c = draw_begins(e);
 			glDrawElements(mode, count, type, indices);
+			draw_ends(&c);
 		}
 		if (plain) {
 			plain_draw_end(e, enabled);

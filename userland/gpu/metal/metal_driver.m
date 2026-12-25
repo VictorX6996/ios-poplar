@@ -5401,17 +5401,18 @@ rw_clip_lines(HakiosMetalWork *work, const char *label, unsigned clip)
 }
 
 /*
- * Stage 10C.13: YouTube's Subscribe button has a thin square outline though the mask of its round clip is
- * right at every point looked at above, none of which is on the edge. So: every draw into a target of that
- * button's size (that of the first wide clip), and the outermost two rows and columns of what it left in
- * each colour attachment. Two digits a pixel, alpha and then green, 24 pixels from corner to corner.
+ * Stage 10C.14: YouTube's Subscribe button, 234x96 pixels, is drawn with thin lines: around it, at 45
+ * degrees in its corners and along its middle row, as if the triangles of a mesh did not meet. So: every
+ * draw into a target of that size, or of a shape of that size into any other, with its first corners, and
+ * the pixels it left in the shape's top left corner and at the left of its middle rows. A digit a pixel:
+ * alpha in a target of its size, green in any other, as a page is opaque all over.
  */
 static void
-rw_outline(HakiosMetalWork *work, struct rwa_texture *const *color, const char *label)
+rw_seams(HakiosMetalWork *work, struct rwa_texture *const *color, const char *label)
 {
-	enum { SAMPLES = 24, DRAWS = 48 };
+	enum { SIDE = 24, MIDDLE = 8, DRAWS = 40, CORNERS = 12 };
 	static int webkit = -1;
-	static unsigned wide, high, draws;
+	static unsigned draws;
 
 	if (webkit < 0) {
 		webkit = !strcmp(getprogname(), "com.apple.WebKit.GPU");
@@ -5420,53 +5421,94 @@ rw_outline(HakiosMetalWork *work, struct rwa_texture *const *color, const char *
 		return;
 	}
 	const unsigned w = (unsigned)[work->color[0] width], h = (unsigned)[work->color[0] height];
+	const BOOL target = w >= 226 && w <= 242 && h >= 90 && h <= 102;
+	/* CoreAnimation's corners: 16 bytes each in buffer 1, the position first and a half4 after it */
+	id buffer = work->vertexBufferCount > 1 ? work->vertexBuffers[1] : nil;
+	const uint8_t *bytes = buffer != nil && [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
+	const size_t length = bytes != NULL ? [buffer length] : 0, offset = work->vertexBufferOffsets[1];
+	const uint8_t *indices = work->indexBuffer != nil && [work->indexBuffer respondsToSelector:@selector(contents)] ?
+	    [work->indexBuffer contents] : NULL;
+	const size_t indexLength = indices != NULL ? [work->indexBuffer length] : 0, indexSize = work->indexType ? 4 : 2;
+	float low[2] = { INFINITY, INFINITY }, high[2] = { -INFINITY, -INFINITY };
+	char corners[CORNERS * 28 + 1] = "";
+	size_t said = 0;
 
-	if (wide == 0 && strstr(label, "S1LlnX") != NULL && w >= 160 && w <= 256 && h >= 48 && h <= 128) {
-		wide = w, high = h;
+	for (unsigned i = 0; i < work->vertexCount && i < 1024 && bytes != NULL; i++) {
+		uint64_t v = (uint64_t)work->vertexStart + i;
+		float at[2];
+		__fp16 half[4];
+
+		if (work->indexBuffer != nil) {
+			size_t from = work->indexBufferOffset + i * indexSize;
+			uint32_t wide = 0;
+			uint16_t narrow = 0;
+
+			if (indices == NULL || from + indexSize > indexLength) {
+				break;
+			}
+			memcpy(indexSize == 4 ? (void *)&wide : (void *)&narrow, indices + from, indexSize);
+			v = (uint64_t)((int64_t)(indexSize == 4 ? wide : narrow) + work->baseVertex);
+		}
+		if (v > length || offset + 16 * v + 16 > length) {
+			break;
+		}
+		memcpy(at, bytes + offset + 16 * v, sizeof(at));
+		memcpy(half, bytes + offset + 16 * v + 8, sizeof(half));
+		for (unsigned k = 0; k < 2; k++) {
+			low[k] = MIN(low[k], at[k]), high[k] = MAX(high[k], at[k]);
+		}
+		if (i < CORNERS) {
+			int n = snprintf(corners + said, sizeof(corners) - said, " %.6g,%.6g:%.2f", at[0], at[1], (float)half[3]);
+
+			said = MIN(said + (n > 0 ? (size_t)n : 0), sizeof(corners) - 1);
+		}
 	}
-	if (wide == 0 || w != wide || h != high) {
+	const float across = high[0] - low[0], down = high[1] - low[1];
+
+	if (!target && !(across >= 226 && across <= 242 && down >= 90 && down <= 102)) {
 		return;
 	}
 	draws++;
-	rw_print("[10C.13] outline %u draw %s prim=%u n=%u scissor=%d:%u,%u,%u,%u clears=%x\n", draws, label,
-	    work->primitive, work->vertexCount, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2],
-	    work->scissor[3], work->clearMask);
-	for (unsigned k = 0; k < 2 && k < work->colorCount; k++) {
-		const unsigned origin[3] = { 0 }, whole[3] = { w, h, 1 };
-		const unsigned lines[8] = { 0, 1, h - 2, h - 1, 0, 1, w - 2, w - 1 };
-		char said[8 * (2 * SAMPLES + 1) + 1], error[128] = "", *at = said;
+	rw_print("[10C.14] seam %u draw %s into %ux%u prim=%u n=%u x%u+%u index=%d scissor=%d:%u,%u,%u,%u clears=%x\n", draws,
+	    label, w, h, work->primitive, work->vertexCount, work->instanceCount, work->baseInstance, work->indexBuffer != nil,
+	    work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2], work->scissor[3], work->clearMask);
+	rw_print("[10C.14] seam %u from %.6g,%.6g to %.6g,%.6g:%s\n", draws, low[0], low[1], high[0], high[1], corners);
 
+	/* where the shape is: the whole of a target of its size, else where its corners say */
+	unsigned left = 0, top = 0;
+
+	if (!target) {
+		if (!(low[0] >= 0 && low[1] >= 0 && low[0] + SIDE < (float)w && low[1] + 96 < (float)h)) {
+			return;
+		}
+		left = (unsigned)low[0], top = (unsigned)low[1];
+	}
+	for (unsigned k = 0; k < 2 && k < work->colorCount; k++) {
 		if (color[k] == NULL || [work->color[k] pixelFormat] != MTLPixelFormatBGRA8Unorm ||
 		    [work->color[k] width] != w || [work->color[k] height] != h) {
-			rw_print("[10C.13] outline %u colour %u not read: format %lu\n", draws, k,
+			rw_print("[10C.14] seam %u colour %u not read: format %lu\n", draws, k,
 			    (unsigned long)[work->color[k] pixelFormat]);
 			continue;
 		}
-		uint8_t *pixels = malloc((size_t)w * h * 4);
+		for (unsigned part = 0; part < 3; part++) {
+			const unsigned rows = part < 2 ? SIDE / 2 : MIDDLE;
+			const unsigned origin[3] = { left, top + (part < 2 ? part * (SIDE / 2) : 48 - MIDDLE / 2), 0 };
+			const unsigned size[3] = { SIDE, rows, 1 };
+			uint8_t pixels[SIDE * SIDE / 2 * 4];
+			char grid[SIDE / 2 * (SIDE + 1)], error[128] = "", *to = grid;
 
-		if (pixels == NULL) {
-			return;
-		}
-		if (MESA(texture_read, color[k], 0, 0, origin, whole, pixels, (size_t)w * 4, error, sizeof(error)) != 0) {
-			rw_print("[10C.13] outline %u colour %u unreadable: %s\n", draws, k, error);
-			free(pixels);
-			continue;
-		}
-		for (unsigned l = 0; l < 8; l++) {
-			for (unsigned i = 0; i < SAMPLES; i++) {
-				size_t x = l < 4 ? i * (w - 1) / (SAMPLES - 1) : lines[l];
-				size_t y = l < 4 ? lines[l] : i * (h - 1) / (SAMPLES - 1);
-				const uint8_t *pixel = pixels + (y * w + x) * 4;
-
-				*at++ = "0123456789abcdef"[pixel[3] >> 4];
-				*at++ = "0123456789abcdef"[pixel[1] >> 4];
+			if (MESA(texture_read, color[k], 0, 0, origin, size, pixels, SIDE * 4, error, sizeof(error)) != 0) {
+				rw_print("[10C.14] seam %u colour %u unreadable: %s\n", draws, k, error);
+				break;
 			}
-			*at++ = l < 7 ? '/' : '\0';
+			for (unsigned y = 0; y < rows; y++) {
+				for (unsigned x = 0; x < SIDE; x++) {
+					*to++ = "0123456789abcdef"[pixels[(y * SIDE + x) * 4 + (target ? 3 : 1)] >> 4];
+				}
+				*to++ = y + 1 < rows ? '/' : '\0';
+			}
+			rw_print("[10C.14] seam %u colour %u row %u: %s\n", draws, k, origin[1], grid);
 		}
-		free(pixels);
-		said[4 * (2 * SAMPLES + 1) - 1] = '\0';
-		rw_print("[10C.13] outline %u colour %u rows %s\n", draws, k, said);
-		rw_print("[10C.13] outline %u colour %u columns %s\n", draws, k, said + 4 * (2 * SAMPLES + 1));
 	}
 }
 
@@ -6387,7 +6429,7 @@ rw_bisect_skipped_group(void)
 	if (clip) {
 		rw_clip_mask(work, color, clip, "after");
 	}
-	rw_outline(work, color, label);
+	rw_seams(work, color, label);
 	if (sync && mesa.finish != NULL && MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
 		rw_print("sync: the draw did not finish: %s\n", why);
 	}

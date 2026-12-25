@@ -172,7 +172,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Credits
 
-Based on [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), which put XNU on a Qualcomm phone with the iPhone X userland, on [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) for ARMv8.0 and the Gold hand-off, and on [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame) for command-mode panels. The [HackiOS porting guide](https://hackiosx.dev/porting) shows the way through it all.
+Based on [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), which put XNU on a Qualcomm phone with the iPhone X userland, on [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) for ARMv8.0 and the Gold hand-off, and on [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame) for command-mode panels, WI-FI reference. The [HackiOS porting guide](https://hackiosx.dev/porting) shows the way through it all.
 
 The Metal driver and the AIR compiler come from HakiOS (MIT; see the `ORIGIN` and `LICENSE` files in [`userland/gpu/metal`](userland/gpu/metal) and [`userland/mesa/air`](userland/mesa/air)). The audio plug-in is adapted from HackiOS and ios-topaz (MIT).
 

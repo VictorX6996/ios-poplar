@@ -135,12 +135,11 @@ Tất cả đều làm trong trình duyệt, sau khi đăng nhập GitHub:
 
 Đợi đến khi cả ba đều có dấu tích xanh. Ở đây, nhân và ảnh iOS mỗi thứ mất 10 đến 15 phút; thời gian chờ máy trống có thể lâu hơn.
 
-Trong lúc đợi, hãy tải mã về: ở trang đầu của bản sao, bấm **Code → Download ZIP**. Sau đó, trong PowerShell:
+Trong lúc đợi, hãy tải mã về: ở trang đầu của bản sao, bấm **Code → Download ZIP**. Sau đó:
 
-```powershell
-Expand-Archive "$HOME\Downloads\ios-poplar-main.zip" $HOME
-cd $HOME\ios-poplar-main
-```
+1. Bấm chuột phải vào tệp `ios-poplar-main.zip` vừa tải, chọn **Extract All…** (Giải nén tất cả), rồi bấm **Extract**.
+2. Mở thư mục vừa giải nén cho đến khi thấy tệp `README.md` và thư mục `tools`.
+3. Bấm vào thanh địa chỉ của cửa sổ đó, gõ `powershell` rồi nhấn Enter. Chạy mọi lệnh bên dưới trong cửa sổ PowerShell vừa mở.
 
 ### 3. Sao lưu điện thoại
 

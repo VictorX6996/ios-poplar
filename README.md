@@ -135,12 +135,11 @@ All of this is done in the browser, signed in to GitHub:
 
 Wait until all three have a green tick. The kernel and the iOS image each took 10 to 15 minutes here; waiting for a free machine can take longer.
 
-Meanwhile, download the code: on the first page of your copy press **Code → Download ZIP**. Then, in PowerShell:
+Meanwhile, download the code: on the first page of your copy press **Code → Download ZIP**. Then:
 
-```powershell
-Expand-Archive "$HOME\Downloads\ios-poplar-main.zip" $HOME
-cd $HOME\ios-poplar-main
-```
+1. Right-click the downloaded `ios-poplar-main.zip` and choose **Extract All…**, then **Extract**.
+2. Open the extracted folder until you see `README.md` and the `tools` folder.
+3. Click the address bar of that window, type `powershell` and press Enter. Run all the commands below in the PowerShell window that opens.
 
 ### 3. Back up the phone
 

@@ -1,0 +1,276 @@
+# ios-poplar
+
+[English](README.md) | **Tiếng Việt**
+
+**iOS 16 của Apple chạy trên Sony Xperia XZ1.**
+
+Đây là bản port của [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (nhân XNU mã nguồn mở của Apple, xnu-8796, trên Redmi Note 10 Pro) sang Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), dựa trên [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). Phía trên nhân là **phần hệ thống iOS 16.7.16 (20H392) của iPhone X**: launchd, các tiến trình nền, backboardd và SpringBoard.
+
+Tính đến **25/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
+
+**Muốn thử?** Xem phần [Cài đặt dễ dàng](#cài-đặt-dễ-dàng-windows): chỉ cần một máy tính Windows, GitHub sẽ lo phần biên dịch.
+
+> **Đây là bản thử nghiệm, chưa phải hệ điều hành để dùng hằng ngày.** Khi cài, **toàn bộ dữ liệu trong `userdata` bị xoá**, kể cả ứng dụng và tệp của Android. Phần lớn cơ chế bảo mật của Apple đang tắt, vì vậy đừng đăng nhập tài khoản cá nhân hay để dữ liệu riêng tư trên máy. Nhân được nạp vào RAM bằng `fastboot boot`; không có gì được ghi vào các phân vùng khởi động. Hãy sao lưu máy trước: các phân vùng `TA`, `persist` và modem của mỗi máy là duy nhất.
+
+> **Cảm ơn HakiOS.** Driver Metal, trình biên dịch shader AIR, lớp OpenGL ES và plug-in âm thanh ở đây bắt nguồn từ HakiOS / [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel). Xem phần [Ghi công](#ghi-công).
+
+## Những gì đã chạy
+
+| Phần | Tình trạng |
+| --- | --- |
+| Khởi động | Bootloader của Sony → `fastboot boot` shim của dự án → XNU → iOS |
+| CPU | Bốn nhân Kryo 280 Gold (MPIDR `0x100`–`0x103`), trang nhớ 16K, từ 300 MHz đến 2,36 GHz, có giới hạn theo nhiệt độ. Các nhân Silver được cho nghỉ ([lý do](#vì-sao-chỉ-dùng-nhân-gold)) |
+| Bộ nhớ trong | Driver UFS; phân vùng gốc iOS là HFS+ có journal nằm trong `userdata`, đọc và ghi được |
+| Màn hình | Tấm nền 1080×1920 kiểu command mode, qua MDP5. iOS thấy 1125×2001: bề ngang của iPhone X theo đúng tỉ lệ màn hình máy, rồi thu lại cho vừa. Hình được gửi khớp với nhịp 60 Hz của tấm nền, không bị xé hình |
+| Giao diện | Màn hình khoá, màn hình chính, hình nền, Cài đặt, Safari, Bản đồ và các ứng dụng khác |
+| GPU | Adreno 540: phần vẽ OpenGL ES của CoreAnimation chạy trên Mesa freedreno, và thiết bị Metal cho Bản đồ và WebKit. GPU bị treo sẽ được khởi động lại và chạy tiếp |
+| Cảm ứng và phím | Cảm ứng Synaptics ClearPad, phím nguồn và phím âm lượng |
+| Wi-Fi | WCN3990, 2,4 và 5 GHz, tự kết nối khi khởi động. Firmware lấy từ chính các phân vùng của máy |
+| USB | Mạng nối với máy tính (`192.168.7.2`), kèm nhật ký nhân trực tiếp trên cổng UDP 5140 |
+| Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V |
+| Độ sáng | Điều khiển đèn nền qua PMI8998 |
+| Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
+| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Nhỏ hơn Android |
+
+## Những gì chưa chạy
+
+- **Âm thanh nhỏ hơn Android**, vì không có phần bảo vệ loa của Android mà chỉ có bộ giới hạn thay thế. Có lần khởi động loa trên bị câm; mã đã có bản sửa nhưng chưa thử trên máy. Chưa có tai nghe, loa thoại và micro.
+- **Chưa có Bluetooth, mạng di động, camera, cảm biến, GPS và Secure Enclave.** `bluetoothd` và `fairplayd` liên tục tự khởi động lại.
+- **Tốc độ**: khi vuốt màn hình chính, máy chỉ vẽ được khoảng 10 đến 20 hình mỗi giây, do phần việc của CPU chứ không phải do GPU. Video trong Safari đạt khoảng 53, còn Bản đồ thì chậm.
+- **Chỉ dùng 4 trên 8 nhân.**
+- **Bảo mật đang tắt**: không kiểm tra chặt chữ ký mã và sandbox, không mã hoá dữ liệu.
+
+## Poplar khác topaz và flame thế nào
+
+| | ios-topaz | ios-flame | **ios-poplar** |
+| --- | --- | --- | --- |
+| Máy | Redmi Note 12 4G | Pixel 4 | **Xperia XZ1** |
+| SoC | SM6225, Snapdragon 685 | SM8150, Snapdragon 855 | **MSM8998, Snapdragon 835** |
+| CPU | 4× A53 + 4× loại A73, ARMv8.0 | 4× A55 + 4× loại A76, ARMv8.2 | **4× A53 + 4× loại A73, ARMv8.0** |
+| Trang nhớ 16K | Chỉ nhân Gold | Tất cả các nhân | **Chỉ nhân Gold** |
+| Tấm nền | 1080×2400, video mode | 1080×2280, command mode | **1080×1920, command mode** |
+| Framebuffer lúc khởi động | `0x5c000000` | `0x9c400000` | **`0x9d400000`** |
+| UFS | `0x04804000` | `0x01d84000` | **`0x01da4000`** |
+| Cảm ứng | FocalTech FT5452 | STMicro FTS | **Synaptics ClearPad, RMI4 qua I²C** |
+| USB | `0x04e00000` | `0x0a600000` | **`0x0a800000`** |
+
+### Vì sao chỉ dùng nhân Gold
+
+iOS dùng trang nhớ 16K trên mọi nhân CPU, còn nhân Silver không dịch được loại trang này. Bootloader khởi động trên một nhân Silver, nên shim đánh thức một nhân Gold, cho nhân đầu nghỉ rồi chạy XNU từ nhân Gold đó. Muốn dùng cả tám nhân thì cần XNU với trang 4K; việc này để thử nghiệm sau.
+
+Các nhân này cũng là ARMv8.0, trong khi phần hệ thống của iPhone X dùng các lệnh atomic mới hơn. Nhân XNU được biên dịch cho Cortex-A53 và mô phỏng những lệnh đó khi ứng dụng dùng đến.
+
+## Quá trình khởi động
+
+```
+Bootloader Sony (đã mở khoá)
+  -> fastboot boot                     (chỉ trong RAM)
+     -> shim trên nhân Silver: màn hình, nhật ký, đánh thức nhân Gold 0x100, rồi nghỉ
+        -> shim trên nhân Gold: thiết lập GIC, giải nén payload
+           -> XNU + Apple Device Tree + boot-args + các tệp /poplar
+              -> driver UFS -> phân vùng gốc HFS+ trong userdata
+                 -> launchd -> backboardd + SpringBoard
+                    -> Mesa và Metal từ /poplar
+```
+
+## Trong kho mã có gì
+
+| Đường dẫn | Nội dung |
+| --- | --- |
+| `shim/` | Phần khởi động chạy trực tiếp trên phần cứng: màn hình, nhật ký, chuyển sang nhân Gold, thiết lập GIC, nạp payload |
+| `xnu/patches/` | Các bản vá XNU, CI áp dụng theo thứ tự: `0001`–`0079` của sweet, `0080`–`0083` của topaz, từ `0084` trở đi của poplar |
+| `userland/gpu/` | Lớp OpenGL ES cho CoreAnimation, driver Metal, các bản sửa được nạp vào tiến trình, các bài thử GPU |
+| `userland/mesa/` | Bản vá Mesa, phần thay thế libdrm và trình biên dịch AIR (shader của Metal) |
+| `userland/audio/` | Plug-in CoreAudio phát tiếng qua `/dev/poplar-audio` |
+| `tools/mkadt.py` | Tạo Apple Device Tree cho poplar, với nhận dạng iPhone X |
+| `tools/mkpayload.py`, `tools/pack_bootimg.py` | Đóng gói nhân, device tree và các tệp thành ảnh khởi động |
+| `tools/mkiosroot.sh`, `tools/sweet-root-tweaks.py` | Tạo và chỉnh ảnh phân vùng gốc iOS |
+| `tools/step0-collect.ps1` | Sao lưu các phân vùng riêng của máy và thu thập mô tả phần cứng |
+| `tools/poplar-usbnet.ps1`, `tools/poplar-log-pull.ps1` | Đọc nhật ký nhân trực tiếp qua USB, hoặc từ bộ nhớ khi ở TWRP |
+| `.github/workflows/` | Các bản build trên CI: nhân, Mesa và Metal, phân vùng gốc iOS |
+| [`NOTES.md`](NOTES.md) | Ghi chú phần cứng (tiếng Anh): bản đồ bộ nhớ, màn hình, cảm ứng, Wi-Fi, sạc, xung CPU |
+
+## Cài đặt dễ dàng (Windows)
+
+Bạn không cần Mac hay Linux: GitHub sẽ biên dịch nhân, thư viện đồ hoạ và ảnh iOS trong bản sao kho mã của riêng bạn, còn máy tính chỉ đóng gói chúng lại.
+
+> **Đọc phần này trước**
+> - **Mọi thứ trên điện thoại sẽ bị xoá**: ứng dụng, ảnh và tệp.
+> - **Mở khoá bootloader sẽ xoá vĩnh viễn khoá DRM của Sony**, kéo theo một số tính năng camera và video trên Android.
+> - Đây là bản thử nghiệm. Bạn tự chịu rủi ro, và iOS ở đây không an toàn cho tài khoản cá nhân.
+> - Chỉ chạy trên **Xperia XZ1 (`poplar`)**, và mới thử trên bản KDDI SOV36. Tuyệt đối không dùng cho XZ1 Compact (`lilac`) hoặc XZ Premium (`maple`).
+
+**Cần chuẩn bị**
+
+- Điện thoại, cáp USB và máy tính Windows 10 hoặc 11 còn trống khoảng **25 GB**
+- Một tài khoản [GitHub](https://github.com) miễn phí
+- Một bản recovery cho `poplar`, ví dụ TWRP hoặc OrangeFox, dạng tệp `.img`
+
+### 1. Cài công cụ
+
+Mở **PowerShell** và chạy:
+
+```powershell
+winget install Git.Git GitHub.cli Python.Python.3.13 Google.PlatformTools
+```
+
+Đóng PowerShell rồi mở lại, sau đó chạy:
+
+```powershell
+python -m pip install lz4 zstandard ziglang
+gh auth login
+```
+
+### 2. Mở khoá bootloader
+
+Bỏ qua bước này nếu máy đã mở khoá. Trong ứng dụng gọi điện, bấm `*#*#7378423#*#*` rồi vào **Service info → Configuration**. Phải thấy dòng **Bootloader unlock allowed: Yes**; nếu là No thì máy này không dùng được. Sau đó làm theo [hướng dẫn của Sony](https://developer.sony.com/open-source/aosp-on-xperia-open-devices/get-started/unlock-bootloader).
+
+### 3. Sao chép kho mã và bắt đầu build
+
+```powershell
+gh repo fork VictorX6996/ios-poplar --clone
+cd ios-poplar
+$repo = "$(gh api user -q .login)/ios-poplar"
+```
+
+Mở bản sao của bạn trên github.com, vào thẻ **Actions** và bấm nút cho phép chạy workflow. Sau đó:
+
+```powershell
+gh workflow run xnu.yml -R $repo
+gh workflow run mesa.yml -R $repo -f runner=macos-15
+gh workflow run iosroot.yml -R $repo
+```
+
+Đợi đến khi cả ba đều có dấu xanh trong trang **Actions**. Ở đây, nhân và ảnh iOS mỗi thứ mất 10 đến 15 phút; thời gian chờ máy trống có thể lâu hơn.
+
+### 4. Sao lưu điện thoại
+
+Tắt máy, giữ phím **Tăng âm lượng** và cắm cáp USB: đèn chuyển sang màu xanh dương nghĩa là máy đang ở chế độ **fastboot**. Chạy recovery mà không cần cài vào máy:
+
+```powershell
+fastboot devices
+fastboot boot C:\path\to\recovery.img
+```
+
+Khi recovery đã lên:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
+```
+
+Lệnh này tạo các thư mục `backup\`, `dtb\` và `stock\`. **Hãy chép `backup\` sang một nơi khác nữa, và đừng chia sẻ cho ai**: trong đó có khoá và dữ liệu hiệu chỉnh sóng chỉ có ở máy của bạn.
+
+### 5. Tải các tệp GitHub đã build
+
+Vẫn trong cửa sổ PowerShell đó, tại thư mục `ios-poplar`:
+
+```powershell
+function Last($workflow) { gh run list -R $repo -w $workflow -s success -L 1 --json databaseId -q '.[0].databaseId' }
+gh run download (Last xnu.yml) -R $repo -n xnu-kernel -D build
+gh run download (Last mesa.yml) -R $repo -n poplar-mesa-ios -D build
+gh run download (Last iosroot.yml) -R $repo -n ios16-root-simg -D ios16-root-simg
+python tools/unzstd_parts.py
+```
+
+Dòng cuối tạo ra `ios16-root.simg`, khoảng 12 GB. Ảnh iOS này thuộc về Apple, mà tệp build trong bản sao công khai thì người khác cũng tải được, vì vậy hãy xoá lượt build đó sau khi tải xong:
+
+```powershell
+gh run delete (Last iosroot.yml) -R $repo
+```
+
+### 6. Tạo ảnh khởi động
+
+Trước hết là mô tả phần cứng của iPhone X, một tệp nhỏ từ máy chủ của Apple:
+
+```powershell
+$ipsw = 'https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+python tools/remotezip.py $ipsw DeviceTree.d22ap.im4p research/ipsw-x
+python tools/im4p.py research/ipsw-x/Firmware/all_flash/DeviceTree.d22ap.im4p research/ipsw-x/d22ap.adt
+```
+
+Sau đó đóng gói tất cả:
+
+```powershell
+$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
+$env:EMBED_PAYLOAD = '0'
+python tools/mkadt.py build/poplar.adt
+python tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin --stage build/poplar-stage9c.tar --cmdline $bootArgs
+python tools/compress-stage-payload.py build/payload.bin build/payload-lz4.bin
+python shim/build.py build/payload-lz4.bin build/poplar-boot.img
+```
+
+Kết quả là `build\poplar-boot.img`, khoảng 30 MB.
+
+### 7. Cài iOS và khởi động
+
+Đưa máy về fastboot lần nữa (tắt máy, giữ **Tăng âm lượng**, cắm USB). **Lệnh đầu tiên xoá bộ nhớ của điện thoại**; chỉ cần chạy một lần:
+
+```powershell
+fastboot flash userdata ios16-root.simg
+fastboot boot build/poplar-boot.img
+```
+
+**Những lần sau muốn vào iOS**, chỉ cần chạy lệnh cuối. Ảnh khởi động chỉ nằm trong RAM, nên khi khởi động lại, máy sẽ quay về hệ thống cũ. Lúc đầu hãy để **âm lượng nhỏ**.
+
+**Muốn quay lại Android**, chọn *Format data* trong recovery rồi khởi động lại. Android sẽ như mới; các tệp cũ đã mất.
+
+### Khi gặp trục trặc
+
+| Vấn đề | Cách xử lý |
+| --- | --- |
+| `fastboot devices` không hiện gì | Đổi cáp hoặc cổng USB, rồi cài driver *Android Bootloader Interface* trong mục cập nhật tuỳ chọn của Windows Update |
+| Bản build cứ ở trạng thái *queued* | Máy miễn phí đang bận, hãy đợi. Với Mesa, kiểm tra xem bạn đã thêm `runner=macos-15` chưa |
+| `No module named ...` | Chạy lại dòng `pip install` ở bước 1 |
+| Không tìm thấy `stock/header.txt` hoặc `stock/dtb` | Bước 4 chưa xong; hãy chạy lại |
+| Máy tự khởi động lại, hoặc ứng dụng bị treo | Chuyện này có thể xảy ra. Khởi động lại iOS, và đọc nhật ký theo cách ở [phần dưới](#tham-số-khởi-động-và-nhật-ký) |
+
+## Tự tạo phân vùng gốc iOS
+
+Có thể làm thay cho bản build `iosroot.yml`, trên Linux có `apfs-fuse`, `hfsprogs` và `img2simg`, với ba tệp `.dmg` lấy từ IPSW:
+
+```sh
+bash tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ios16-root.img 16G
+sudo mkdir -p /mnt/iosroot
+sudo mount -t hfsplus -o loop,force ios16-root.img /mnt/iosroot
+sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot
+sudo umount /mnt/iosroot
+img2simg ios16-root.img ios16-root.simg
+```
+
+Các tệp của Apple, Sony và Qualcomm, cùng những tệp riêng của từng máy (`backup/`, `stock/`, `dtb/`, `research/`), không có trong kho mã này và không được đưa vào.
+
+## Tham số khởi động và nhật ký
+
+| Tham số | Tác dụng |
+| --- | --- |
+| `cpus=4` | Dùng cả bốn nhân Gold |
+| `rd=ufsroot0 ufsrw=1` | Phân vùng gốc trong `userdata`, cho phép ghi |
+| `metal=1`, `metal_webgl=1`, `metal_align=1` | Thiết bị Metal, cho WebKit dùng Metal, và cách căn bề mặt mà GPU cần |
+| `poplar_inject=LIB,NAMES` | Các tiến trình nạp bản sửa của dự án |
+| `sweetfb_noconsole=1` | Ngừng in chữ của nhân khi iOS hiện hình đầu tiên |
+| `adsp=5` | Đưa âm thanh của iOS ra loa. Mặc định tắt; `1` đến `4` là các bước thử trước đó, trong đó `4` phát âm thử |
+
+Cả dòng phải ngắn hơn 600 byte: shim không còn chỗ cho phần dài hơn.
+
+Để xem nhật ký nhân trực tiếp qua USB trên Windows (lần đầu hãy mở PowerShell bằng quyền quản trị viên):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu-usb.txt
+```
+
+## Kế hoạch
+
+1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, tiếp theo là cả hai loa chạy ở mọi lần khởi động và những bước cuối để to gần bằng Android.
+2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
+3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, tiếp theo là bỏ các lời gọi thừa vào nhân, giảm việc của CPU mỗi lần đổi đích vẽ, và chạy CoreAnimation trên Metal.
+4. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
+
+## Ghi công
+
+Dự án dựa trên [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), nơi đưa XNU lên điện thoại Qualcomm với phần hệ thống của iPhone X; [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) cho ARMv8.0 và cách chuyển sang nhân Gold; và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame) cho tấm nền command mode và tham khảo về Wi-Fi. [Hướng dẫn port của HackiOS](https://hackiosx.dev/porting) chỉ ra toàn bộ con đường.
+
+Driver Metal và trình biên dịch AIR đến từ HakiOS (giấy phép MIT; xem các tệp `ORIGIN` và `LICENSE` trong [`userland/gpu/metal`](userland/gpu/metal) và [`userland/mesa/air`](userland/mesa/air)). Plug-in âm thanh được chỉnh sửa từ HackiOS và ios-topaz (MIT).
+
+Dự án cũng dùng mã nguồn mở của Apple, [Mesa](https://mesa3d.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), và mã nguồn nhân của Sony do [whatawurst](https://github.com/whatawurst/android_kernel_sony_msm8998) lưu giữ.
+
+Mã riêng của kho này theo [giấy phép MIT](LICENSE); các bản vá cho XNU và Mesa sửa mã vẫn giữ giấy phép gốc. Bản thân iOS thuộc về Apple và không được phân phối ở đây.

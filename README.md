@@ -1,10 +1,14 @@
 # ios-poplar
 
+**English** | [Tiếng Việt](README.vi.md)
+
 **Apple's iOS 16 running on a Sony Xperia XZ1.**
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with quiet sound from **both speakers**.
+As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
+
+**Want to try it?** Go to [Easy install](#easy-install-windows): a Windows PC is enough, and GitHub does the building.
 
 > **Experimental bring-up, not a usable phone OS.** Installing it **erases everything in `userdata`**, Android's apps and files included. Apple's security model is mostly switched off, so don't put personal accounts or data on it. The kernel is started from RAM with `fastboot boot`; nothing is written to the boot partitions. Back up your phone first: the `TA`, `persist` and modem partitions are unique to each unit.
 
@@ -26,11 +30,11 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Battery | Gauge, charging and USB-PD at 5 V and 9 V |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
-| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). Much quieter than Android for now |
+| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). Quieter than Android |
 
 ## What does not work (yet)
 
-- **Sound is quiet.** The amplifiers run at their lowest gain, because Android's speaker protection isn't there. Only the two speakers work: no headphones, earpiece or microphone.
+- **Sound is quieter than Android's**, because Android's speaker protection isn't there and a limiter stands in for it. On some boots the top speaker stayed silent; a fix is in the code but not tested on the phone yet. No headphones, earpiece or microphone.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
 - **Speed**: swiping the home screen draws roughly 10 to 20 pictures a second, held back by the CPU's share of drawing and not by the GPU. Safari video reaches about 53, and Maps is slow.
 - **Only 4 of 8 cores.**
@@ -86,40 +90,146 @@ Sony bootloader (unlocked)
 | `.github/workflows/` | CI builds: kernel, Mesa and Metal, iOS root |
 | [`NOTES.md`](NOTES.md) | Hardware notes: memory map, display, touch, Wi-Fi, charging, CPU clocks |
 
-## Not in git: what you need to get yourself
+## Easy install (Windows)
 
-These are Apple's, Sony's or Qualcomm's, or belong to one phone, so they can't be shared here.
+You need no Mac and no Linux: GitHub builds the kernel, the graphics libraries and the iOS image in your own copy of this repository, and your PC packs them together.
 
-- **The phone**: an Xperia XZ1 (`poplar`) with an **unlocked bootloader**. Only the KDDI SOV36 has been tested. The XZ1 Compact (`lilac`) and XZ Premium (`maple`) are not supported.
-- **TWRP** or a rooted Android, for the backup and for reading logs.
-- **Your own backup**: `backup/`, plus the boot image unpacked into `stock/`. Keep these private, because they hold DRM keys and radio calibration for your phone.
-- **The iOS root**: made from Apple's iPhone X (`iPhone10,3`) 16.7.16 IPSW.
-- **The iPhone X device tree**: `DeviceTree.d22ap.im4p` from the same IPSW, decompressed to `research/ipsw-x/d22ap.adt`.
-- **Tools**: `fastboot`, Python 3 with the `lz4` module and, on Linux or WSL, `aarch64-linux-gnu-gcc`. The kernel and Mesa need a Mac, or the CI workflows here.
+> **Read this first**
+> - **Everything on the phone is erased**: apps, photos and files.
+> - **Unlocking the bootloader permanently removes Sony's DRM keys**, and some camera and video features of Android with them.
+> - This is an experiment. You do it at your own risk, and iOS here is not safe for personal accounts.
+> - Only the **Xperia XZ1 (`poplar`)** works, and only the KDDI SOV36 has been tested. Never use this on an XZ1 Compact (`lilac`) or XZ Premium (`maple`).
 
-## Run it
+**What you need**
 
-**Flashing `userdata` erases everything on the phone's internal storage.**
+- The phone, a USB cable and a Windows 10 or 11 PC with about **25 GB free**
+- A free [GitHub](https://github.com) account
+- A recovery for `poplar`, such as TWRP or OrangeFox, as an `.img` file
 
-**1. Back up the phone** (Windows, phone in TWRP). The script also unpacks the boot image into `stock/`:
+### 1. Install the tools
+
+Open **PowerShell** and run:
+
+```powershell
+winget install Git.Git GitHub.cli Python.Python.3.13 Google.PlatformTools
+```
+
+Close PowerShell and open it again, then:
+
+```powershell
+python -m pip install lz4 zstandard ziglang
+gh auth login
+```
+
+### 2. Unlock the bootloader
+
+Skip this if it is already unlocked. In the phone app dial `*#*#7378423#*#*` and open **Service info → Configuration**. It must say **Bootloader unlock allowed: Yes**; if it says No, this phone can't be used. Then follow [Sony's own guide](https://developer.sony.com/open-source/aosp-on-xperia-open-devices/get-started/unlock-bootloader).
+
+### 3. Copy the repository and start the builds
+
+```powershell
+gh repo fork VictorX6996/ios-poplar --clone
+cd ios-poplar
+$repo = "$(gh api user -q .login)/ios-poplar"
+```
+
+Open your copy on github.com, go to **Actions** and press the button that enables workflows. Then:
+
+```powershell
+gh workflow run xnu.yml -R $repo
+gh workflow run mesa.yml -R $repo -f runner=macos-15
+gh workflow run iosroot.yml -R $repo
+```
+
+Wait until all three are green on the **Actions** page. The kernel and the iOS image each took 10 to 15 minutes here; waiting for a free machine can take longer.
+
+### 4. Back up the phone
+
+Turn the phone off, hold **Volume up** and plug in the USB cable: the light turns blue, which means **fastboot**. Start the recovery without installing it:
+
+```powershell
+fastboot devices
+fastboot boot C:\path\to\recovery.img
+```
+
+When the recovery is up:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\step0-collect.ps1
 ```
 
-**2. Build the kernel and the GPU userland** in your fork, then download the results:
+This makes `backup\`, `dtb\` and `stock\`. **Copy `backup\` to another place too, and never share it**: it holds keys and radio calibration that exist only in your phone.
 
-```sh
-gh workflow run xnu.yml -R YOU/ios-poplar
-gh workflow run mesa.yml -R YOU/ios-poplar -f runner=macos-15
-gh run download XNU_RUN_ID  -R YOU/ios-poplar -n xnu-kernel -D build
-gh run download MESA_RUN_ID -R YOU/ios-poplar -n poplar-mesa-ios -D build
+### 5. Download what GitHub built
+
+In the same PowerShell window, inside the `ios-poplar` folder:
+
+```powershell
+function Last($workflow) { gh run list -R $repo -w $workflow -s success -L 1 --json databaseId -q '.[0].databaseId' }
+gh run download (Last xnu.yml) -R $repo -n xnu-kernel -D build
+gh run download (Last mesa.yml) -R $repo -n poplar-mesa-ios -D build
+gh run download (Last iosroot.yml) -R $repo -n ios16-root-simg -D ios16-root-simg
+python tools/unzstd_parts.py
 ```
 
-**3. Build the iOS root** on Linux, with `apfs-fuse` and `hfsprogs`:
+The last line makes `ios16-root.simg`, about 12 GB. The iOS image is Apple's, and files built in a public copy can be downloaded by others, so delete that run afterwards:
+
+```powershell
+gh run delete (Last iosroot.yml) -R $repo
+```
+
+### 6. Make the boot image
+
+First the iPhone X's hardware description, a small file from Apple's server:
+
+```powershell
+$ipsw = 'https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+python tools/remotezip.py $ipsw DeviceTree.d22ap.im4p research/ipsw-x
+python tools/im4p.py research/ipsw-x/Firmware/all_flash/DeviceTree.d22ap.im4p research/ipsw-x/d22ap.adt
+```
+
+Then pack everything:
+
+```powershell
+$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
+$env:EMBED_PAYLOAD = '0'
+python tools/mkadt.py build/poplar.adt
+python tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin --stage build/poplar-stage9c.tar --cmdline $bootArgs
+python tools/compress-stage-payload.py build/payload.bin build/payload-lz4.bin
+python shim/build.py build/payload-lz4.bin build/poplar-boot.img
+```
+
+The result is `build\poplar-boot.img`, about 30 MB.
+
+### 7. Install iOS and start it
+
+Put the phone in fastboot again (off, **Volume up**, USB). **The first command erases the phone's storage**; you only need it once:
+
+```powershell
+fastboot flash userdata ios16-root.simg
+fastboot boot build/poplar-boot.img
+```
+
+**To start iOS again later**, only the last command is needed. The boot image lives in memory, so after a restart the phone goes back to its own system. Start with the **volume low**.
+
+**To go back to Android**, choose *Format data* in the recovery and restart. Android starts as new; your old files are gone.
+
+### If something goes wrong
+
+| Problem | Try |
+| --- | --- |
+| `fastboot devices` shows nothing | Another cable or USB port, then the *Android Bootloader Interface* driver in Windows Update's optional updates |
+| A build stays *queued* | Free machines are busy: wait. For Mesa, check that you gave `runner=macos-15` |
+| `No module named ...` | Run the `pip install` line from step 1 again |
+| `stock/header.txt` or `stock/dtb` not found | Step 4 did not finish; run it again |
+| The phone restarts by itself, or an app hangs | It happens. Start it again, and read the log as shown [below](#boot-arguments-and-logs) |
+
+## Build the iOS root yourself
+
+Instead of the `iosroot.yml` build, on Linux with `apfs-fuse`, `hfsprogs` and `img2simg`, and the three `.dmg` files from the IPSW:
 
 ```sh
-sudo bash tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ios16-root.img 16G
+bash tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ios16-root.img 16G
 sudo mkdir -p /mnt/iosroot
 sudo mount -t hfsplus -o loop,force ios16-root.img /mnt/iosroot
 sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot
@@ -127,25 +237,9 @@ sudo umount /mnt/iosroot
 img2simg ios16-root.img ios16-root.simg
 ```
 
-**4. Pack the boot image.** The payload goes in as the ramdisk, compressed so that it fits. If the downloads landed in subfolders of `build/`, adjust the paths:
+Apple's, Sony's and Qualcomm's files, and those that belong to one phone (`backup/`, `stock/`, `dtb/`, `research/`), are not in this repository and must stay out of it.
 
-```sh
-python3 tools/mkadt.py build/poplar.adt
-python3 tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin \
-    --stage build/poplar-stage9c.tar \
-    --cmdline 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
-python3 tools/compress-stage-payload.py build/payload.bin build/payload-lz4.bin
-EMBED_PAYLOAD=0 bash shim/build.sh "$PWD/build/payload-lz4.bin" "$PWD/build/poplar-boot.img"
-```
-
-**5. Flash the root once, then boot:**
-
-```sh
-fastboot flash userdata ios16-root.simg
-fastboot boot build/poplar-boot.img
-```
-
-The phone goes back to its normal boot image at the next restart, so run the last command each time you want iOS.
+## Boot arguments and logs
 
 | Boot-arg | Effect |
 | --- | --- |
@@ -158,7 +252,7 @@ The phone goes back to its normal boot image at the next restart, so run the las
 
 Keep the whole line under 600 bytes: the shim has no room for more.
 
-To watch the kernel log live over USB on Windows:
+To watch the kernel log live over USB on Windows (the first time in a PowerShell opened as administrator):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu-usb.txt
@@ -166,9 +260,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, then raise the loudness step by step towards Android's.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, then both speakers on every boot and the last steps towards Android's loudness.
 2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
-3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, then cheaper checks for changed surfaces, less CPU work for each change of drawing target, and CoreAnimation on Metal.
+3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, then no needless calls into the kernel, less CPU work for each change of drawing target, and CoreAnimation on Metal.
 4. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits

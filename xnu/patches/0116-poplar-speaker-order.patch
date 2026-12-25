@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -2514,8 +2514,9 @@
+ amps_set_up(void)
+ {
+ 	static const struct setting init[] = {
++		/* out of reset first: until then the analog registers (0x31xx) take nothing */
++		{ 0x300b, 0x07, 0x07 }, { 0x3005, 0x02, 0x02 }, { 0x3005, 0x01, 0x01 }, { 0x3009, 0x10, 0x10 },
+ 		{ A_GAIN, 0xff, AMP_GAIN }, { A_ENABLE, 0xff, AMP_OFF },
+-		{ 0x300b, 0x07, 0x07 }, { 0x3005, 0x02, 0x02 }, { 0x3005, 0x01, 0x01 }, { 0x3009, 0x10, 0x10 },
+ 		{ A_OVERCURRENT, 0x02, 0x02 }, { A_MISC1, 0xc0, 0x80 }, { A_MISC1, 0x06, 0x06 }, { 0x3124, 0xff, 0x00 },
+ 		{ 0x3125, 0xf0, 0x40 }, { 0x3125, 0x0e, 0x0e }, { 0x3133, 0x03, 0x03 }, { 0x3137, 0xff, 0x14 },
+ 		{ 0x3135, 0x80, 0x80 }, { 0x3135, 0x03, 0x00 }, { 0x3131, 0x0c, 0x04 }, { 0x3131, 0x03, 0x00 },
+@@ -2543,6 +2544,13 @@
+ 		bool takes = enable == AMP_OFF;
+ 		printf("SWEET ADSP: [SPK4] amplifier %u: device %u, chip %#x %#x %#x %#x, %s (%#x)\n", n, device, id[0], id[1], id[2], id[3],
+ 		    takes ? "TAKES ITS SETTINGS" : "DOES NOT TAKE ITS SETTINGS", enable);
++		for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]) && !takes; i++) {
++			uint8_t now = 0;
++			if (amp_get(device, init[i].reg, &now) && (now & init[i].mask) != init[i].value) {
++				printf("SWEET ADSP: [10C.14] amplifier %u: %#x is %#x, not %#x of %#x\n", n, init[i].reg, now, init[i].value,
++				    init[i].mask);
++			}
++		}
+ 		if (!takes) {
+ 			return false;
+ 		}

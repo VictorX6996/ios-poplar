@@ -5400,6 +5400,76 @@ rw_clip_lines(HakiosMetalWork *work, const char *label, unsigned clip)
 	    outside, low, high, first);
 }
 
+/*
+ * Stage 10C.13: YouTube's Subscribe button has a thin square outline though the mask of its round clip is
+ * right at every point looked at above, none of which is on the edge. So: every draw into a target of that
+ * button's size (that of the first wide clip), and the outermost two rows and columns of what it left in
+ * each colour attachment. Two digits a pixel, alpha and then green, 24 pixels from corner to corner.
+ */
+static void
+rw_outline(HakiosMetalWork *work, struct rwa_texture *const *color, const char *label)
+{
+	enum { SAMPLES = 24, DRAWS = 48 };
+	static int webkit = -1;
+	static unsigned wide, high, draws;
+
+	if (webkit < 0) {
+		webkit = !strcmp(getprogname(), "com.apple.WebKit.GPU");
+	}
+	if (!webkit || draws >= DRAWS || mesa.texture_read == NULL || work->colorCount < 1 || color[0] == NULL) {
+		return;
+	}
+	const unsigned w = (unsigned)[work->color[0] width], h = (unsigned)[work->color[0] height];
+
+	if (wide == 0 && strstr(label, "S1LlnX") != NULL && w >= 160 && w <= 256 && h >= 48 && h <= 128) {
+		wide = w, high = h;
+	}
+	if (wide == 0 || w != wide || h != high) {
+		return;
+	}
+	draws++;
+	rw_print("[10C.13] outline %u draw %s prim=%u n=%u scissor=%d:%u,%u,%u,%u clears=%x\n", draws, label,
+	    work->primitive, work->vertexCount, work->hasScissor, work->scissor[0], work->scissor[1], work->scissor[2],
+	    work->scissor[3], work->clearMask);
+	for (unsigned k = 0; k < 2 && k < work->colorCount; k++) {
+		const unsigned origin[3] = { 0 }, whole[3] = { w, h, 1 };
+		const unsigned lines[8] = { 0, 1, h - 2, h - 1, 0, 1, w - 2, w - 1 };
+		char said[8 * (2 * SAMPLES + 1) + 1], error[128] = "", *at = said;
+
+		if (color[k] == NULL || [work->color[k] pixelFormat] != MTLPixelFormatBGRA8Unorm ||
+		    [work->color[k] width] != w || [work->color[k] height] != h) {
+			rw_print("[10C.13] outline %u colour %u not read: format %lu\n", draws, k,
+			    (unsigned long)[work->color[k] pixelFormat]);
+			continue;
+		}
+		uint8_t *pixels = malloc((size_t)w * h * 4);
+
+		if (pixels == NULL) {
+			return;
+		}
+		if (MESA(texture_read, color[k], 0, 0, origin, whole, pixels, (size_t)w * 4, error, sizeof(error)) != 0) {
+			rw_print("[10C.13] outline %u colour %u unreadable: %s\n", draws, k, error);
+			free(pixels);
+			continue;
+		}
+		for (unsigned l = 0; l < 8; l++) {
+			for (unsigned i = 0; i < SAMPLES; i++) {
+				size_t x = l < 4 ? i * (w - 1) / (SAMPLES - 1) : lines[l];
+				size_t y = l < 4 ? lines[l] : i * (h - 1) / (SAMPLES - 1);
+				const uint8_t *pixel = pixels + (y * w + x) * 4;
+
+				*at++ = "0123456789abcdef"[pixel[3] >> 4];
+				*at++ = "0123456789abcdef"[pixel[1] >> 4];
+			}
+			*at++ = l < 7 ? '/' : '\0';
+		}
+		free(pixels);
+		said[4 * (2 * SAMPLES + 1) - 1] = '\0';
+		rw_print("[10C.13] outline %u colour %u rows %s\n", draws, k, said);
+		rw_print("[10C.13] outline %u colour %u columns %s\n", draws, k, said + 4 * (2 * SAMPLES + 1));
+	}
+}
+
 /* before each draw: the number of the clip whose mask is to be looked at once the draw is made, or 0 */
 static unsigned
 rw_clip_before(HakiosMetalWork *work, struct rwa_texture *const *color, const char *label)
@@ -6317,6 +6387,7 @@ rw_bisect_skipped_group(void)
 	if (clip) {
 		rw_clip_mask(work, color, clip, "after");
 	}
+	rw_outline(work, color, label);
 	if (sync && mesa.finish != NULL && MESA(finish, [[_queue device] mesaDevice], why, size) != 0) {
 		rw_print("sync: the draw did not finish: %s\n", why);
 	}

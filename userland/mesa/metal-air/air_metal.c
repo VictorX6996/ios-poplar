@@ -1250,6 +1250,36 @@ widen_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * Whether a fragment shader looks at the pixels beside its own: a derivative, or a sample that picks
+ * its own level of detail. nir_shader_gather_info says so elsewhere and does not run here, and ir3
+ * takes its need_pixlod (PIXLODENABLE) from nothing else: without it the pixels outside a triangle are
+ * not there to compare with, and every edge two triangles share showed as a line (YouTube's
+ * Subscribe button, whose corners are as wide as fwidth says).
+ */
+static void
+say_quads(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
+                  nir->info.fs.needs_coarse_quad_helper_invocations = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (!nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
+                  continue;
+               nir->info.fs.needs_coarse_quad_helper_invocations = true;
+               if (intr->intrinsic != nir_intrinsic_ddx && intr->intrinsic != nir_intrinsic_ddy &&
+                   intr->intrinsic != nir_intrinsic_ddx_coarse && intr->intrinsic != nir_intrinsic_ddy_coarse)
+                  nir->info.fs.needs_full_quad_helper_invocations = true;
+            }
+         }
+      }
+   }
+}
+
 /* An A5xx image store has no component order (A5XX_SSBO_1 holds a format and a size): a BGRA
  * texture gets its bytes as R, G, B, A. `data`: the images bound to one, whose stores hand over
  * red and blue the other way round. Loads go through the texture unit, which knows the order. */
@@ -1404,6 +1434,8 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       }
       screen->finalize_nir(screen, nir, true);
    }
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      say_quads(nir);
 }
 
 /* -- function constants: rwa_constants_register ------------------------------------------- */

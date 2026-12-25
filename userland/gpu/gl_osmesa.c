@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+
 #include "poplar_gl.h"
 
 #define OSMESA_RGBA                     0x1908
@@ -74,6 +78,33 @@ const char *
 poplar_gl_library(void)
 {
 	return "Mesa freedreno (OSMesa)";
+}
+
+int
+poplar_gl_surface_written(uint32_t surface, uint32_t stamp[2])
+{
+	static dispatch_once_t once;
+	static io_connect_t gpu;
+	struct { uint32_t surface, written, drawn, known; } ask = { .surface = surface };  /* struct poplar_written */
+	size_t size = sizeof(ask);
+
+	dispatch_once(&once, ^{
+		io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("PoplarGPU"));
+
+		if (service != 0) {
+			if (IOServiceOpen(service, mach_task_self(), 0, &gpu) != 0) {
+				gpu = 0;
+			}
+			IOObjectRelease(service);
+		}
+	});
+	if (gpu == 0 || IOConnectCallStructMethod(gpu, 0x7d, &ask, sizeof(ask), &ask, &size) != 0 ||
+	    size != sizeof(ask) || ask.known == 0) {
+		return 0;
+	}
+	stamp[0] = ask.written;
+	stamp[1] = ask.drawn;
+	return 1;
 }
 
 int

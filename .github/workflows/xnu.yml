@@ -271,6 +271,9 @@ jobs:
           grep -q 'SWEET CLOCK: STAGE10B.8' xnu/bsd/dev/sweet_ufs.c
           grep -q 'sweet_spmi_rtc_seconds' xnu/bsd/dev/sweet_spmi.c
           grep -q ' locationd dasd' xnu/bsd/kern/kern_exec.c
+          grep -q 'sweet_pmap_written' xnu/osfmk/arm/pmap/pmap.c
+          grep -q 'writes are noticed by page' xnu/iokit/Kernel/arm/SweetSurface.cpp
+          grep -q 'kPoplarWritten' xnu/iokit/Kernel/arm/PoplarGPU.cpp
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'AegirPoster.appex' xnu/bsd/kern/sweet_stage.c
           grep -q 'poplar_virtual_audio' xnu/bsd/kern/sweet_stage.c

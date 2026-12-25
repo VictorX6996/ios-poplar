@@ -260,6 +260,9 @@ struct image {
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
 	uint64_t sum;                   /* ... and what it added up to */
 	unsigned quiet;                 /* ... how many sums in a row came out the same */
+	uint32_t stamp[2];              /* ... and the kernel's numbers from before that sum (poplar_gl_surface_written()) */
+	bool stamped, unsure;           /* ... which there are; ... which have been wrong once */
+	unsigned trusted;               /* ... looks in a row that were spared because of them */
 	bool sub_ok;                    /* ... refilled with glTexSubImage2D (until that fails) */
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
@@ -409,6 +412,8 @@ static struct {
 	GLuint target, program;
 	uint64_t looked_us, looked_bytes, filled_us;
 	unsigned looks, changed;
+	unsigned spared, untold, missed;        /* looks the kernel's word was enough for; it had none; it was wrong */
+	uint64_t asked_us;
 } cost;
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
@@ -1157,13 +1162,17 @@ cost_say(const struct eagl *e)
 	say("poplar-gl: [10C.19] to frame %u: %llu us before the draws in here; surfaces looked at %u times, %llu KB in %llu us, %u had "
 	    "changed; filling textures %llu us\n", e->frames, cost.around, cost.looks, cost.looked_bytes / 1024, cost.looked_us,
 	    cost.changed, cost.filled_us);
+	say("poplar-gl: [10C.22] to frame %u: %u looks spared as not written to, %u of the others not known to the kernel, %u changes "
+	    "missed; asked for %llu us; %llu ms after boot\n", e->frames, cost.spared, cost.untold, cost.missed, cost.asked_us,
+	    now_us() / 1000);
 	memset(cost.us, 0, sizeof(cost.us));
 	memset(cost.sampled, 0, sizeof(cost.sampled));
 	memset(cost.processor, 0, sizeof(cost.processor));
 	memset(cost.draws, 0, sizeof(cost.draws));
 	memset(cost.slow, 0, sizeof(cost.slow));
 	cost.around = cost.looked_us = cost.looked_bytes = cost.filled_us = 0;
-	cost.looks = cost.changed = 0;
+	cost.looks = cost.changed = cost.spared = cost.untold = cost.missed = 0;
+	cost.asked_us = 0;
 }
 
 /*
@@ -1191,19 +1200,26 @@ added_up(const uint8_t *base, size_t size)
 			sum[i + 4] += sum[i];
 		}
 	}
-	for (size_t i = 0; i < sizeof(sum) || at + 8 <= size;) {
+	for (size_t i = 0; i < sizeof(sum) || at < size;) {
 		if (i < sizeof(sum)) {
 			memcpy(&word, (const uint8_t *)sum + i, 8);
 			i += 8;
 		} else {
-			memcpy(&word, base + at, 8);
-			at += 8;
+			/* (the last pixel of a picture may be only half of these 8) */
+			size_t left = size - at < 8 ? size - at : 8;
+
+			word = 0;
+			memcpy(&word, base + at, left);
+			at += left;
 		}
 		all = (all ^ word) * 0x9e3779b97f4a7c15ull;
 		all ^= all >> 29;
 	}
 	return all;
 }
+
+/* Stage 10C.22: an unwritten memory needs no adding up; every so often it is done all the same, to check that. */
+#define TRUSTED_LOOKS   120
 
 static bool
 surface_changed(struct eagl *e, struct image *image)
@@ -1213,6 +1229,8 @@ surface_changed(struct eagl *e, struct image *image)
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
 	uint64_t sum;
+	uint32_t stamp[2], after[2];
+	bool stamped = false, same = false;
 
 	if (IOSurfaceGetPlaneCount(surface) > 0) {
 		trace_plane(e, image, false);
@@ -1231,6 +1249,25 @@ surface_changed(struct eagl *e, struct image *image)
 	}
 	image->looked = e->frames + 1;
 	uint64_t began = now_us();
+	if (!image->unsure) {
+		/* (asked before the memory is read: what is written meanwhile shows the next time) */
+		stamped = poplar_gl_surface_written(IOSurfaceGetID(surface), stamp);
+		same = stamped && image->stamped && memcmp(stamp, image->stamp, sizeof(stamp)) == 0;
+		cost.asked_us += now_us() - began;
+		cost.untold += !stamped;
+		if (same && image->trusted < TRUSTED_LOOKS) {
+			image->trusted++;
+			image->quiet++;
+			cost.spared++;
+			return false;
+		}
+		began = now_us();
+	}
+	image->trusted = 0;
+	image->stamped = stamped;
+	if (stamped) {
+		memcpy(image->stamp, stamp, sizeof(stamp));
+	}
 	sum = added_up(base, size);
 	cost.looked_us += now_us() - began;
 	cost.looked_bytes += size;
@@ -1240,6 +1277,12 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	cost.changed++;
+	if (same && poplar_gl_surface_written(IOSurfaceGetID(surface), after) && memcmp(stamp, after, sizeof(stamp)) == 0) {
+		image->unsure = true;
+		cost.missed++;
+		say("poplar-gl: [10C.22] surface %u (%d x %d%s) changed and the kernel did not see it\n", IOSurfaceGetID(surface),
+		    image->width, image->height, image->wrapped ? ", wrapped" : "");
+	}
 	image->sum = sum;
 	image->quiet = 0;
 	return true;

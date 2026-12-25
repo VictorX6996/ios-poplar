@@ -1592,6 +1592,58 @@ dasd_fixes(void)
 	}
 }
 
+/*
+ * vmd (Visual Voicemail) asks CommCenter for the lines in use. This root has no
+ * CommCenter, so the answer is always nil and is never kept. -contexts tells its
+ * listeners "changed" after every such question, each listener asks -contexts
+ * again, and this goes round without end: over half a core. Nothing that was
+ * asked and not answered has changed, so the listeners are not told of it.
+ */
+static id (*original_fetch_contexts)(id, SEL);
+static void (*original_tell_listeners)(id, SEL, SEL);
+static __thread bool vmd_unanswered;
+
+static id
+vmd_fetch_contexts(id self, SEL sel)
+{
+	id contexts = original_fetch_contexts(self, sel);
+
+	vmd_unanswered = contexts == nil;
+	return contexts;
+}
+
+static void
+vmd_tell_listeners(id self, SEL sel, SEL what)
+{
+	static int told;
+	bool unanswered = vmd_unanswered;
+
+	vmd_unanswered = false;
+	if (unanswered && what == sel_registerName("activeSubscriptionsDidChange")) {
+		if (!told) {
+			told = 1;
+			console_say("poplar-inject: [10C.9] vmd has no lines, listeners not told\n");
+		}
+		return;
+	}
+	original_tell_listeners(self, sel, what);
+}
+
+static void
+vmd_fixes(void)
+{
+	Method fetch = checked_method("VMTelephonyClient", "fetchContexts", "@16@0:8");
+	Method tell = checked_method("VMTelephonyClient", "performSelectorOnDelegates:", "v24@0:8:16");
+
+	if (fetch != NULL && tell != NULL) {
+		original_fetch_contexts = (id (*)(id, SEL))method_getImplementation(fetch);
+		original_tell_listeners = (void (*)(id, SEL, SEL))method_getImplementation(tell);
+		method_setImplementation(tell, (IMP)vmd_tell_listeners);
+		method_setImplementation(fetch, (IMP)vmd_fetch_contexts);
+		console_say("poplar-inject: [10C.9] vmd question loop check armed\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1615,6 +1667,10 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "dasd") == 0) {
 		dasd_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "vmd") == 0) {
+		vmd_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "PosterBoard") == 0) {

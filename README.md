@@ -4,7 +4,7 @@
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with picture faults and without sound.
+As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, without sound.
 
 > **Experimental bring-up, not a usable phone OS.** Installing it **erases everything in `userdata`**, Android's apps and files included. Apple's security model is mostly switched off, so don't put personal accounts or data on it. The kernel is started from RAM with `fastboot boot`; nothing is written to the boot partitions. Back up your phone first: the `TA`, `persist` and modem partitions are unique to each unit.
 
@@ -32,8 +32,6 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 
 - **No sound.** The audio DSP runs, but the path to the codec and the speaker amplifiers isn't written.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
-- **Boxes instead of some text and icons**, mostly in Settings and in YouTube's controls. A fix is in the tree but not yet confirmed on the phone.
-- **Video flickers green** in YouTube.
 - **Speed**: swiping runs at roughly 30 to 45 frames a second, and Maps is slower than that.
 - **Only 4 of 8 cores.**
 - **Security is off**: permissive code signing and sandbox, no data protection.
@@ -156,7 +154,7 @@ The phone goes back to its normal boot image at the next restart, so run the las
 | `metal=1`, `metal_webgl=1`, `metal_align=1` | Metal device, its use by WebKit, and the surface alignment the GPU needs |
 | `poplar_inject=LIB,NAMES` | Processes that load our fixes |
 | `sweetfb_noconsole=1` | Stop drawing kernel text once iOS shows its first frame |
-| `adsp=1` | Start the audio DSP (off by default, makes no sound) |
+| `adsp=1`, `adsp=2` | Start the audio DSP; with 2, also send it three seconds of silence as a test. Off by default, neither makes a sound |
 
 Keep the whole line under 600 bytes: the shim has no room for more.
 
@@ -169,9 +167,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 ## Roadmap
 
 1. **Speaker**: ~~start the audio DSP~~, stream silence, reach the codec, a quiet test tone, then a CoreAudio device with a limiter.
-2. **Boxes and green frames**: confirm the texture fix on the phone.
-3. **Speed**: faster Maps and home screen, then CoreAnimation on Metal.
-4. **All eight cores**: an XNU with 4K pages, as an experiment.
+2. **Speed**: less work in the background daemons, no scaling on the CPU, then CoreAnimation on Metal.
+3. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits
 

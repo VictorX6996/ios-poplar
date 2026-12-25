@@ -1,0 +1,722 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -1,19 +1,25 @@
+ /*
+- * The audio DSP (LPASS, "adsp"), started and spoken to: step 1 of the speaker. Silent.
++ * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 and 2 of the speaker. Silent.
+  *
+- * boot-arg adsp=1 asks for it; without that nothing here is touched. A thread waits adsp_delay
+- * seconds (default 40), then:
++ * boot-arg adsp=1 asks for step 1, adsp=2 for both; without that nothing here is touched. A
++ * thread waits adsp_delay seconds (default 40), then:
+  *   1  finds our shared-memory partition with the DSP and checks the image in the modem partition
+  *   2  makes our items there: SMP2P (429), GLINK's descriptor (478) and our queue (479)
+  *   3  has TrustZone take the image's header and its place, and copies the image there
+  *   4  has TrustZone check the image and start the DSP, and waits for its "up"
+  *   5  takes up GLINK and answers the channels IPCRTR and apr_audio_svc
+  *   6  asks the DSP's core service whether the audio services are up, and for their versions
++ * and for step 2, three seconds of silence sent through the DSP, all of it taken down afterwards:
++ *   7  shows the DSP our samples (all zero, read-only) through a context of its SMMU
++ *   8  starts a port, routes a stream to it and counts the periods the DSP gives back: first a port
++ *      with a clock of the DSP's own (MI2S, whose pins stay as they are), which shows whether all
++ *      before the port works, then SLIMbus's as on Android, whose codec nobody has woken yet
+  * The DSP then stays up and the thread goes on listening. One that does not come up is shut down.
+  *
+- * Sources: Sony's kernel (subsys-pil-tz.c, smp2p.c, glink_smem_native_xprt.c, apr*.c), the phone's
+- * device tree (qcom,lpass@17300000), and HakiOS's drivers/board/adsp.c for the order of things.
+- * The clocks, SLIMbus and the codec are the DSP's or a later step's: no LPASS register is read here.
++ * Sources: Sony's kernel (subsys-pil-tz.c, smp2p.c, glink_smem_native_xprt.c, apr*.c,
++ * arm-smmu.c, msm_audio_ion.c, q6afe.c, q6adm.c, q6asm.c), the phone's device tree
++ * (qcom,lpass@17300000, arm,smmu-lpass_q6@5100000), and HakiOS's drivers/board/adsp.c and sound.c
++ * for the order of things. The codec is a later step's.
+  */
+ #ifndef ADSP_TEST
+ #include <sys/param.h>
+@@ -130,15 +136,21 @@
+ 	a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
+ }
+ 
++/* What others are to read is written out of our caches; where it is. */
++static uint64_t
++to_memory(void *data, uint32_t size)
++{
++	for (uint32_t i = 0; i < size; i += 64) {
++		__asm__ volatile ("dc cvac, %0" :: "r"((uint8_t *)data + i) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return ((uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)data) << PAGE_SHIFT) | ((uintptr_t)data & PAGE_MASK);
++}
++
+ static uint32_t
+ header_to_memory(uint8_t *header, uint32_t size)
+ {
+-	for (uint32_t i = 0; i < size; i += 64) {
+-		__asm__ volatile ("dc cvac, %0" :: "r"(header + i) : "memory");
+-	}
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	uint64_t pa = ((uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)header) << PAGE_SHIFT) |
+-	    ((uintptr_t)header & PAGE_MASK);
++	uint64_t pa = to_memory(header, size);
+ 	return (pa >> 32) == 0 ? (uint32_t)pa : 0;
+ }
+ #endif
+@@ -861,7 +873,7 @@
+ static bool
+ channel_send(struct channel *c, const void *data, uint32_t size)
+ {
+-	uint8_t frame[8 + 128];
++	uint8_t frame[8 + 256];
+ 	uint32_t words[2] = { size, 0 };
+ 
+ 	if (size > sizeof(frame) - 8) {
+@@ -930,6 +942,10 @@
+ /* ---- APR: the audio services' own protocol ---- */
+ 
+ #define APR_CORE                3u
++#define APR_AFE                 4u
++#define APR_ASM                 7u
++#define APR_ADM                 8u
++#define APR_RESULT              0x000110e8u     /* the plain answer: which command, and its status */
+ #define AVCS_GET_VERSIONS       0x00012905u
+ #define AVCS_GET_STATE          0x0001290cu
+ #define AVCS_GET_STATE_ANSWER   0x0001290du
+@@ -939,6 +955,8 @@
+ 	uint32_t opcode, size, words[64];
+ 	bool there;
+ } answer;
++
++static bool stream_event(uint32_t opcode, uint32_t token, const uint8_t *data, uint32_t size);
+ 
+ static void
+ apr_packet(const uint8_t *data, uint32_t size)
+@@ -958,8 +976,11 @@
+ 		printf("SWEET ADSP: APR packet makes no sense (%#x, %u of %u bytes)\n", kind, length, size);
+ 		return;
+ 	}
++	if (data[4] == APR_ASM && stream_event(opcode, token, data + head, length - head)) {
++		return;
++	}
+ 	memcpy(first, data + head, MIN(length - head, sizeof(first)));
+-	if (glink_lines++ < 60) {
++	if (glink_lines++ < 120) {
+ 		printf("SWEET ADSP: APR from service %u: %#x, token %u, %u bytes: %#x %#x\n", data[4], opcode, token, length - head,
+ 		    first[0], first[1]);
+ 	}
+@@ -972,23 +993,43 @@
+ 	}
+ }
+ 
+-static bool
+-apr_ask(uint32_t service, uint32_t opcode, uint32_t ms)
++/* A command (2) with a header of 5 words; from the processor (domain 5) to the DSP (4). */
++static bool
++apr_send(uint32_t service, uint32_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t size)
++{
++	uint32_t packet[5 + 32] = { 2u << 8 | 5u << 4 | (20 + size) << 16, service | 5u << 8 | port << 16,
++		                    service | 4u << 8 | port << 16, token, opcode };
++
++	if (size > sizeof(packet) - 20) {
++		return false;
++	}
++	if (size != 0) {
++		memcpy(packet + 5, payload, size);
++	}
++	return channel_send(&channels[APR], packet, 20 + size);
++}
++
++static bool
++apr_command(uint32_t service, uint32_t port, uint32_t opcode, const void *payload, uint32_t size, uint32_t ms)
+ {
+ 	static uint32_t token;
+-	/* a command (2) with a header of 5 words; from the processor (domain 5) to the DSP (4) */
+-	uint32_t packet[5] = { 2u << 8 | 5u << 4 | 20u << 16, service | 5u << 8, service | 4u << 8, ++token, opcode };
+ 
+ 	answer.there = false;
+-	answer.token = token;
+-	if (channel_send(&channels[APR], packet, sizeof(packet))) {
+-		for (uint32_t waited = 0; waited < ms && !answer.there; waited++) {
++	answer.token = ++token;
++	if (apr_send(service, port, token, opcode, payload, size)) {
++		for (uint32_t waited = 0; waited < ms && !answer.there && !(adsp.state & DSP_FATAL); waited++) {
+ 			listen();
+ 			sleep_ms(1);
+ 		}
+ 	}
+ 	answer.token = 0;
+ 	return answer.there;
++}
++
++static bool
++apr_ask(uint32_t service, uint32_t opcode, uint32_t ms)
++{
++	return apr_command(service, 0, opcode, NULL, 0, ms);
+ }
+ 
+ static bool
+@@ -1019,6 +1060,506 @@
+ 	return state == 1;
+ }
+ 
++/* ---- step 2: how the DSP sees our samples ---- */
++
++#define GCC_LPASS_PA            0x0017d000u
++#define LPASS_SMMU_CLOCK        0x14u           /* hlos1_vote_lpass_adsp_smmu_clk */
++#define LPASS_SMMU_POWER        0x34u           /* gdsc_hlos1_vote_lpass_adsp */
++#define GATE_PA                 0x05100000u     /* arm,smmu-lpass_q6 */
++#define GATE_SIZE               0x40000u
++#define GATE_CONTEXT(n)         (GATE_SIZE / 2 + 0x1000u * (n))
++#define SOUND_STREAM            1u              /* qcom,msm-audio-ion: iommus = <&lpass_q6_smmu 1> */
++#define SOUND_ADDRESS           0x10000000u     /* MSM_AUDIO_ION_VA_START */
++#define PERIODS                 8u
++#define PERIOD_BYTES            3840u           /* 20 ms of 2 channels of 16 bits at 48 kHz, each at a page of its own */
++#define SAMPLES_SIZE            (PERIODS * 4096u)
++
++static uint8_t samples[SAMPLES_SIZE] __attribute__((aligned(4096)));   /* zero, and nobody writes it: silence */
++static uint64_t gate_table[3][512] __attribute__((aligned(4096)));
++
++static struct {
++	vm_offset_t gcc, base;
++	uint32_t old_power, old_clock;
++	uint32_t match, context;
++	uint32_t old_control, old_smr, old_s2cr, old_sctlr;
++	bool powered, on;
++	uint64_t address;                       /* of the samples, as the DSP is to be told */
++} gate;
++
++/* The device tree's attach-impl-defs for this SMMU. */
++static const struct { uint16_t at; uint32_t value; } gate_defaults[] = {
++	{ 0x6000, 0x3270 }, { 0x6060, 0x1055 }, { 0x6070, 0xe0 }, { 0x6074, 0xe0 }, { 0x6078, 0xe0 }, { 0x607c, 0xe0 },
++	{ 0x60f0, 0xc0 }, { 0x60f4, 0xc8 }, { 0x60f8, 0xd0 }, { 0x60fc, 0xd8 }, { 0x6170, 0x0 }, { 0x6174, 0x30 },
++	{ 0x6178, 0x60 }, { 0x617c, 0x90 }, { 0x6270, 0x0 }, { 0x6274, 0x2 }, { 0x6278, 0x4 }, { 0x627c, 0x6 },
++	{ 0x62f0, 0x8 }, { 0x62f4, 0xe }, { 0x62f8, 0x14 }, { 0x62fc, 0x1a }, { 0x6370, 0x20 }, { 0x6374, 0x40 },
++	{ 0x6378, 0x60 }, { 0x637c, 0x80 }, { 0x67a0, 0x0 }, { 0x67a4, 0x0 }, { 0x67a8, 0x20 }, { 0x67b0, 0x0 },
++	{ 0x67b4, 0x8 }, { 0x67b8, 0xc8 }, { 0x67d0, 0x4 }, { 0x67dc, 0x8 }, { 0x67e0, 0x8 }, { 0x6800, 0x6 },
++	{ 0x6900, 0x3ff }, { 0x6924, 0x202 }, { 0x6928, 0x10a00 }, { 0x6930, 0x500 }, { 0x6b64, 0x121151 },
++	{ 0x6b68, 0x8a840080 }, { 0x6c00, 0x0 }, { 0x6c04, 0x0 }, { 0x6c08, 0x0 }, { 0x6c0c, 0x0 }, { 0x6c10, 0x1 },
++	{ 0x6c14, 0x1 }, { 0x6c18, 0x1 }, { 0x6c1c, 0x1 }, { 0x6c20, 0x2 }, { 0x6c24, 0x2 }, { 0x6c28, 0x2 }, { 0x6c2c, 0x2 },
++	{ 0x6c30, 0x3 }, { 0x6c34, 0x3 }, { 0x6c38, 0x3 }, { 0x6c3c, 0x3 },
++};
++
++static bool
++wait_bits(vm_offset_t base, uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
++{
++	for (; (rd32(base, at) & mask) != want; ms--) {
++		if (ms == 0) {
++			return false;
++		}
++		sleep_ms(1);
++	}
++	return true;
++}
++
++/* Our own votes for the SMMU's power and clock: without them its registers must not be read. */
++static bool
++gate_power(void)
++{
++	gate.gcc = ml_io_map_unmappable(GCC_LPASS_PA, 0x1000, MAP_DEVICE);
++	if (gate.gcc == 0) {
++		return false;
++	}
++	gate.old_power = rd32(gate.gcc, LPASS_SMMU_POWER);
++	gate.old_clock = rd32(gate.gcc, LPASS_SMMU_CLOCK);
++	printf("SWEET ADSP: the SMMU's power %#x, clock %#x\n", gate.old_power, gate.old_clock);
++	if (gate.old_power & 2) {
++		printf("SWEET ADSP: its power is under hardware control: left alone\n");
++		return false;
++	}
++	gate.powered = true;
++	wr32(gate.gcc, LPASS_SMMU_POWER, gate.old_power & ~1u);
++	if (!wait_bits(gate.gcc, LPASS_SMMU_POWER, 1u << 31, 1u << 31, 20)) {
++		printf("SWEET ADSP: its power does not come on: %#x\n", rd32(gate.gcc, LPASS_SMMU_POWER));
++		return false;
++	}
++	wr32(gate.gcc, LPASS_SMMU_CLOCK, gate.old_clock | 1);
++	if (!wait_bits(gate.gcc, LPASS_SMMU_CLOCK, 0xd0000000u, 0, 20)) {       /* on is 0, or 2 in the upper four bits */
++		printf("SWEET ADSP: its clock does not come on: %#x\n", rd32(gate.gcc, LPASS_SMMU_CLOCK));
++		return false;
++	}
++	return true;
++}
++
++static void
++gate_power_off(void)
++{
++	if (gate.powered) {
++		wr32(gate.gcc, LPASS_SMMU_CLOCK, gate.old_clock);
++		wr32(gate.gcc, LPASS_SMMU_POWER, gate.old_power);
++		gate.powered = false;
++	}
++}
++
++static void
++gate_faults(void)
++{
++	uint32_t context = GATE_CONTEXT(gate.context);
++
++	if (!gate.on) {
++		return;
++	}
++	printf("SWEET ADSP: the SMMU %s: context %u: status %#x, address %#x%08x, syndrome %#x; as a whole: %#x, stream %#x\n",
++	    (rd32(gate.base, context + 0x58) & 0xc00001feu) || rd32(gate.base, 0x48) ? "HAS REFUSED SOMETHING" : "has refused nothing",
++	    gate.context, rd32(gate.base, context + 0x58), rd32(gate.base, context + 0x64), rd32(gate.base, context + 0x60),
++	    rd32(gate.base, context + 0x68), rd32(gate.base, 0x48), rd32(gate.base, 0x54));
++}
++
++static void
++gate_close(void)
++{
++	if (gate.on) {
++		gate_faults();
++		wr32(gate.base, 0x800 + 4 * gate.match, gate.old_smr);
++		wr32(gate.base, 0xc00 + 4 * gate.match, gate.old_s2cr);
++		wr32(gate.base, GATE_CONTEXT(gate.context), gate.old_sctlr);
++		wr32(gate.base, 0, gate.old_control);
++		gate.on = false;
++		printf("SWEET ADSP: the SMMU is given back\n");
++	}
++	gate_power_off();
++}
++
++/* A free match register and a free context; those of others are only read. */
++static bool
++gate_look(bool *passes)
++{
++	uint32_t id0 = rd32(gate.base, 0x20), id1 = rd32(gate.base, 0x24), context;
++	uint32_t matches = id0 & 0xff, contexts = id1 & 0xff, used[8] = { 0 };
++
++	gate.old_control = rd32(gate.base, 0);
++	gate.match = ~0u;
++	printf("SWEET ADSP: SMMU: control %#x, %#x %#x %#x, refused %#x: %u match registers, %u contexts\n", gate.old_control, id0, id1,
++	    rd32(gate.base, 0x28), rd32(gate.base, 0x48), matches, contexts);
++	if (!(id0 & 1u << 27) || (id1 >> 31) || 0x2000u << ((id1 >> 28) & 7) != GATE_SIZE / 2 || contexts > GATE_SIZE / 2 / 0x1000) {
++		printf("SWEET ADSP: ... which is not the SMMU this is written for\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < matches && i < 128; i++) {
++		uint32_t smr = rd32(gate.base, 0x800 + 4 * i), s2cr = rd32(gate.base, 0xc00 + 4 * i);
++		if (!(smr >> 31)) {
++			if (gate.match == ~0u) {
++				gate.match = i;
++				gate.old_smr = smr;
++				gate.old_s2cr = s2cr;
++			}
++			continue;
++		}
++		printf("SWEET ADSP: match %u: stream %#x, mask %#x, %#x\n", i, smr & 0x7fff, smr >> 16 & 0x7fff, s2cr);
++		used[(s2cr & 0xff) / 32] |= 1u << (s2cr & 31);
++		if ((((smr & 0x7fff) ^ SOUND_STREAM) & ~(smr >> 16 & 0x7fff)) == 0) {
++			*passes = (s2cr >> 16 & 3) == 1;
++			if (!*passes) {
++				printf("SWEET ADSP: the sound's stream is somebody's already: left alone\n");
++			}
++			return *passes;
++		}
++	}
++	for (context = id1 >> 16 & 0xff; context < contexts; context++) {       /* the first ones may be stage 2's only */
++		if (!(used[context / 32] & 1u << (context & 31)) && !(rd32(gate.base, GATE_CONTEXT(context)) & 1)) {
++			break;
++		}
++	}
++	if (gate.match == ~0u || context >= contexts) {
++		printf("SWEET ADSP: the SMMU has nothing free\n");
++		return false;
++	}
++	gate.context = context;
++	gate.old_sctlr = rd32(gate.base, GATE_CONTEXT(context));
++	return true;
++}
++
++/* The device tree's values want the SMMU halted meanwhile. */
++static void
++gate_set_defaults(void)
++{
++	wr32(gate.base, 0x6000, rd32(gate.base, 0x6000) | 1u << 2);
++	if (wait_bits(gate.base, 0x6000, 1u << 3, 1u << 3, 30)) {
++		for (unsigned i = 0; i < sizeof(gate_defaults) / sizeof(gate_defaults[0]); i++) {
++			wr32(gate.base, gate_defaults[i].at, gate_defaults[i].value | (gate_defaults[i].at == 0x6000 ? 1u << 2 : 0));
++		}
++	} else {
++		printf("SWEET ADSP: the SMMU does not halt: its defaults stay\n");
++	}
++	wr32(gate.base, 0x6000, rd32(gate.base, 0x6000) & ~(1u << 2));
++}
++
++/* The samples at SOUND_ADDRESS for the DSP's stream, to be read only. */
++static bool
++gate_open(void)
++{
++	uint64_t first = to_memory(samples, SAMPLES_SIZE), table[3];
++	bool passes = false;
++
++	announce("power and clock of the DSP's SMMU, and a look at it");
++	if (!gate_power()) {
++		return false;
++	}
++	gate.base = ml_io_map_unmappable(GATE_PA, GATE_SIZE, MAP_DEVICE);
++	if (gate.base == 0 || !gate_look(&passes)) {
++		return false;
++	}
++	if (passes) {
++		for (uint32_t at = 0; at < SAMPLES_SIZE; at += 4096) {
++			if (to_memory(samples + at, 64) != first + at) {
++				printf("SWEET ADSP: the samples are not one piece of memory\n");
++				return false;
++			}
++		}
++		printf("SWEET ADSP: the sound's stream passes untranslated\n");
++		gate.address = first | (uint64_t)SOUND_STREAM << 32;
++		return (first >> 32) == 0;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		table[i] = to_memory(gate_table[i], 4096);
++	}
++	gate_table[0][SOUND_ADDRESS >> 30] = table[1] | 3;
++	gate_table[1][SOUND_ADDRESS >> 21 & 511] = table[2] | 3;
++	for (uint32_t i = 0; i < SAMPLES_SIZE / 4096; i++) {    /* a page, unprivileged, read-only, shared, used, uncached */
++		gate_table[2][i] = to_memory(samples + 4096 * i, 4096) | 3 | 1u << 6 | 1u << 7 | 2u << 8 | 1u << 10;
++	}
++	(void)to_memory(gate_table, sizeof(gate_table));
++
++	uint32_t context = GATE_CONTEXT(gate.context), smr = 1u << 31 | SOUND_STREAM;
++	printf("SWEET ADSP: match %u and context %u are free (%#x %#x %#x), tables at %#llx\n", gate.match, gate.context, gate.old_smr,
++	    gate.old_s2cr, gate.old_sctlr, table[0]);
++	announce("the DSP's SMMU gets our tables");
++	gate_set_defaults();
++	gate.on = true;
++	wr32(gate.base, 0x48, rd32(gate.base, 0x48));
++	wr32(gate.base, context, 0);
++	wr32(gate.base, 0x1800 + 4 * gate.context, 1);                  /* 64-bit tables */
++	wr32(gate.base, 0x1000 + 4 * gate.context, 0x0001f300);         /* stage 1 */
++	wr32(gate.base, context + 0x10, 0x00038011);                    /* 36 bits of address, 16 of tag */
++	wr32(gate.base, context + 0x30, 25u | 2u << 12 | 1u << 23);     /* 39 bits, pages of 4K, tables read uncached */
++	wr32(gate.base, context + 0x20, (uint32_t)table[0]);
++	wr32(gate.base, context + 0x24, (uint32_t)(table[0] >> 32) | gate.context << 16);
++	wr32(gate.base, context + 0x28, 0);
++	wr32(gate.base, context + 0x2c, 0);
++	wr32(gate.base, context + 0x38, 0x0004ff44);
++	wr32(gate.base, context + 0x3c, 0);
++	wr32(gate.base, context + 0x04, 0x70000000);
++	wr32(gate.base, context + 0x58, 0xc00001feu);
++	wr32(gate.base, context + 0x610, gate.context);
++	wr32(gate.base, context + 0x7f0, 1);
++	if (!wait_bits(gate.base, context + 0x7f4, 1, 0, 100)) {
++		printf("SWEET ADSP: the SMMU does not forget old translations\n");
++		return false;
++	}
++	wr32(gate.base, context, 0x1127);
++	wr32(gate.base, 0xc00 + 4 * gate.match, gate.context);
++	wr32(gate.base, 0x800 + 4 * gate.match, smr);
++	if (gate.old_control & 1) {
++		wr32(gate.base, 0, gate.old_control & ~1u);
++	}
++	bool taken = rd32(gate.base, 0x800 + 4 * gate.match) == smr && (rd32(gate.base, context) & 1) &&
++	    (rd32(gate.base, 0xc00 + 4 * gate.match) & 0x300ff) == gate.context && !(rd32(gate.base, 0) & 1) &&
++	    rd32(gate.base, context + 0x20) == (uint32_t)table[0];
++	printf("SWEET ADSP: [SPK2] the SMMU %s our tables (control %#x, match %#x %#x, context %#x %#x)\n", taken ? "TOOK" : "DID NOT TAKE",
++	    rd32(gate.base, 0), rd32(gate.base, 0x800 + 4 * gate.match), rd32(gate.base, 0xc00 + 4 * gate.match),
++	    rd32(gate.base, context), rd32(gate.base, context + 0x20));
++	gate.address = SOUND_ADDRESS | (uint64_t)SOUND_STREAM << 32;
++	return taken;
++}
++
++/* ---- step 2: a stream of silence ---- */
++
++#define AFE_PORT_START          0x000100e5u
++#define AFE_PORT_STOP           0x000100e6u
++#define AFE_PORT_SET            0x000100efu
++#define AFE_SET                 0x000100f3u
++#define AFE_MODULE_PORT         0x0001020cu
++#define AFE_SLIMBUS_CONFIG      0x00010212u
++#define AFE_I2S_CONFIG          0x0001020du
++#define AFE_MODULE_CLOCK        0x0001028fu
++#define AFE_CLOCK               0x00010290u
++#define ADM_ROUTE               0x00010325u
++#define ADM_OPEN                0x00010326u
++#define ADM_CLOSE               0x00010327u
++#define ADM_OPENED              0x00010329u
++#define ASM_MAP                 0x00010d92u
++#define ASM_MAPPED              0x00010d93u
++#define ASM_UNMAP               0x00010d94u
++#define ASM_FORMAT              0x00010d98u
++#define ASM_WRITTEN             0x00010d99u
++#define ASM_RUN                 0x00010daau
++#define ASM_WRITE               0x00010dabu
++#define ASM_OPEN_WRITE          0x00010db3u
++#define ASM_CLOSE               0x00010bcdu
++#define ASM_UNDERFLOW           0x00010c17u
++#define NO_ADM_PROCESSING       0x00010312u
++#define NO_ASM_PROCESSING       0x00010c68u
++#define PCM_FORMAT              0x00010da5u
++#define SESSION                 1u
++#define STREAM_PORT             (SESSION << 8 | 1u)
++#define WRITE_TOKEN             0x80000000u     /* | the period */
++#define RATE                    48000u
++#define PLAY_MS                 3000u
++#define SLIMBUS_0_RX            0x4000u
++#define PRIMARY_MI2S_RX         0x1000u
++
++static struct {
++	uint32_t returned;                      /* periods the DSP is done with, a bit each */
++	uint32_t done, refused, dry;
++} stream;
++
++static bool
++stream_event(uint32_t opcode, uint32_t token, const uint8_t *data, uint32_t size)
++{
++	uint32_t word[4] = { 0 };
++
++	memcpy(word, data, MIN(size, sizeof(word)));
++	if (opcode == ASM_UNDERFLOW) {
++		stream.dry++;
++		return true;
++	}
++	if (!(token & WRITE_TOKEN) || (opcode != ASM_WRITTEN && opcode != APR_RESULT)) {
++		return false;
++	}
++	uint32_t status = opcode == ASM_WRITTEN ? word[3] : word[1];
++	if (opcode == APR_RESULT && status == 0) {
++		return true;                    /* taken, not yet played */
++	}
++	if (status != 0 && stream.refused++ == 0) {
++		printf("SWEET ADSP: a write failed: %#x %#x %#x %#x\n", word[0], word[1], word[2], word[3]);
++	}
++	stream.done++;
++	stream.returned |= 1u << (token % PERIODS);
++	return true;
++}
++
++/* wanted: the answer that carries something, in answer.words; 0: the plain one. */
++static bool
++command(const char *what, uint32_t service, uint32_t port, uint32_t opcode, const void *payload, uint32_t size, uint32_t wanted)
++{
++	bool there = apr_command(service, port, opcode, payload, size, 3000), good;
++
++	good = there && (wanted != 0 ? answer.opcode == wanted :
++	    answer.opcode == APR_RESULT && answer.words[0] == opcode && answer.words[1] == 0);
++	printf("SWEET ADSP: %s: %s (%#x: %#x %#x)\n", what, good ? "done" : there ? "REFUSED" : "NO ANSWER", there ? answer.opcode : 0,
++	    there ? answer.words[0] : 0, there ? answer.words[1] : 0);
++	return good;
++}
++
++/* A parameter in the packet itself. port 0: for all of AFE. */
++static bool
++afe_set(const char *what, uint32_t port, uint32_t module, uint32_t parameter, const void *data, uint32_t size)
++{
++	uint32_t packet[7 + 8] = { 0 }, whole = 12 + size;
++
++	packet[0] = port != 0 ? port | whole << 16 : whole;     /* then where it is in shared memory: nowhere */
++	packet[4] = module;
++	packet[5] = parameter;
++	packet[6] = size;
++	memcpy(packet + 7, data, size);
++	return command(what, APR_AFE, 0, port != 0 ? AFE_PORT_SET : AFE_SET, packet, 16 + whole, 0);
++}
++
++static bool
++i2s_clock(uint32_t on)
++{
++	/* version, primary MI2S's internal bit clock, Hz, not coupled, on */
++	const uint32_t clock[5] = { 1, 0x100, 2 * 16 * RATE, 1, on };
++
++	return afe_set(on ? "the MI2S clock, on" : "the MI2S clock, off", 0, AFE_MODULE_CLOCK, AFE_CLOCK, clock, sizeof(clock));
++}
++
++static bool
++port_start(uint32_t port)
++{
++	/* version; device 0, 16 bits; plain samples, 2 channels; the codec's channels 144 and 145; rate */
++	const uint32_t slimbus[6] = { 1, 16u << 16, 2u << 16, 145u << 8 | 144u, 0, RATE };
++	/* version; 16 bits, data line 0; stereo, we make the frame clock; rate; plain samples */
++	const uint32_t i2s[5] = { 1, 1u << 16 | 16, 1u << 16 | 1, RATE, 0 };
++
++	return (port == SLIMBUS_0_RX ?
++	       afe_set("the SLIMbus port, set up", port, AFE_MODULE_PORT, AFE_SLIMBUS_CONFIG, slimbus, sizeof(slimbus)) :
++	       i2s_clock(1) && afe_set("the MI2S port, set up", port, AFE_MODULE_PORT, AFE_I2S_CONFIG, i2s, sizeof(i2s))) &&
++	       command("the port, started", APR_AFE, 0, AFE_PORT_START, &port, 4, 0);
++}
++
++static bool
++write_period(uint32_t period, uint32_t handle)
++{
++	uint64_t at = gate.address + 4096 * period;
++	const uint32_t write[8] = { (uint32_t)at, (uint32_t)(at >> 32), handle, PERIOD_BYTES, period };
++
++	return apr_send(APR_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_WRITE, write, sizeof(write));
++}
++
++/* The periods go round for PLAY_MS; true if they come back at the pace of 48 kHz. */
++static bool
++play(uint32_t handle)
++{
++	uint64_t began = now_ms();
++	uint32_t sent = 0, in_time;
++	bool alive = true;
++
++	bzero(&stream, sizeof(stream));
++	stream.returned = (1u << PERIODS) - 1;
++	while (alive && now_ms() - began < PLAY_MS && stream.refused == 0 && !(adsp.state & DSP_FATAL)) {
++		for (uint32_t p = 0; p < PERIODS && alive; p++) {
++			if (stream.returned & 1u << p) {
++				stream.returned &= ~(1u << p);
++				alive = write_period(p, handle);
++				sent += alive;
++			}
++		}
++		if (stream.done == 0 && now_ms() - began > 1000) {
++			break;
++		}
++		listen();
++		sleep_ms(1);
++	}
++	uint32_t took = (uint32_t)(now_ms() - began);
++	in_time = stream.done;
++	for (uint32_t ms = 0; ms < 1000 && stream.done < sent && !(adsp.state & DSP_FATAL); ms++) {
++		listen();
++		sleep_ms(1);
++	}
++	uint32_t due = took / 20;
++	bool good = took >= PLAY_MS && stream.refused == 0 && in_time + due / 10 >= due && in_time <= due + due / 10 + PERIODS;
++	printf("SWEET ADSP: [SPK2] %u periods of 20 ms sent, %u back after %u ms (%u due), %u in the end; %u refused, %u times dry: %s\n",
++	    sent, in_time, took, due, stream.done, stream.refused, stream.dry, good ? "THE PACE IS RIGHT" : "NOT RIGHT");
++	return good;
++}
++
++/* Whatever was started is stopped, in the other order. *clean: all of it did stop. */
++static bool
++silence_to(uint32_t port, uint32_t handle, bool *clean)
++{
++	/* flags 0, playback; the port, no second one; no processing; 2 channels, 16 bits; rate; left and right */
++	const uint32_t open[7] = { 1u << 16, 0xffffu << 16 | port, NO_ADM_PROCESSING, 16u << 16 | 2, RATE, 2u << 8 | 1, 0 };
++	/* flags; to the matrix, 16 bits; no processing; linear samples */
++	const uint32_t write[4] = { 0, 16u << 16, NO_ASM_PROCESSING, PCM_FORMAT };
++	/* bytes that follow; 2 channels, 16 bits; rate; signed; left and right */
++	const uint32_t format[6] = { 20, 16u << 16 | 2, RATE, 1, 2u << 8 | 1, 0 };
++	const uint32_t run[3] = { 0 };
++	uint32_t copp = 0;
++	bool good = false, path = false, opened = false;
++
++	bool started = port_start(port);
++	if (started) {
++		path = command("a path to the port", APR_ADM, port, ADM_OPEN, open, sizeof(open), ADM_OPENED) && answer.words[0] == 0;
++		copp = answer.words[1] & 0xffff;
++	}
++	if (path) {
++		opened = command("a stream", APR_ASM, STREAM_PORT, ASM_OPEN_WRITE, write, sizeof(write), 0);
++	}
++	if (opened) {
++		const uint32_t route[4] = { 0, 1, 1u << 16 | SESSION, copp };
++		good = command("the stream, routed to the path", APR_ADM, 0, ADM_ROUTE, route, sizeof(route), 0) &&
++		    command("its format", APR_ASM, STREAM_PORT, ASM_FORMAT, format, sizeof(format), 0) &&
++		    command("the stream, run", APR_ASM, STREAM_PORT, ASM_RUN, run, sizeof(run), 0) && play(handle);
++		*clean &= command("the stream, closed", APR_ASM, STREAM_PORT, ASM_CLOSE, NULL, 0, 0);
++	}
++	if (path) {
++		*clean &= command("the path, closed", APR_ADM, copp, ADM_CLOSE, NULL, 0, 0);
++	}
++	/* also after a start without an answer: it may still have happened */
++	bool stopped = command("the port, stopped", APR_AFE, 0, AFE_PORT_STOP, &port, 4, 0);
++	*clean &= stopped || !started;
++	if (port == PRIMARY_MI2S_RX) {
++		(void)i2s_clock(0);
++	}
++	return good;
++}
++
++static void
++send_silence(void)
++{
++	bool clean = true, slimbus = false, i2s = false;
++
++	printf("SWEET ADSP: [SPK2] start: silence, for %u ms\n", PLAY_MS);
++	if (gate_open()) {
++		/* pool 3 (pages of 4K), 1 region; no properties; where, how much */
++		const uint32_t map[5] = { 1u << 16 | 3, 0, (uint32_t)gate.address, (uint32_t)(gate.address >> 32), SAMPLES_SIZE };
++
++		announce("the samples, mapped by the DSP");
++		if (command("the samples, mapped", APR_ASM, 0, ASM_MAP, map, sizeof(map), ASM_MAPPED)) {
++			uint32_t handle = answer.words[0];
++			announce("silence to the MI2S port");
++			i2s = silence_to(PRIMARY_MI2S_RX, handle, &clean);
++			gate_faults();
++			if (clean && !(adsp.state & DSP_FATAL)) {
++				announce("silence to the SLIMbus port");
++				slimbus = silence_to(SLIMBUS_0_RX, handle, &clean);
++			}
++			clean &= command("the samples, unmapped", APR_ASM, 0, ASM_UNMAP, &handle, 4, 0);
++		} else {
++			clean = answer.there;
++		}
++	}
++	if (clean) {
++		gate_close();
++	} else {
++		printf("SWEET ADSP: not everything stopped: the SMMU stays as it is\n");
++		gate_faults();
++	}
++	printf("SWEET ADSP: [SPK2] step 2 %s\n", slimbus ? "PASSED, on the SLIMbus port" :
++	    i2s ? "PASSED IN PART: silence runs to the MI2S port, not to SLIMbus" : "FAILED");
++}
++
+ /* ---- the steps ---- */
+ 
+ static bool
+@@ -1057,15 +1598,18 @@
+ 
+ #ifndef ADSP_TEST
+ static void
+-adsp_thread(__unused void *parameter, __unused wait_result_t result)
+-{
+-	uint32_t wait = 40;
++adsp_thread(void *parameter, __unused wait_result_t result)
++{
++	uint32_t wait = 40, wanted = (uint32_t)(uintptr_t)parameter;
+ 
+ 	(void)PE_parse_boot_argn("adsp_delay", &wait, sizeof(wait));
+ 	sleep_ms(MIN(wait, 600) * 1000);
+ 	printf("SWEET ADSP: [SPK1] start\n");
+ 	bool good = bring_up();
+ 	printf("SWEET ADSP: [SPK1] step 1 %s\n", good ? "PASSED" : "FAILED");
++	if (good && wanted == 2) {
++		send_silence();
++	}
+ 	while (adsp.started && !(adsp.state & DSP_FATAL)) {
+ 		listen();
+ 		router_hello();
+@@ -1080,10 +1624,10 @@
+ 	uint32_t wanted = 0;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || wanted != 1) {
++	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || (wanted != 1 && wanted != 2)) {
+ 		return;
+ 	}
+-	if (kernel_thread_start(adsp_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (kernel_thread_start(adsp_thread, (void *)(uintptr_t)wanted, &thread) == KERN_SUCCESS) {
+ 		thread_set_thread_name(thread, "poplar-adsp");
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -29,7 +29,7 @@
+ extern bool sweet_cpu_idle_time(int, uint64_t *);
+ extern uint64_t sweet_task_time(task_t);
+ 
+-#define SWEET_SAMPLE_DEFAULT "locationd,coreduetd,vmd,Maps"
++#define SWEET_SAMPLE_DEFAULT "vmd,launchd,trustd,accessoryupdater,Maps"
+ 
+ static char sweet_sample_names[128];
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5656,7 +5656,7 @@
+ 			}
+ 			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
+ 			/* no room for these in the 599-byte boot line */
+-			strlcat(exec_inject_conf, " locationd dasd", sizeof(exec_inject_conf));
++			strlcat(exec_inject_conf, " locationd dasd vmd", sizeof(exec_inject_conf));
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}

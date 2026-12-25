@@ -253,7 +253,7 @@ struct eagl {
 	unsigned long api;
 	struct image *images;           /* the textures with an IOSurface; it grows, so no pointer into it outlives image_new() */
 	GLuint *image_names;            /* ... and their names alone, which are looked through at every bind */
-	unsigned image_count, image_room;
+	unsigned image_count, image_room, image_most;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -517,6 +517,8 @@ summary(struct eagl *e)
 	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
 	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
 	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	say("poplar-gl: [10C.8] textures with IOSurfaces: %u now, %u at most, room for %u\n", e->image_count, e->image_most,
+	    e->image_room);
 	{
 		/* topaz profile: inside GL calls (Mesa) vs. the rest of the frame (CoreAnimation), cores, top entries */
 		unsigned top[5] = { 0, 0, 0, 0, 0 };
@@ -597,6 +599,9 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 		}
 		e->image_names[e->image_count] = texture;
 		image = &e->images[e->image_count++];
+		if (e->image_count > e->image_most) {
+			e->image_most = e->image_count;
+		}
 	} else {
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);

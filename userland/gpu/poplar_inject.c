@@ -1162,6 +1162,42 @@ mediaserverd_fixes(const char *args)
 	    dict_ok, arr_ok, preproc_ok);
 }
 
+/*
+ * Tweak stage 3: starts the program that installs the package manager and does what it wants done at a start
+ * (userland/tweaks/poplar_jb.c), in a session of its own, as launchd ends what is left of backboardd's.
+ */
+#define POPLAR_JB               "/poplar/bin/poplar-jb"
+#define POPLAR_JB_AFTER         25      /* seconds: the home screen comes first */
+static void *
+jb_thread(void *arg)
+{
+	char *const arguments[] = { (char *)POPLAR_JB, NULL };
+	char *const environment[] = { (char *)"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL };
+	posix_spawnattr_t how;
+	sigset_t none;
+	pid_t pid = 0;
+	int err, status;
+
+	(void)arg;
+	sleep(POPLAR_JB_AFTER);
+	if (access(POPLAR_JB, X_OK) != 0) {
+		return NULL;
+	}
+	sigemptyset(&none);
+	posix_spawnattr_init(&how);
+	posix_spawnattr_setsigmask(&how, &none);
+	posix_spawnattr_setflags(&how, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK);
+	err = posix_spawn(&pid, POPLAR_JB, NULL, &how, arguments, environment);
+	posix_spawnattr_destroy(&how);
+	if (err != 0) {
+		fprintf(stderr, "poplar-tweaks: jb: %s cannot be started: %s\n", POPLAR_JB, strerror(err));
+		return NULL;
+	}
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	return NULL;
+}
+
 static void *
 gltest_thread(void *arg)
 {
@@ -1981,6 +2017,13 @@ poplar_inject_init(void)
 	}
 	poplar_crash_handlers();
 	backboardd_brightness_fixes(args);
+	if (!bootarg_has(args, "notweaks=1")) {
+		pthread_t thread;
+
+		if (pthread_create(&thread, NULL, jb_thread, NULL) == 0) {
+			pthread_detach(thread);
+		}
+	}
 	gpu = wait_for_gpu_service();
 	if (gpu == 0) {
 		fprintf(stderr, "poplar-inject: no PoplarGPU service after 12 s: keeping AppleSoftwareRenderer\n");

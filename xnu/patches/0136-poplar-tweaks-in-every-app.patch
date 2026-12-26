@@ -1,0 +1,12 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5668,7 +5668,7 @@
+ 			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
+ 			/* no room for these in the 599-byte boot line */
+ 			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard"
+-			    "; /poplar/lib/libpoplar-tweaks.dylib Preferences", sizeof(exec_inject_conf));
++			    "; /poplar/lib/libpoplar-tweaks.dylib *app", sizeof(exec_inject_conf));
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}

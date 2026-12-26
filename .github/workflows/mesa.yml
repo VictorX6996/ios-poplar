@@ -62,6 +62,9 @@ jobs:
           restore-keys: |
             ccache-mesa-25.0.7-
 
+      - name: Try the package installer
+        run: bash userland/tweaks/test_jb.sh
+
       - name: Build Stage 9C Mesa freedreno userland
         run: |
           ccache -z || true
@@ -75,6 +78,7 @@ jobs:
           grep -qx 'poplar/lib/libpoplar-tweaks.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/TweakInject/poplar-tweaktest.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libellekit.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/bin/poplar-jb' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libellekit.LICENSE' userland/.dist/tar-list.txt
           strings userland/.dist/libpoplar-gl.dylib | grep -q '10C.29. slow picture'
           strings userland/.dist/libpoplar-gl.dylib | grep -q '10C.28. to frame %u: %u draws kept'

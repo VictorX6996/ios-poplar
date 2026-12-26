@@ -111,6 +111,15 @@ for f in "${OUT}/poplar/lib/libpoplar-tweaks.dylib" "${OUT}/poplar/lib/TweakInje
 	python3 "${USERLAND_DIR}/verify_macho_armv80.py" "$f"
 done
 
+# 4c. Build poplar-jb, which installs the package manager (tools/mk-jb.py makes what it installs)
+"${CLANG}" "${COMMON_FLAGS[@]}" \
+	-lcompression \
+	-o "${OUT}/poplar/bin/poplar-jb" \
+	"${USERLAND_DIR}/tweaks/poplar_jb.c"
+"${STRIP_BIN}" -x "${OUT}/poplar/bin/poplar-jb"
+/usr/bin/codesign -f -s - --entitlements "${USERLAND_DIR}/gpu/gl_test.entitlements" "${OUT}/poplar/bin/poplar-jb"
+python3 "${USERLAND_DIR}/verify_macho_armv80.py" "${OUT}/poplar/bin/poplar-jb"
+
 # 5. Build gl_test
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-framework CoreFoundation \
@@ -193,6 +202,7 @@ cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${STAGE}/poplar/lib/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${STAGE}/poplar/lib/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${STAGE}/poplar/lib/libpoplar-inject.dylib"
 cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
+cp "${OUT}/poplar/bin/poplar-jb" "${STAGE}/poplar/bin/"
 cp "${OUT}/poplar/lib/libpoplar-tweaks.dylib" "${STAGE}/poplar/lib/"
 cp -R "${OUT}/poplar/lib/TweakInject" "${STAGE}/poplar/lib/TweakInject"
 cp "${OUT}/poplar/lib/libellekit.dylib" "${OUT}/poplar/lib/libellekit.LICENSE" "${STAGE}/poplar/lib/"
@@ -205,7 +215,7 @@ cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.dr
 cp "${OUT}/poplar/lib/libpoplar-metal-air.dylib" "${STAGE}/poplar/lib/"
 cp -R "${METAL_BUNDLE}" "${STAGE}/poplar/lib/PoplarMetal.bundle"
 chmod 0755 "${STAGE}/poplar" "${STAGE}/poplar/lib" "${STAGE}/poplar/bin" \
-	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" \
+	"${STAGE}/poplar/lib/"*.dylib "${STAGE}/poplar/bin/gl_test" "${STAGE}/poplar/bin/poplar-jb" \
 	"${STAGE}/poplar/lib/PoplarAudio.driver" \
 	"${STAGE}/poplar/lib/PoplarAudio.driver/PoplarAudio"
 chmod 0644 "${STAGE}/poplar/lib/PoplarAudio.driver/Info.plist"
@@ -224,6 +234,7 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/libellekit.LICENSE \
 	poplar/lib/TweakInject \
 	poplar/bin/gl_test \
+	poplar/bin/poplar-jb \
 	poplar/lib/air \
 	poplar/lib/PoplarAudio.driver \
 	poplar/lib/libpoplar-metal-air.dylib \

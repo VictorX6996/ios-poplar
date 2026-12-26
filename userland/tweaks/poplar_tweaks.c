@@ -1,8 +1,8 @@
 /*
  * libpoplar-tweaks.dylib: opens tweaks in the program it is in (Stage 10C.27).
  *
- * The kernel inserts it into the programs exec_inject_env() (kern_exec.c) names: so far Settings alone. A
- * tweak is NAME.dylib beside NAME.plist, whose Filter says which programs it is for:
+ * The kernel inserts it into the programs exec_inject_env() (kern_exec.c) names: every application, and with
+ * them SpringBoard and Settings (tweak stage 3; Settings alone before). A tweak is NAME.dylib beside NAME.plist, whose Filter says which programs it is for:
  *   Bundles       identifiers: the program's own, or that of a framework it has loaded
  *   Executables   the program's file name
  *   Classes       an Objective-C class it has
@@ -10,7 +10,7 @@
  * of these, is for no program here: a tweak in everything is not wanted while this is new.
  *
  * Safe mode: a start is counted in STARTS before the first tweak is opened, and the count is taken away once
- * the program has run for a few seconds. The start after STARTS_BAD that did not get so far opens no tweak.
+ * the program has run for a few seconds. A program no tweak is for is not counted, and nothing is said of it. The start after STARTS_BAD that did not get so far opens no tweak.
  * "notweaks=1" among the boot-args does the same for every program.
  *
  * Before the first tweak that is for this program ElleKit is opened (Stage 10C.28, /poplar/lib/libellekit.dylib,
@@ -221,6 +221,26 @@ open_hooks(void)
 	}
 }
 
+/* Asked before the first tweak that is for this program: whether it may have any. */
+static bool
+may_open(const char *program)
+{
+	static int answer = -1;
+
+	if (answer < 0) {
+		int bad = starts_count(program);
+
+		dispatch_async_f(dispatch_get_main_queue(), NULL, running);
+		answer = bad < STARTS_BAD;
+		if (answer == 0) {
+			say("SAFE MODE in %s: the last %d starts ended early, so no tweak is opened\n", program, bad);
+		} else if (bad != 0) {
+			say("%d starts of %s before this one ended early\n", bad, program);
+		}
+	}
+	return answer != 0;
+}
+
 /* Opens those of one directory that are for this program, in the order of their names. */
 static int
 open_tweaks(const char *place, const char *program)
@@ -250,7 +270,7 @@ open_tweaks(const char *place, const char *program)
 		char path[1024];
 
 		snprintf(path, sizeof(path), "%s/%s.plist", place, names[i]);
-		if (list_fits(path, program)) {
+		if (list_fits(path, program) && may_open(program)) {
 			open_hooks();
 			snprintf(path, sizeof(path), "%s/%s.dylib", place, names[i]);
 			bool good = dlopen(path, RTLD_NOW | RTLD_LOCAL) != NULL;
@@ -268,23 +288,18 @@ static void
 poplar_tweaks_init(void)
 {
 	const char *program = getprogname();
-	int bad, opened = 0;
+	int opened = 0;
 
 	if (program == NULL || strchr(program, '/') != NULL) {
 		return;
 	}
 	if (turned_off()) {
-		say("notweaks=1: none in %s\n", program);
-		return;
-	}
-	bad = starts_count(program);
-	dispatch_async_f(dispatch_get_main_queue(), NULL, running);
-	if (bad >= STARTS_BAD) {
-		say("SAFE MODE in %s: the last %d starts ended early, so no tweak is opened\n", program, bad);
 		return;
 	}
 	for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
 		opened += open_tweaks(places[i], program);
 	}
-	say("%d opened in %s (%d starts before ended early)\n", opened, program, bad);
+	if (opened != 0) {
+		say("%d opened in %s\n", opened, program);
+	}
 }

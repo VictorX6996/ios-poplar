@@ -72,6 +72,9 @@ jobs:
           grep -qx 'poplar/lib/libpoplar-gl.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libpoplar-inject.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libpoplar-tweaks.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/TweakInject/poplar-tweaktest.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/TweakInject/poplar-tweaktest.plist' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/PoplarAudio' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/Info.plist' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libpoplar-metal-air.dylib' userland/.dist/tar-list.txt
@@ -94,7 +97,7 @@ jobs:
           test "$(grep -c ' t ' userland/.dist/osmesa-raw-syms.txt)" -gt 1000
           grep -q ' t _my_glDrawElements' userland/.dist/gl-raw-syms.txt
           strings userland/.dist/libpoplar-gl.dylib | grep -q '\[10C.22\] to frame'
-          strings userland/.dist/libpoplar-gl.dylib | grep -q '\[10C.26\] scroll bar NOT DRAWN'
+          strings userland/.dist/libpoplar-gl.dylib | grep -q '\[10C.27\] bar: none in frame'
           strings userland/.dist/libOSMesa.8.dylib | grep -q '\[10C.25\] of %u batches'
           rm -f userland/.dist/tar-list.txt
 

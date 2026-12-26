@@ -2101,10 +2101,9 @@ read_matrix(struct eagl *e, GLint location, GLsizei count, GLboolean transpose, 
  * outside the scissor's. 0: nowhere. -1: not known.
  */
 static int
-draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count,
+draw_boxes_by(struct eagl *e, const GLfloat *matrix, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count,
     GLint boxes[READ_BOXES][4])
 {
-	const struct placing *p = &e->placings[e->program % PLACINGS];
 	const uint8_t *points = e->arrays[0].pointer;
 	size_t stride = e->arrays[0].stride != 0 ? (size_t)e->arrays[0].stride : (size_t)e->arrays[0].size * sizeof(GLfloat);
 	GLint view[4] = { 0 }, clip[4] = { 0 }, elements = 0;
@@ -2112,7 +2111,7 @@ draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint 
 	GLsizei each = mode == GL_TRIANGLES && count % 6 == 0 && count <= 6 * READ_BOXES ? 6 : count;
 	int found = 0;
 
-	if (e->program == 0 || p->program != e->program || !p->known || points == NULL || e->array_buffer != 0 ||
+	if (matrix == NULL || points == NULL || e->array_buffer != 0 ||
 	    e->arrays[0].type != GL_FLOAT || e->arrays[0].size < 2 || e->arrays[0].size > 4 || count <= 0 || count > 4096 ||
 	    mode == 0 /* points have a size */) {
 		return -1;
@@ -2136,8 +2135,8 @@ draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint 
 
 			memcpy(at, points + (size_t)vertex * stride, (size_t)e->arrays[0].size * sizeof(GLfloat));
 			for (unsigned row = 0; row < 4; row++) {
-				out[row] = p->matrix[row] * at[0] + p->matrix[4 + row] * at[1] + p->matrix[8 + row] * at[2] +
-				    p->matrix[12 + row] * at[3];
+				out[row] = matrix[row] * at[0] + matrix[4 + row] * at[1] + matrix[8 + row] * at[2] +
+				    matrix[12 + row] * at[3];
 			}
 			if (!(out[3] > 1e-6f)) {
 				return -1;
@@ -2165,6 +2164,16 @@ draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint 
 		found += box[0] < box[2] && box[1] < box[3];
 	}
 	return found;
+}
+
+static int
+draw_boxes(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count,
+    GLint boxes[READ_BOXES][4])
+{
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+
+	return draw_boxes_by(e, e->program != 0 && p->program == e->program && p->known ? p->matrix : NULL, mode, type, indices, first,
+	    count, boxes);
 }
 
 /* What was drawn into a texture since the last flush, for boxes to be added to; `make`: if none yet, begin one. */
@@ -2219,80 +2228,150 @@ touch(struct eagl *e, int count, GLint boxes[][4])
 }
 
 /*
- * Stage 10C.26: the scroll bar, for the log. A narrow box 3 to 6 points from the right edge of the display's
- * picture is the bar; a wide one that reaches as far draws over its place. A picture that draws over it but
- * not the bar, between two that have the bar, shows it gone.
+ * Stage 10C.27: the scroll bar, for the log. A draw that is tall and narrow and ends a little before its
+ * target's right edge is the bar, or a part of it; an icon that slides past the edge is cut by it. What each
+ * picture has of them is said when it is not what the picture before had: where, with what program, picture,
+ * colour and blending. The kernel says at the same times what the finished picture has there (sweet_say_bar()).
  */
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0                     0x84c0
+#endif
+#ifndef GL_BLEND_DST_RGB
+#define GL_BLEND_DST_RGB                0x80c8
+#define GL_BLEND_SRC_RGB                0x80c9
+#endif
+#define BARS            6
+static void *ca_context;
+#define BARS_SAID       700
 struct bar {
-	unsigned frame, bars, over, after, blind;       /* after: drawn over it once it was there */
-	GLint box[4], cover[4];
+	GLint box[4], view[2], size[2], blend[2];
 	GLuint program, texture, target;
+	unsigned function;
+	uint8_t colour[4];
+	bool blended;
 };
-static struct bar bar_now, bar_was[2];
+static struct bar bars[2][BARS];                /* this picture's, and those of the one before */
+static unsigned bar_count[2], bar_more, bar_blind, bars_said;
 
+/* The first vertex' colour, in bytes. */
 static void
-bar_draw(struct eagl *e, int found, GLint boxes[][4])
+bar_colour(const struct eagl *e, unsigned vertex, uint8_t colour[4])
 {
-	const struct image *image = e->colour != 0 ? image_of(e, e->colour) : NULL;
+	const uint8_t *at = e->arrays[1].pointer;
+	size_t size = (size_t)e->arrays[1].size;
 
-	if (image == NULL || !image->target || image->width < 1000 || image->height < image->width) {
+	if (at == NULL || e->array_buffer != 0 || size != 4) {
 		return;
 	}
-	bar_now.blind += found < 0;
-	for (int i = 0; i < found; i++) {
-		const GLint *b = boxes[i];
-		GLint width = (GLint)image->width;
+	if (e->arrays[1].type == GL_UNSIGNED_BYTE) {
+		memcpy(colour, at + (size_t)vertex * (e->arrays[1].stride != 0 ? (size_t)e->arrays[1].stride : 4), 4);
+	} else if (e->arrays[1].type == GL_FLOAT) {
+		GLfloat value[4];
 
-		if (b[2] <= width - 12) {
-			continue;
-		}
-		if (b[0] >= width - 24 && b[3] - b[1] >= 60) {
-			bar_now.bars++;
-			bar_now.after = 0;
-			bar_now.program = e->program;
-			bar_now.texture = e->bound[0];
-			bar_now.target = IOSurfaceGetID(image->surface);
-			memcpy(bar_now.box, b, sizeof(bar_now.box));
-		} else if (b[0] < width - 60) {
-			const GLint *place = bar_now.bars != 0 ? bar_now.box : bar_was[1].bars != 0 ? bar_was[1].box : bar_was[0].box;
-
-			if (b[1] < place[3] && place[1] < b[3]) {
-				bar_now.over++;
-				bar_now.after++;
-				memcpy(bar_now.cover, b, sizeof(bar_now.cover));
-			}
+		memcpy(value, at + (size_t)vertex * (e->arrays[1].stride != 0 ? (size_t)e->arrays[1].stride : 16), 16);
+		for (unsigned i = 0; i < 4; i++) {
+			colour[i] = value[i] >= 1 ? 255 : value[i] > 0 ? (uint8_t)(value[i] * 255) : 0;
 		}
 	}
 }
 
 static void
+bar_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	const GLfloat *matrix = e->program == 0 ? (e->matrix != NULL ? e->matrix : identity) :
+	    p->program == e->program && p->known ? p->matrix : NULL;
+	GLint boxes[READ_BOXES][4], view[4] = { 0 };
+	int found;
+
+	if (bars_said >= BARS_SAID || e->framebuffer == 0) {
+		return;
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	if (view[3] < 600 || view[2] < 300) {
+		return;
+	}
+	found = draw_boxes_by(e, matrix, mode, type, indices, first, count, boxes);
+	bar_blind += found < 0;
+	for (int i = 0; i < found; i++) {
+		const GLint *b = boxes[i];
+		GLint wide = b[2] - b[0], high = b[3] - b[1], right = view[0] + view[2];
+		struct bar *now;
+
+		if (wide > 120 || high < 60 || high < 2 * wide || b[2] < right - 40 || b[2] > right - 4) {
+			continue;
+		}
+		if (bar_count[0] == BARS) {
+			bar_more++;
+			break;
+		}
+		now = &bars[0][bar_count[0]++];
+		bzero(now, sizeof(*now));
+		memcpy(now->box, b, sizeof(now->box));
+		now->view[0] = view[2];
+		now->view[1] = view[3];
+		now->program = e->program;
+		now->texture = e->bound[0];
+		now->target = e->colour;
+		now->function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+		now->blended = glIsEnabled(GL_BLEND);
+		glGetIntegerv(GL_BLEND_SRC_RGB, &now->blend[0]);
+		glGetIntegerv(GL_BLEND_DST_RGB, &now->blend[1]);
+		if (e->bound[0] != 0) {
+			glActiveTexture(GL_TEXTURE0);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &now->size[0]);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &now->size[1]);
+			glActiveTexture(GL_TEXTURE0 + e->unit);
+		}
+		if (type == 0) {
+			bar_colour(e, (unsigned)first, now->colour);
+		} else if (indices != NULL) {
+			bar_colour(e, type == GL_UNSIGNED_SHORT ? *(const uint16_t *)indices : type == GL_UNSIGNED_BYTE ?
+			    *(const uint8_t *)indices : *(const uint32_t *)indices, now->colour);
+		}
+	}
+}
+
+/* Is a bar another than the one before? The surfaces take turns and a bar scrolls: neither makes it another. */
+static bool
+bar_other(const struct bar *a, const struct bar *b)
+{
+	GLint wide = (a->box[2] - a->box[0]) - (b->box[2] - b->box[0]), high = (a->box[3] - a->box[1]) - (b->box[3] - b->box[1]);
+	int alpha = (int)a->colour[3] - (int)b->colour[3];
+
+	return wide != 0 || abs(high) > 12 || abs(alpha) > 40 || memcmp(a->colour, b->colour, 3) != 0 || a->program != b->program ||
+	       a->function != b->function || a->blended != b->blended || memcmp(a->blend, b->blend, sizeof(a->blend)) != 0 ||
+	       memcmp(a->size, b->size, sizeof(a->size)) != 0 || memcmp(a->view, b->view, sizeof(a->view)) != 0;
+}
+
+static void
 bar_frame(const struct eagl *e)
 {
-	static unsigned with, gone, covered;
+	bool other = bar_count[0] != bar_count[1];
 
-	bar_now.frame = e->frames;
-	with += bar_now.bars != 0;
-	if (bar_was[0].bars != 0 && bar_was[1].bars == 0 && bar_was[1].over != 0 && bar_now.bars != 0 &&
-	    bar_now.frame - bar_was[0].frame == 2 && ++gone <= 60) {
-		say("poplar-gl: [10C.26] scroll bar NOT DRAWN in frame %u: %u draws over its place, the last %d,%d to %d,%d, %u not known; "
-		    "before it at %d,%d to %d,%d, after it at %d,%d to %d,%d (program %u, texture %u, surface %u); at %llu us\n",
-		    bar_was[1].frame, bar_was[1].over, bar_was[1].cover[0], bar_was[1].cover[1], bar_was[1].cover[2], bar_was[1].cover[3],
-		    bar_was[1].blind, bar_was[0].box[0], bar_was[0].box[1], bar_was[0].box[2], bar_was[0].box[3], bar_now.box[0], bar_now.box[1],
-		    bar_now.box[2], bar_now.box[3], bar_now.program, bar_now.texture, bar_now.target, now_us());
+	for (unsigned i = 0; i < bar_count[0] && !other; i++) {
+		other = bar_other(&bars[0][i], &bars[1][i]);
 	}
-	if (bar_now.bars != 0 && bar_now.after != 0 && ++covered <= 20) {
-		say("poplar-gl: [10C.26] scroll bar DRAWN OVER in frame %u: %d,%d to %d,%d by %u draws, the last %d,%d to %d,%d; at %llu us\n",
-		    bar_now.frame, bar_now.box[0], bar_now.box[1], bar_now.box[2], bar_now.box[3], bar_now.after, bar_now.cover[0],
-		    bar_now.cover[1], bar_now.cover[2], bar_now.cover[3], now_us());
+	if (other && bars_said < BARS_SAID) {
+		unsigned long long at = now_us();
+
+		bars_said++;
+		if (bar_count[0] == 0) {
+			say("poplar-gl: [10C.27] bar: none in frame %u, %u draws not known; at %llu us\n", e->frames, bar_blind, at);
+		}
+		for (unsigned i = 0; i < bar_count[0]; i++) {
+			const struct bar *b = &bars[0][i];
+
+			say("poplar-gl: [10C.27] bar %u.%u+%u: %d,%d %dx%d of %dx%d into %u; f%u p%u t%u %dx%d; %02x%02x%02x%02x; blend %d %x %x; "
+			    "%u not known; %llu us\n", e->frames, i, bar_more, b->box[0], b->box[1], b->box[2] - b->box[0], b->box[3] - b->box[1],
+			    b->view[0], b->view[1], b->target, b->function, b->program, b->texture, b->size[0], b->size[1], b->colour[0],
+			    b->colour[1], b->colour[2], b->colour[3], b->blended, (unsigned)b->blend[0], (unsigned)b->blend[1], bar_blind, at);
+		}
 	}
-	if (bar_now.bars != 0 && (with <= 8 || with % 120 == 0)) {
-		say("poplar-gl: [10C.26] scroll bar in frame %u: %d,%d to %d,%d, program %u, texture %u, surface %u; %u pictures with it, "
-		    "%u without it between two, %u drawn over; at %llu us\n", bar_now.frame, bar_now.box[0], bar_now.box[1], bar_now.box[2],
-		    bar_now.box[3], bar_now.program, bar_now.texture, bar_now.target, with, gone, covered, now_us());
-	}
-	bar_was[0] = bar_was[1];
-	bar_was[1] = bar_now;
-	bzero(&bar_now, sizeof(bar_now));
+	memcpy(bars[1], bars[0], sizeof(bars[1]));
+	bar_count[1] = bar_count[0];
+	bar_count[0] = bar_more = bar_blind = 0;
 }
 
 /* Before every draw: the flush held back for it, if what it reads was drawn since the last; and its own account. */
@@ -2302,6 +2381,7 @@ read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, 
 	GLint boxes[READ_BOXES][4];
 	int found;
 
+	bar_draw(e, mode, type, indices, first, count);
 	if (e->reads == 0) {
 		return;
 	}
@@ -2321,7 +2401,7 @@ read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, 
 			}
 			push = met != NULL;
 		}
-		if (e->reads <= 24 || e->reads % 1024 < 16) {
+		if (e->reads <= 8) {
 			say("poplar-gl: [10C.18] read %u, program %u, %d boxes, the first %d,%d to %d,%d; %u drawn since%s; %s %d,%d to %d,%d\n",
 			    e->reads, e->program, found, found > 0 ? boxes[0][0] : 0, found > 0 ? boxes[0][1] : 0, found > 0 ? boxes[0][2] : 0,
 			    found > 0 ? boxes[0][3] : 0, t != NULL ? t->count : 0, t != NULL && t->all ? " and more" : "",
@@ -2335,7 +2415,6 @@ read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, 
 		}
 		e->read_wanted = false;
 	}
-	bar_draw(e, found, boxes);
 	touch(e, found, boxes);
 }
 
@@ -4695,10 +4774,12 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	read_pushed(e);
 	uint64_t elapsed = now_us() - start;
 	e->finishing += elapsed;
-	if (elapsed > 10000) say("poplar-gl: [d14g17] glFinishObjectAPPLE frame=%u draws=%u object=%x name=%d us=%llu\n",
+	static __thread unsigned long_waits;
+	long_waits += elapsed > 10000;
+	if (elapsed > 10000 && long_waits <= 12) say("poplar-gl: [d14g17] glFinishObjectAPPLE frame=%u draws=%u object=%x name=%d us=%llu\n",
 	    e->frames+1, e->draws, object, name, (unsigned long long)elapsed);
 	struct image *image = object == GL_TEXTURE ? image_of(e, (GLuint)name) : NULL;
-	if (object == GL_TEXTURE && elapsed > 10000) {
+	if (object == GL_TEXTURE && elapsed > 10000 && long_waits <= 12) {
 		say("poplar-gl: [d14g18] texture wait frame=%u name=%d sid=%u dst=%u bound=%u,%u,%u target=%d shared=%d mirror=%u dirty=%d\n",
 		    e->frames+1, name, image ? IOSurfaceGetID(image->surface) : 0, e->colour,
 		    e->bound[0], e->bound[1], e->bound[2], image && image->target,
@@ -5766,7 +5847,7 @@ install(void)
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
-		samples.off = strstr(arguments, "glsamples=0") != NULL;
+		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

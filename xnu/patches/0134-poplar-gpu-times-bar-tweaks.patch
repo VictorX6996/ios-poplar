@@ -1,0 +1,464 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -168,6 +168,28 @@
+ static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines, sweet_webgpu_lines, sweet_webcontent_lines;
+ uint32_t poplar_video_seen;
+ static uint32_t sweet_null_max = 600;
++static uint32_t sweet_kept_lines;
++
++/* Stage 10C.27: lines that have a count of their own, so that what was said before cannot use it up. */
++static bool
++sweet_null_kept(struct uio *uio)
++{
++	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-tweaks:" };
++	char start[20] = "";
++	user_size_t length = uio_curriovlen(uio);
++
++	if (!uio_isuserspace(uio) || length < sizeof(start) ||
++	    __atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u ||
++	    copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(begins) / sizeof(begins[0]); i++) {
++		if (strncmp(start, begins[i], strlen(begins[i])) == 0) {
++			return __atomic_fetch_add(&sweet_kept_lines, 1u, __ATOMIC_RELAXED) < 2400u;
++		}
++	}
++	return false;
++}
+ 
+ static bool
+ sweet_null_tee(char *name, size_t len)
+@@ -276,7 +298,11 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			{
+ 				char name[32];
+-				if (sweet_null_tee(name, sizeof(name))) {
++				bool kept = sweet_null_kept(uio);
++				if (kept) {
++					proc_selfname(name, (int)sizeof(name));
++				}
++				if (kept || sweet_null_tee(name, sizeof(name))) {
+ 					char buf[256];
+ 					c = MIN(uio_curriovlen(uio), sizeof(buf));
+ 					error = uiomove(buf, (int)c, uio);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5667,7 +5667,8 @@
+ 			}
+ 			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
+ 			/* no room for these in the 599-byte boot line */
+-			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard", sizeof(exec_inject_conf));
++			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard"
++			    "; /poplar/lib/libpoplar-tweaks.dylib Preferences", sizeof(exec_inject_conf));
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -73,7 +73,8 @@
+ void poplar_gpu_mapped(void);
+ void poplar_gpu_unmap(uint64_t address, uint64_t size);
+ void poplar_gpu_to_memory(void *start, uint64_t size);
+-uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, const uint32_t *what, uint32_t count, int pid);
++void poplar_gpu_times(void);
+ bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
+ bool poplar_gpu_recover(void);
+ uint32_t poplar_gpu_last(void);
+@@ -174,6 +175,16 @@
+ #define VA_USER_START           0x01000000ull
+ #define VA_KERNEL_START         0xf0000000ull
+ #define LOW_4G_MASK             0x00000000fffff000ull
++#define TIMES                   2048u   /* the GPU's times kept for a while (poplar_gpu_times()) */
++/* what Mesa says of a render (freedreno_gmem.c): sizes in 8s, tiles, draws, and how much of it, in 15ths */
++#define GPU_WHAT_WIDTH(w)       (((w) & 0xffu) * 8u)
++#define GPU_WHAT_HEIGHT(w)      (((w) >> 8 & 0xffu) * 8u)
++#define GPU_WHAT_TILES(w)       ((w) >> 16 & 0x1fu)
++#define GPU_WHAT_LOAD           0x00200000u
++#define GPU_WHAT_DEPTH          0x00400000u
++#define GPU_WHAT_DRAWS(w)       ((w) >> 23 & 0x1fu)
++#define GPU_WHAT_AREA(w)        ((w) >> 28)
++#define GPU_WHAT_KIND           0x007fffffu
+ #define SCRATCH_MAGIC_OFF       0x100u
+ #define SCRATCH_FENCE_OFF       0x104u
+ #define SCRATCH_INTER_OFF       0x140u
+@@ -264,7 +275,7 @@
+ 	uint64_t pa, iova, size;
+ };
+ 
+-static struct gpu_kbuf g_ring, g_scratch, g_pm4, g_pfp;
++static struct gpu_kbuf g_ring, g_scratch, g_times, g_pm4, g_pfp;
+ static uint64_t g_kernel_va_next = VA_KERNEL_START;
+ 
+ /* ---------------------------------------------------------------- bus-hang watchdog */
+@@ -1880,6 +1891,9 @@
+ 		IOLog("SWEET GPU: [d14g14] CP buffer alloc/map failed\n");
+ 		return false;
+ 	}
++	if (!kbuf_alloc(&g_times, TIMES * sizeof(uint64_t)) || !kbuf_map_gpu(&g_times, false)) {
++		g_times.va = NULL;      /* (only the log goes without them) */
++	}
+ 	memcpy(g_pm4.va, fw->pm4 + 4u, fw->pm4_sz - 4u);
+ 	memcpy(g_pfp.va, fw->pfp + 4u, fw->pfp_sz - 4u);
+ 	sweet_dcache_clean((vm_offset_t)g_pm4.va, (unsigned)g_pm4.size);
+@@ -2581,17 +2595,129 @@
+ 	return ok;
+ }
+ 
++/*
++ * Stage 10C.27: how long each command buffer keeps the GPU. They run one after another, so the GPU's own
++ * clock, 19.2 MHz, written down before each and after the last, tells it. Mesa says in `what' which
++ * render each is (fd_submit_describe()); of the same kind they are added up, for the log.
++ */
++#define GPU_STAMP       (22u | 0x40000000u)     /* RB_DONE_TS, with the time as what is written */
++#define TIMED           64u
++#define TIMED_KINDS     96u
++static struct { uint32_t fence, first, count; int pid; } g_timed[TIMED];
++static uint32_t g_timed_from, g_timed_to, g_times_at, g_times_lost;
++static uint32_t g_times_what[TIMES];
++static struct timed_kind {
++	uint32_t what, renders, draws, area;
++	int pid;
++	uint64_t ticks;
++} g_kinds[TIMED_KINDS + 1u];                    /* the last: all others */
++static uint32_t g_kind_count;
++
++static uint64_t
++times_iova(uint32_t slot)
++{
++	return g_times.iova + slot * sizeof(uint64_t);
++}
++
++static void
++ring_stamp(uint32_t slot)
++{
++	ring_emit(pkt7(CP_EVENT_WRITE, 4u));
++	ring_emit(GPU_STAMP);
++	ring_emit((uint32_t)times_iova(slot));
++	ring_emit((uint32_t)(times_iova(slot) >> 32));
++	ring_emit(0u);
++}
++
++/* Takes in the submissions that are done (g_hw_lock held). */
++static void
++times_take(void)
++{
++	volatile uint64_t *times = (volatile uint64_t *)g_times.va;
++
++	while (g_timed_from != g_timed_to && poplar_gpu_done(g_timed[g_timed_from % TIMED].fence)) {
++		auto &t = g_timed[g_timed_from++ % TIMED];
++
++		sweet_dcache_flush((vm_offset_t)&times[t.first], (unsigned)((t.count + 1u) * sizeof(uint64_t)));
++		for (uint32_t i = 0; i < t.count; i++) {
++			uint64_t from = times[t.first + i], to = times[t.first + i + 1u];
++			uint32_t what = g_times_what[t.first + i], k = 0;
++
++			if (from == 0u || to < from || to - from > 19200000u) {
++				g_times_lost++;
++				continue;
++			}
++			/* the same kind: size, tiles, whether the target is read back first, depth */
++			while (k < g_kind_count && (g_kinds[k].what != (what & GPU_WHAT_KIND) || g_kinds[k].pid != t.pid)) {
++				k++;
++			}
++			if (k == g_kind_count) {
++				if (g_kind_count < TIMED_KINDS) {
++					g_kind_count++;
++				}
++				g_kinds[k].what = k < TIMED_KINDS ? what & GPU_WHAT_KIND : 0u;
++				g_kinds[k].pid = k < TIMED_KINDS ? t.pid : -1;
++			}
++			g_kinds[k].renders++;
++			g_kinds[k].draws += GPU_WHAT_DRAWS(what);
++			g_kinds[k].area += GPU_WHAT_AREA(what);
++			g_kinds[k].ticks += to - from;
++		}
++	}
++}
++
++/* Every few seconds: what the GPU's time went to since the last time, the most first. */
++void
++poplar_gpu_times(void)
++{
++	if (g_times.va == NULL || g_hw_lock == NULL) {
++		return;
++	}
++	IOLockLock(g_hw_lock);
++	times_take();
++	uint64_t all = 0;
++	uint32_t renders = 0;
++	for (uint32_t k = 0; k <= TIMED_KINDS; k++) {
++		all += g_kinds[k].ticks;
++		renders += g_kinds[k].renders;
++	}
++	if (renders != 0u) {
++		IOLog("SWEET GPU: [10C.27] %u command buffers took %llu us, %u without a time, %u kinds\n",
++		    renders, all * 10u / 192u, g_times_lost, g_kind_count);
++	}
++	for (uint32_t line = 0; line < 14u && renders != 0u; line++) {
++		uint32_t most = 0;
++
++		for (uint32_t k = 1; k <= TIMED_KINDS; k++) {
++			most = g_kinds[k].ticks > g_kinds[most].ticks ? k : most;
++		}
++		struct timed_kind *m = &g_kinds[most];
++		if (m->ticks == 0u || m->ticks * 100u < all) {
++			break;
++		}
++		IOLog("SWEET GPU: [10C.27]   %llu%% %ux%u tiles %u%s%s [%d]: %u of them, %llu us each, %u draws, %u%% of it drawn in\n",
++		    m->ticks * 100u / all, GPU_WHAT_WIDTH(m->what), GPU_WHAT_HEIGHT(m->what), GPU_WHAT_TILES(m->what),
++		    (m->what & GPU_WHAT_LOAD) != 0u ? " READ BACK" : "", (m->what & GPU_WHAT_DEPTH) != 0u ? " depth" : "",
++		    m->pid, m->renders, m->ticks * 10u / 192u / m->renders, m->draws / m->renders, m->area * 100u / 15u / m->renders);
++		m->ticks = 0;
++	}
++	bzero(g_kinds, sizeof(g_kinds));
++	g_kind_count = 0;
++	g_times_lost = 0;
++	IOLockUnlock(g_hw_lock);
++}
++
+ /* Boot-arg gpu_hang_test=N: submission N first waits for a word nothing writes, once. */
+ static TUNABLE(uint32_t, g_hang_test, "gpu_hang_test", 0);
+ 
+ uint32_t
+-poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
++poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, const uint32_t *what, uint32_t count, int pid)
+ {
+ 	if (!g_ready || g_hw_lock == NULL) {
+ 		return 0u;
+ 	}
+-	uint32_t per_ib = (g_inter_flush && count > 1u) ? 10u : 4u;
+-	uint32_t need = per_ib * count + 5u + 7u + 1u;
++	uint32_t per_ib = (g_inter_flush && count > 1u) ? 15u : 9u;
++	uint32_t need = per_ib * count + 5u + 5u + 7u + 1u;
+ 	IOLockLock(g_hw_lock);
+ 	for (int spin = 0; ring_free_dwords() < need && spin < 20000; ++spin) {
+ 		IODelay(100);
+@@ -2599,6 +2725,24 @@
+ 	if (ring_free_dwords() < need) {
+ 		IOLockUnlock(g_hw_lock);
+ 		return 0u;
++	}
++	bool timed = g_times.va != NULL && g_inter_flush && count < TIMES / 4u;
++	uint32_t first = 0;
++	if (g_times.va != NULL) {
++		times_take();
++	}
++	if (timed) {
++		uint32_t used = g_timed_from == g_timed_to ? 0u :
++		    (g_times_at + TIMES - g_timed[g_timed_from % TIMED].first) % TIMES;
++		uint32_t left = g_times_at + count + 1u > TIMES ? TIMES - g_times_at : 0u;
++		first = left != 0u || g_times_at == TIMES ? 0u : g_times_at;
++		/* (what is left at the end counts as used when it begins again) */
++		timed = g_timed_to - g_timed_from < TIMED && used + left + count + 1u < TIMES;
++	}
++	if (timed) {
++		bzero((uint64_t *)g_times.va + first, (count + 1u) * sizeof(uint64_t));
++		sweet_dcache_flush((vm_offset_t)((uint64_t *)g_times.va + first), (unsigned)((count + 1u) * sizeof(uint64_t)));
++		memcpy(&g_times_what[first], what, count * sizeof(uint32_t));
+ 	}
+ 	static bool hung;
+ 	if (g_hang_test != 0u && !hung && g_seqno + 1u >= g_hang_test) {
+@@ -2627,14 +2771,28 @@
+ 			ring_emit(0u);
+ 			ring_emit(pkt7(CP_WAIT_FOR_IDLE, 0u));
+ 		}
++		if (timed) {
++			ring_stamp(first + i);
++		}
+ 		ring_emit(pkt7(CP_INDIRECT_BUFFER_PFE, 3u));
+ 		ring_emit((uint32_t)addresses[i]);
+ 		ring_emit((uint32_t)(addresses[i] >> 32));
+ 		ring_emit(words[i]);
+ 	}
++	if (timed) {
++		ring_stamp(first + count);
++	}
+ 	uint32_t seq = ++g_seqno;
+ 	if (seq == 0u) {
+ 		seq = ++g_seqno;
++	}
++	if (timed) {
++		auto &t = g_timed[g_timed_to++ % TIMED];
++		t.fence = seq;
++		t.first = first;
++		t.count = count;
++		t.pid = pid;
++		g_times_at = first + count + 1u;
+ 	}
+ 	uint64_t fence_iova = g_scratch.iova + SCRATCH_FENCE_OFF;
+ 	ring_emit(pkt7(CP_EVENT_WRITE, 4u));
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -37,7 +37,8 @@
+ void poplar_gpu_unmap(uint64_t address, uint64_t size);
+ void poplar_gpu_to_memory(void *start, uint64_t size);
+ bool poplar_gpu_busy(uint64_t *cycles, uint64_t *all);
+-uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, const uint32_t *what, uint32_t count, int pid);
++void poplar_gpu_times(void);
+ bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
+ uint32_t poplar_gpu_last(void);
+ bool poplar_gpu_recover(void);
+@@ -1138,7 +1139,7 @@
+ 	struct msm_gem_submit_bo *bos = NULL;
+ 	struct msm_gem_submit_cmd *cmds = NULL;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
++	uint32_t words[GPU_SUBMIT_CMDS], what[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos = 0, again = 0, look = 0, ctxKey = 0;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+@@ -1277,6 +1278,7 @@
+ 			goto out;
+ 		}
+ 		addresses[count] = b->address + cmds[i].submit_offset;
++		what[count] = cmds[i].pad;
+ 		words[count++] = cmds[i].size / 4u;
+ 	}
+ 	if (count == 0u) {
+@@ -1289,7 +1291,7 @@
+ 		gFenceSeenAt = mach_absolute_time();
+ 		gGPUStat.idle++;
+ 	}
+-	request->fence = poplar_gpu_submit(addresses, words, count);
++	request->fence = poplar_gpu_submit(addresses, words, what, count, proc_selfpid());
+ 	if (request->fence != 0u) {
+ 		gLastCtxKey = ctxKey;
+ 		SubmitTrace &entry = gSubmitTrace[request->fence % 64u];
+@@ -1354,14 +1356,15 @@
+ 
+ 		if (poplar_gpu_busy(&busy, &all)) {
+ 			if (allBefore != 0 && busy >= busyBefore && all > allBefore) {
+-				IOLog("SWEET GPU: [10C.25] busy %llu%% of the time at %llu MHz (measured); %u of %u submissions found it idle\n",
+-				    (busy - busyBefore) * 100ull / (all - allBefore), (all - allBefore) * 1000ull / nanos,
++				IOLog("SWEET GPU: [10C.27] busy cycles %llu million a second of 596; %u of %u submissions found it idle\n",
++				    (all - allBefore) * 1000ull / nanos,
+ 				    gGPUStat.idle, gGPUStat.submissions);
+ 			}
+ 			busyBefore = busy;
+ 			allBefore = all;
+ 		}
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
++		poplar_gpu_times();
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	ret = request->fence != 0u ? kIOReturnSuccess : kIOReturnTimeout;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1252,54 +1252,73 @@
+ }
+ 
+ /*
+- * Stage 10C.26: the scroll bar, a thin line 3 to 6 points from the right edge. How much of it stands out
+- * from the edge itself, over every eighth row of the finished picture; what is there, gone for one picture
+- * and there again (or the other way round) is a flicker. The GPU drew the picture, so the CPU's cache is
+- * emptied of the few lines looked at first.
++ * Stage 10C.27: the scroll bar of a light page, a dark line 3 to 6 points from the right edge, which now and
++ * then turns into a bigger black one. Over every 16th row of the finished picture whose edge is light: how wide
++ * the dark run nearest the edge is, and how dark. Said when that is not what it was in the picture before. The
++ * GPU drew the picture, so the CPU's cache is emptied of the few lines looked at first.
+  */
+ static void
+ sweet_say_bar(uint32_t swap, uint32_t surface, uint32_t fence, const uint8_t *pixels, uint32_t width, uint32_t height,
+     uint32_t rowBytes)
+ {
+-	static struct { uint32_t much, from, to, swap; uint64_t at; } was[2];
+-	static uint32_t looks, count, seen;
+-	uint32_t much = 0, from = 0, to = 0, bar = width - width * 9u / 750u, edge = width - 2u;
+-
+-	for (uint32_t y = height / 16u; y < height - height / 16u; y += 8u) {
++	static struct { uint32_t rows, wide, dark, from, to; } was;
++	static uint32_t looks, said, seen, widest;
++	uint32_t rows = 0, wide = 0, dark = 255, from = 0, to = 0, light = 0, looked = 0;
++	const uint32_t edge = width - 2u, reach = 120u;
++
++	for (uint32_t y = height / 16u; y < height - height / 16u; y += 16u) {
+ 		const uint8_t *row = pixels + (uint64_t)y * rowBytes;
+-		uint32_t apart = 0;
+-
+-		sweet_dcache_flush((vm_offset_t)(row + bar * 4u), (edge - bar + 1u) * 4u);
+-		for (uint32_t c = 0; c < 3u; c++) {
+-			uint8_t a = row[bar * 4u + c], b = row[edge * 4u + c];
+-			apart += a > b ? a - b : b - a;
+-		}
+-		if (apart >= 36u) {
+-			much += apart;
+-			from = from == 0u ? y : from;
++		uint32_t back, x, run = 0;
++
++		looked++;
++		sweet_dcache_flush((vm_offset_t)(row + edge * 4u), 4u);
++		back = row[edge * 4u + 1u];
++		if (back < 200u) {
++			continue;
++		}
++		light++;
++		sweet_dcache_flush((vm_offset_t)(row + (edge - reach) * 4u), reach * 4u);
++		for (x = edge - 1u; x > edge - 24u && row[x * 4u + 1u] + 40u > back; x--) {
++		}
++		if (x == edge - 24u) {
++			continue;
++		}
++		for (; x > edge - reach && row[x * 4u + 1u] + 40u <= back; x--, run++) {
++			dark = row[x * 4u + 1u] < dark ? row[x * 4u + 1u] : dark;
++		}
++		if (run >= 3u) {
++			wide = run > wide ? run : wide;
++			from = rows++ == 0u ? y : from;
+ 			to = y;
+ 		}
+ 	}
+-	uint64_t now = 0;
+-	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+-	seen += much != 0u;
+ 	looks++;
+-	uint32_t less = was[0].much < much ? was[0].much : much, more = was[0].much > much ? was[0].much : much;
+-	bool gone = less >= 600u && was[1].much * 3u <= less, flash = was[1].much >= 600u && more * 3u <= was[1].much;
+-	if (looks > 2u && now - was[0].at < 200ull * NSEC_PER_MSEC && (gone || flash) && (++count <= 60u || count % 50u == 0u)) {
+-		IOLog("SWEET FB: [10C.26] scroll bar %s for one picture: swap %u: %u at %u-%u; %u: %u at %u-%u; %u: %u at %u-%u (of %u rows); surface %u fence %u, at %llu us; count=%u looks=%u\n",
+-		    gone ? "GONE" : "THERE", was[0].swap, was[0].much, was[0].from, was[0].to, was[1].swap, was[1].much, was[1].from,
+-		    was[1].to, swap, much, from, to, height, surface, fence, now / NSEC_PER_USEC, count, looks);
++	if (light * 4u < looked * 3u) {
++		rows = wide = from = to = 0;    /* not a light page */
++		dark = 255;
++	}
++	seen += rows != 0u;
++	widest = wide > widest ? wide : widest;
++	uint32_t wider = wide > was.wide ? wide - was.wide : was.wide - wide;
++	uint32_t darker = dark > was.dark ? dark - was.dark : was.dark - dark;
++	uint32_t more = rows > was.rows ? rows - was.rows : was.rows - rows;
++	if ((wider >= 3u || darker >= 48u || more >= 6u) && said < 500u) {
++		uint64_t now = 0;
++
++		said++;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++		IOLog("SWEET FB: [10C.27] right edge, swap %u: %u rows %u-%u, %u wide, darkest %u (before: %u rows %u-%u, %u wide, %u); surface %u fence %u at %llu us\n",
++		    swap, rows, from, to, wide, dark, was.rows, was.from, was.to, was.wide, was.dark, surface, fence, now / NSEC_PER_USEC);
+ 	}
+ 	if (looks % 1200u == 0u) {
+-		IOLog("SWEET FB: [10C.26] scroll bar: %u pictures, %u with something there, %u flickers\n", looks, seen, count);
+-	}
+-	was[0] = was[1];
+-	was[1].much = much;
+-	was[1].from = from;
+-	was[1].to = to;
+-	was[1].swap = swap;
+-	was[1].at = now;
++		IOLog("SWEET FB: [10C.27] right edge: %u pictures, %u light ones with a dark line there, the widest %u, %u said\n",
++		    looks, seen, widest, said);
++	}
++	was.rows = rows;
++	was.wide = wide;
++	was.dark = dark;
++	was.from = from;
++	was.to = to;
+ }
+ 
+ /*

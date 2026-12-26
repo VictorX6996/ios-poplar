@@ -85,6 +85,30 @@ nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 "${STRIP_BIN}" -x "${OUT}/poplar/lib/libpoplar-inject.dylib"
 /usr/bin/codesign -f -s - "${OUT}/poplar/lib/libpoplar-inject.dylib"
 
+# 4b. Build libpoplar-tweaks.dylib and the test tweak it opens in Settings
+mkdir -p "${OUT}/poplar/lib/TweakInject"
+"${CLANG}" "${COMMON_FLAGS[@]}" \
+	-dynamiclib \
+	-install_name /poplar/lib/libpoplar-tweaks.dylib \
+	-framework CoreFoundation \
+	-lobjc \
+	-o "${OUT}/poplar/lib/libpoplar-tweaks.dylib" \
+	"${USERLAND_DIR}/tweaks/poplar_tweaks.c"
+"${CLANG}" "${COMMON_FLAGS[@]}" \
+	-dynamiclib \
+	-install_name /poplar/lib/TweakInject/poplar-tweaktest.dylib \
+	-framework CoreFoundation \
+	-lobjc \
+	-o "${OUT}/poplar/lib/TweakInject/poplar-tweaktest.dylib" \
+	"${USERLAND_DIR}/tweaks/poplar_tweaktest.c"
+cp "${USERLAND_DIR}/tweaks/poplar-tweaktest.plist" "${OUT}/poplar/lib/TweakInject/"
+for f in "${OUT}/poplar/lib/libpoplar-tweaks.dylib" "${OUT}/poplar/lib/TweakInject/poplar-tweaktest.dylib"; do
+	"${STRIP_BIN}" -x "$f"
+	/usr/bin/codesign -f -s - "$f"
+	chmod 0755 "$f"
+	python3 "${USERLAND_DIR}/verify_macho_armv80.py" "$f"
+done
+
 # 5. Build gl_test
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-framework CoreFoundation \
@@ -167,6 +191,10 @@ cp "${OUT}/poplar/lib/libOSMesa.8.dylib" "${STAGE}/poplar/lib/libOSMesa.8.dylib"
 cp "${OUT}/poplar/lib/libpoplar-gl.dylib" "${STAGE}/poplar/lib/libpoplar-gl.dylib"
 cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${STAGE}/poplar/lib/libpoplar-inject.dylib"
 cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
+cp "${OUT}/poplar/lib/libpoplar-tweaks.dylib" "${STAGE}/poplar/lib/"
+cp -R "${OUT}/poplar/lib/TweakInject" "${STAGE}/poplar/lib/TweakInject"
+chmod 0755 "${STAGE}/poplar/lib/TweakInject" "${STAGE}/poplar/lib/TweakInject/"*.dylib
+chmod 0644 "${STAGE}/poplar/lib/TweakInject/"*.plist
 mkdir -p "${STAGE}/poplar/lib/air"
 cp "${USERLAND_DIR}/mesa/air/"*.bc "${STAGE}/poplar/lib/air/"
 cp -R "${OUT}/poplar/lib/PoplarAudio.driver" "${STAGE}/poplar/lib/PoplarAudio.driver"
@@ -187,6 +215,8 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/libOSMesa.8.dylib \
 	poplar/lib/libpoplar-gl.dylib \
 	poplar/lib/libpoplar-inject.dylib \
+	poplar/lib/libpoplar-tweaks.dylib \
+	poplar/lib/TweakInject \
 	poplar/bin/gl_test \
 	poplar/lib/air \
 	poplar/lib/PoplarAudio.driver \

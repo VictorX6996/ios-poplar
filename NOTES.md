@@ -75,7 +75,7 @@ All hardware addresses, IRQs, clocks, and memory carve-outs below were extracted
 
 ## 4. Touchscreen (Step 7 — Complete / Verified on Hardware)
 
-Implemented in [`0085-poplar-touch-keys.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-keys.patch) (`bsd/dev/sweet_poplar_touch.c`; `tools/update_0085.py` and `tools/gen_0086.py` wrote patches that were merged on 2026-12-26 and are not used any more):
+Implemented in [`0085-poplar-touch-keys.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-keys.patch) (`bsd/dev/sweet_poplar_touch.c`):
 - **Controller & PDT (`0x2c`)**: Synaptics ClearPad `S332U` (`F34 @0xe9`, `F01 @0xe3`, `F12 @0xdd`, `1080x1920`, `10` fingers, `8` bytes/object).
 - **Rails & Clocks**:
   - `PM8998 L28` (`3.0 V` AVDD) + `L14` (`1.8 V`) voted over RPM GLINK (`0x00778000`, doorbell `0x17911008`).

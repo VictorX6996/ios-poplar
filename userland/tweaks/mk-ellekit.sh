@@ -23,7 +23,8 @@ for f in ellekitc.c JITLess.c routines.s; do
 	xcrun --sdk iphoneos clang -target "${TARGET}" -isysroot "${SDK}" -Os -fvisibility=default -w \
 		-I"${SOURCE}/ellekitc/include" -c "${SOURCE}/ellekitc/${f}" -o "${OBJECTS}/${f%.*}.o"
 done
-find "${SOURCE}/ellekit" -name '*.swift' | LC_ALL=C sort > "${OBJECTS}/swift.txt"
+# (quoted: one of the names has a space in it)
+find "${SOURCE}/ellekit" -name '*.swift' | LC_ALL=C sort | sed 's/.*/"&"/' > "${OBJECTS}/swift.txt"
 xcrun --sdk iphoneos swiftc -target "${TARGET}" -sdk "${SDK}" -swift-version 5 -O -whole-module-optimization \
 	-parse-as-library -module-name ellekit -emit-library -suppress-warnings \
 	-runtime-compatibility-version none \

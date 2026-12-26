@@ -13,6 +13,10 @@
  * the program has run for a few seconds. The start after STARTS_BAD that did not get so far opens no tweak.
  * "notweaks=1" among the boot-args does the same for every program.
  *
+ * Before the first tweak that is for this program ElleKit is opened (Stage 10C.28, /poplar/lib/libellekit.dylib,
+ * built by mk-ellekit.sh): the hooking library tweaks call, whose names they then find. Without it they are
+ * opened all the same; one that links to it says so itself.
+ *
  * What it says goes to stderr, /dev/null for an app, from which the kernel takes lines that begin
  * "poplar-tweaks:" into its log (bsd/dev/mem.c).
  */
@@ -31,6 +35,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#define HOOKS           "/poplar/lib/libellekit.dylib"
 #define STARTS          "/var/mobile/Library/Caches/poplar-tweaks-%s"
 #define STARTS_BAD      3
 #define RAN_SECONDS     5
@@ -205,6 +210,17 @@ by_name(const void *a, const void *b)
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+static void
+open_hooks(void)
+{
+	static bool tried;
+
+	if (!tried) {
+		tried = true;
+		say("ElleKit: %s\n", dlopen(HOOKS, RTLD_NOW | RTLD_GLOBAL) != NULL ? "opened" : dlerror());
+	}
+}
+
 /* Opens those of one directory that are for this program, in the order of their names. */
 static int
 open_tweaks(const char *place, const char *program)
@@ -235,6 +251,7 @@ open_tweaks(const char *place, const char *program)
 
 		snprintf(path, sizeof(path), "%s/%s.plist", place, names[i]);
 		if (list_fits(path, program)) {
+			open_hooks();
 			snprintf(path, sizeof(path), "%s/%s.dylib", place, names[i]);
 			bool good = dlopen(path, RTLD_NOW | RTLD_LOCAL) != NULL;
 

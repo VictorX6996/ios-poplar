@@ -455,6 +455,10 @@ static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's
  */
 static int fetch_offered = 1;
 static int picture_reads = 2;           /* boot-arg glreads=0: a flush before a draw that reads the picture ends it; 1: it is only a flush (read_flush()) */
+static int tight_draws = 1;             /* boot-arg gltight=0: draws are not kept to the box they cover (keep_begin()) */
+static struct {
+	unsigned kept, blind, left_out;
+} tight;                                /* draws kept to their box, those of which none is known, "lub" left out with a picture bound */
 
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_SCISSOR_BOX                  0x0c10
@@ -883,6 +887,8 @@ summary(struct eagl *e)
 		say("poplar-gl: [10C.18] to frame %u: %u reads of the picture, %u flushed for, %u of them not known where; %u of another texture\n",
 		    e->frames, e->reads, e->reads_flushed, e->reads_blind, e->reads_other);
 	}
+	say("poplar-gl: [10C.28] to frame %u: %u draws kept to their box, %u whose box is not known; %u of function 66 not drawn\n",
+	    e->frames, tight.kept, tight.blind, tight.left_out);
 	cost_say(e);
 	asked_say(e);
 	if (e->frames != 30 && e->frames % 2000 != 0) {
@@ -2242,7 +2248,7 @@ touch(struct eagl *e, int count, GLint boxes[][4])
 #endif
 #define BARS            6
 static void *ca_context;
-#define BARS_SAID       700
+#define BARS_SAID       200
 struct bar {
 	GLint box[4], view[2], size[2], blend[2];
 	GLuint program, texture, target;
@@ -2372,6 +2378,67 @@ bar_frame(const struct eagl *e)
 	memcpy(bars[1], bars[0], sizeof(bars[1]));
 	bar_count[1] = bar_count[0];
 	bar_count[0] = bar_more = bar_blind = 0;
+}
+
+/*
+ * Stage 10C.28: a draw is kept to the box it covers, with the scissor. CoreAnimation sets none for most draws, and
+ * the driver then takes the whole target as drawn in: it loads and stores all of the screen for one icon, each time
+ * the screen's batch had to end for a label's small texture (some 18 times a picture at the Home screen, 70% of the
+ * GPU's time in Stage 10C.27's log). Where a draw lands is known for the programs whose matrix is; if not, or if it
+ * is nowhere, it is drawn as before. gltight=0 among the boot-args: all as before.
+ */
+struct kept {
+	GLint box[4];
+	bool on, scissored;
+};
+
+static struct kept
+keep_begin(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	const GLfloat *matrix = e->program == 0 ? (e->matrix != NULL ? e->matrix : identity) :
+	    p->program == e->program && p->known ? p->matrix : NULL;
+	GLint boxes[READ_BOXES][4], all[4];
+	struct kept kept = { .on = false };
+	int found;
+
+	if (!tight_draws || e->colour == 0 || mode < GL_TRIANGLES) {
+		return kept;
+	}
+	found = draw_boxes_by(e, matrix, mode, type, indices, first, count, boxes);
+	if (found <= 0) {
+		tight.blind += found < 0;
+		return kept;
+	}
+	memcpy(all, boxes[0], sizeof(all));
+	for (int i = 1; i < found; i++) {
+		all[0] = boxes[i][0] < all[0] ? boxes[i][0] : all[0];
+		all[1] = boxes[i][1] < all[1] ? boxes[i][1] : all[1];
+		all[2] = boxes[i][2] > all[2] ? boxes[i][2] : all[2];
+		all[3] = boxes[i][3] > all[3] ? boxes[i][3] : all[3];
+	}
+	kept.on = true;
+	kept.scissored = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, kept.box);
+	glScissor(all[0], all[1], all[2] - all[0], all[3] - all[1]);
+	if (!kept.scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	tight.kept++;
+	return kept;
+}
+
+static void
+keep_end(const struct kept *kept)
+{
+	if (!kept->on) {
+		return;
+	}
+	if (!kept->scissored) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glScissor(kept->box[0], kept->box[1], kept->box[2], kept->box[3]);
 }
 
 /* Before every draw: the flush held back for it, if what it reads was drawn since the last; and its own account. */
@@ -4360,6 +4427,28 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
 	glUseProgram(e->program);
 }
 
+/*
+ * Has the first unit a picture? A texture may be bound that was never given one, or whose name was given back:
+ * that reads as opaque black. CoreAnimation draws its function 66 ("lub") round the scroll bar as that fades,
+ * with whatever texture is left there, mostly none; drawn "as the picture it is given" it was a black bar as
+ * wide as the box (Stage 10C.27's log: 30 of 30). It wants no picture, so it is never drawn here.
+ */
+#define FUNCTION_LUB    66
+
+static bool
+has_picture(const struct eagl *e)
+{
+	GLint width = 0;
+
+	if (e->bound[0] == 0) {
+		return false;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	return width > 0;
+}
+
 static bool
 plain_draw_begin(struct eagl *e, GLint enabled[4])
 {
@@ -4401,8 +4490,9 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	 * its own memory -- nothing -- and wrote that over everything: every launch image SpringBoard
 	 * keeps came out black, and with it the zoom that opens an application the first time.
 	 */
-	if (!plain_draws || (plain_draws == 1 && e->bound[0] == 0) || reads_what_it_writes(e) ||
+	if (!plain_draws || (plain_draws == 1 && (function == FUNCTION_LUB || !has_picture(e))) || reads_what_it_writes(e) ||
 	    (e->colour != 0 && e->colour == e->bound[0])) {
+		tight.left_out += e->bound[0] != 0 && function == FUNCTION_LUB;
 		census_draw(e, function, CENSUS_NOT_DRAWN);
 		return false;
 	}
@@ -4647,7 +4737,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		if (plain || e->program != 0) {
 			trace_effective(e, mode, count, first, 0, NULL);
 			struct draw_cost c = draw_begins(e);
+			struct kept kept = keep_begin(e, mode, 0, NULL, first, count);
 			glDrawArrays(mode, first, count);
+			keep_end(&kept);
 			draw_ends(&c);
 		}
 		if (plain) {
@@ -4694,7 +4786,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		if (plain || e->program != 0) {
 			trace_effective(e, mode, count, 0, type, indices);
 			struct draw_cost c = draw_begins(e);
+			struct kept kept = keep_begin(e, mode, type, indices, 0, count);
 			glDrawElements(mode, count, type, indices);
+			keep_end(&kept);
 			draw_ends(&c);
 		}
 		if (plain) {
@@ -5848,6 +5942,7 @@ install(void)
 		target_rgba = strstr(arguments, "gltarget_bgra=1") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
+		tight_draws = strstr(arguments, "gltight=0") == NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

@@ -74,6 +74,9 @@ jobs:
           grep -qx 'poplar/bin/gl_test' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/libpoplar-tweaks.dylib' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/TweakInject/poplar-tweaktest.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libellekit.dylib' userland/.dist/tar-list.txt
+          grep -qx 'poplar/lib/libellekit.LICENSE' userland/.dist/tar-list.txt
+          strings userland/.dist/libpoplar-gl.dylib | grep -q '10C.28. to frame %u: %u draws kept'
           grep -qx 'poplar/lib/TweakInject/poplar-tweaktest.plist' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/PoplarAudio' userland/.dist/tar-list.txt
           grep -qx 'poplar/lib/PoplarAudio.driver/Info.plist' userland/.dist/tar-list.txt

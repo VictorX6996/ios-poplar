@@ -87,6 +87,8 @@ nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 
 # 4b. Build libpoplar-tweaks.dylib and the test tweak it opens in Settings
 mkdir -p "${OUT}/poplar/lib/TweakInject"
+WORK="${WORK}" OUT="${OUT}" bash "${USERLAND_DIR}/tweaks/mk-ellekit.sh"
+python3 "${USERLAND_DIR}/verify_macho_armv80.py" "${OUT}/poplar/lib/libellekit.dylib"
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-dynamiclib \
 	-install_name /poplar/lib/libpoplar-tweaks.dylib \
@@ -193,6 +195,8 @@ cp "${OUT}/poplar/lib/libpoplar-inject.dylib" "${STAGE}/poplar/lib/libpoplar-inj
 cp "${OUT}/poplar/bin/gl_test" "${STAGE}/poplar/bin/gl_test"
 cp "${OUT}/poplar/lib/libpoplar-tweaks.dylib" "${STAGE}/poplar/lib/"
 cp -R "${OUT}/poplar/lib/TweakInject" "${STAGE}/poplar/lib/TweakInject"
+cp "${OUT}/poplar/lib/libellekit.dylib" "${OUT}/poplar/lib/libellekit.LICENSE" "${STAGE}/poplar/lib/"
+chmod 0644 "${STAGE}/poplar/lib/libellekit.LICENSE"
 chmod 0755 "${STAGE}/poplar/lib/TweakInject" "${STAGE}/poplar/lib/TweakInject/"*.dylib
 chmod 0644 "${STAGE}/poplar/lib/TweakInject/"*.plist
 mkdir -p "${STAGE}/poplar/lib/air"
@@ -216,6 +220,8 @@ COPYFILE_DISABLE=1 tar --format ustar -cf "${DIST}/poplar-stage9c.tar" -C "${STA
 	poplar/lib/libpoplar-gl.dylib \
 	poplar/lib/libpoplar-inject.dylib \
 	poplar/lib/libpoplar-tweaks.dylib \
+	poplar/lib/libellekit.dylib \
+	poplar/lib/libellekit.LICENSE \
 	poplar/lib/TweakInject \
 	poplar/bin/gl_test \
 	poplar/lib/air \

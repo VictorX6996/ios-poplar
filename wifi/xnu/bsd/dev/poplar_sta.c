@@ -43,6 +43,8 @@ static unsigned sta_reads;                      /* ... and so many others are in
 static bool sta_on;                             /* the radio's power, as last asked for */
 static bool sta_rests;                          /* Stage 10C.35: off all the same, while the screen is; nobody is told */
 
+static bool sta_saves, asked_save;             /* Stage 10C.36: the radio sleeps between the beacons; to be told so */
+
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_power_quiet, asked_scan, asked_join, asked_leave, asked_leave_quiet;
 static struct hakios_sta_scan asked_scan_what;
@@ -74,11 +76,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, power_quiet = false, leave = false, leave_quiet = false, do_join = false, do_scan = false;
+		bool save = false, saves = false, power = false, power_on = false, power_quiet = false, leave = false, leave_quiet = false, do_join = false, do_scan = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_save || asked_leave || asked_join || asked_scan)) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
 		}
 		ops = sta_ops;
@@ -88,6 +90,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			power_on = asked_power_on;
 			power_quiet = asked_power_quiet;
 			asked_power = asked_power_quiet = false;
+		} else if (asked_save) {
+			save = true;
+			saves = sta_saves;
+			asked_save = false;
 		} else if (asked_leave) {
 			leave = true;
 			leave_quiet = asked_leave_quiet;
@@ -132,6 +138,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				asked_join = true;
 			}
 			lck_mtx_unlock(&sta_lock);
+		} else if (save) {
+			ops->save(saves);
 		} else if (leave) {
 			ops->leave();
 			if (!leave_quiet) {
@@ -180,7 +188,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
-		asked_power = asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
+		asked_power = asked_save = asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
@@ -208,6 +216,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	lck_mtx_lock(&sta_lock);
 	sta_ops = ops;
 	sta_on = true;
+	asked_save = sta_saves;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	hakios_apple80211_event(HAKIOS_STA_POWER, 1);
@@ -291,6 +300,24 @@ hakios_sta_rest(bool rest)
 	}
 	if (rest) {
 		asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
+	}
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
+	return 0;
+}
+
+int
+hakios_sta_save(bool save)
+{
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL) {
+		sta_saves = false;
+		lck_mtx_unlock(&sta_lock);
+		return ENXIO;
+	}
+	if (save != sta_saves) {
+		sta_saves = save;
+		asked_save = true;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);

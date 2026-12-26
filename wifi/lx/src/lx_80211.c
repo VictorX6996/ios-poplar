@@ -140,6 +140,7 @@ struct lx_radio {
 	volatile bool joining;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm, of the last beacon of the network joined */
+	bool saves;				/* the radio is to sleep between the beacons while joined (Stage 10C.36) */
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
 	unsigned long long joined_at;		/* nanoseconds */
@@ -1868,6 +1869,21 @@ bss_changed(struct lx_radio *radio, u64 what)
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
+/* The driver is told whether the radio may sleep between the beacons (mac80211's power save); its firmware does the rest. */
+static void
+station_saves(struct lx_radio *radio, bool on)
+{
+	struct ieee80211_vif *vif = radio->vif;
+
+	if (vif == NULL || vif->cfg.ps == on || radio->fw_down || radio->restart_needed) {
+		return;
+	}
+	radio->hw.conf.dynamic_ps_timeout = 100;	/* ms without a frame, and it sleeps */
+	vif->cfg.ps = on;
+	bss_changed(radio, BSS_CHANGED_PS);
+	printf("lx: [10C.36] the radio %s\n", on ? "sleeps between the beacons" : "stays awake");
+}
+
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
 static void
 station_leave(struct lx_radio *radio)
@@ -1897,6 +1913,7 @@ station_leave(struct lx_radio *radio)
 			lx_pause_ms(50);
 		}
 	}
+	station_saves(radio, false);
 	cancel_work_sync(&radio->group_work);
 	cancel_work_sync(&radio->ba_work);
 	station_close(radio);
@@ -2363,6 +2380,7 @@ retry_target:
 	radio->joined = true;
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
+	station_saves(radio, radio->saves);
 	return (0);
 out:
 	station_leave(radio);
@@ -2563,6 +2581,20 @@ boundary_leave(void)
 	return (0);
 }
 
+static void
+boundary_save(bool on)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || !radio->registered) {
+		return;
+	}
+	radio->saves = on;
+	if (radio->joined) {
+		station_saves(radio, on);
+	}
+}
+
 /* (on any thread: nothing here but reading) */
 static void
 boundary_state(struct hakios_sta_state *state)
@@ -2623,6 +2655,7 @@ static struct hakios_sta_ops boundary = {
 	.heard = boundary_heard,
 	.join = boundary_join,
 	.leave = boundary_leave,
+	.save = boundary_save,
 	.state = boundary_state,
 	.channels = boundary_channels,
 };

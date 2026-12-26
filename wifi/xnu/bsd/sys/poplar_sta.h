@@ -82,6 +82,7 @@ struct hakios_sta_ops {
 	int (*leave)(void);
 	void (*state)(struct hakios_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct hakios_sta_channel *channels, unsigned most);      /* what the radio may tune to */
+	void (*save)(bool on);                  /* sleep between the beacons, joined as before; kept for the next join */
 	uint8_t address[6];
 };
 
@@ -103,6 +104,7 @@ void     hakios_sta_lost(int error);                                   /* the ne
 bool     hakios_sta_present(void);
 int      hakios_sta_ask_power(bool on);
 int      hakios_sta_rest(bool rest);                                   /* off while the screen is, and on again if it was */
+int      hakios_sta_save(bool save);                                   /* the radio sleeps between the beacons */
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);
 /* ... and joined again whenever the radio is turned on, until some other network is asked for */

@@ -41,6 +41,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 /* Platform hooks answered by bsd/dev/sweet_poplar_wifi_probe.c (Stage 5B.5) */
 extern bool hakios_wifi_dsp_is_up(void);
 extern bool hakios_wifi_icnss_ready(void);
+extern bool hakios_wifi_radio_power(bool on);
 extern const uint8_t *hakios_wifi_driver_file(const char *name, uint64_t *size);
 extern bool hakios_wifi_radio_address(uint8_t *address);
 extern bool hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
@@ -242,6 +243,7 @@ lx_os_rproc_boot(void)
 }
 
 int lx_os_radio_powered(void) { return hakios_wifi_icnss_ready(); }
+int lx_os_radio_power(int on) { return hakios_wifi_radio_power(on != 0); }
 
 int
 lx_os_radio_address(unsigned char *address)

@@ -72,6 +72,8 @@ struct lx_target {
 enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE };
 
 /* A radio: what stands behind the driver's "hw" and "wiphy". There is one. */
+enum { OURS_AUTHENTICATION, OURS_ASSOCIATION, OURS_HANDSHAKE, OURS_DATA, OURS_OTHERS, OURS_KINDS };
+
 struct lx_radio {
 	void *memory;				/* all of this was allocated as one piece, which begins here */
 	struct wiphy *wiphy;
@@ -143,6 +145,13 @@ struct lx_radio {
 	bool saves;				/* the radio is to sleep between the beacons while joined (Stage 10C.36) */
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
+	/* Stage 10C.40: what became of our own frames: given to the driver, acknowledged by the access point, not */
+	struct {
+		volatile unsigned sent, heard, unheard;
+	} ours[OURS_KINDS];
+	volatile int ours_signal;		/* dBm of the last acknowledgement, 0: not said */
+	unsigned deaf;				/* joins one after the other in which the access point did not hear us */
+	unsigned cuts;				/* times the chip's power was cut for that */
 	unsigned long long joined_at;		/* nanoseconds */
 };
 
@@ -515,9 +524,38 @@ linuxkpi_ieee80211_handle_wake_tx_queue(struct ieee80211_hw *hw, struct ieee8021
 {
 }
 
+/* Which of our frames this is (OURS_...). */
+static unsigned
+ours_kind(struct sk_buff *skb)
+{
+	const uint8_t *f = skb->data;
+
+	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
+		return (skb->len >= 14 && f[12] == 0x88 && f[13] == 0x8e ? OURS_HANDSHAKE : OURS_DATA);
+	}
+	return (skb->len < 24 ? OURS_OTHERS : f[0] == 0xb0 ? OURS_AUTHENTICATION : f[0] == 0x00 ? OURS_ASSOCIATION : OURS_OTHERS);
+}
+
+/* The driver's word on a frame of ours: the access point has acknowledged it, or not. */
+static void
+ours_done(struct lx_radio *radio, struct sk_buff *skb, const struct ieee80211_tx_info *info)
+{
+	unsigned kind = ours_kind(skb);
+
+	if (info->flags & IEEE80211_TX_STAT_ACK) {
+		__sync_add_and_fetch(&radio->ours[kind].heard, 1);
+		if (info->status.flags & IEEE80211_TX_STATUS_ACK_SIGNAL_VALID) {
+			radio->ours_signal = (int)info->status.ack_signal;
+		}
+	} else {
+		__sync_add_and_fetch(&radio->ours[kind].unheard, 1);
+	}
+}
+
 void
 linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
+	ours_done(radio_of(hw), skb, IEEE80211_SKB_CB(skb));
 	dev_kfree_skb_any(skb);
 }
 
@@ -525,6 +563,7 @@ void
 linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
 {
 	if (status->skb != NULL) {
+		ours_done(radio_of(hw), status->skb, IEEE80211_SKB_CB(status->skb));
 		dev_kfree_skb_any(status->skb);
 	}
 }
@@ -532,6 +571,7 @@ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_st
 void
 linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
 {
+	__sync_add_and_fetch(&radio_of(hw)->ours[ours_kind(skb)].unheard, 1);
 	dev_kfree_skb_any(skb);
 }
 
@@ -798,6 +838,7 @@ frame_send(struct lx_radio *radio, struct sk_buff *skb)
 		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	}
 
+	__sync_add_and_fetch(&radio->ours[ours_kind(skb)].sent, 1);
 	radio->ops->tx(&radio->hw, &control, skb);
 }
 
@@ -1049,6 +1090,11 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 		answer = ANSWER_GONE;
 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
 		if (radio->joined) {
+			unsigned long long lasted = (lx_os_nanoseconds() - radio->joined_at) / 1000000ull;
+
+			lx_tell("lx: [10C.40] that network had been joined for %llu ms; of %u frames of ours %u were acknowledged, %u not\n",
+			    lasted, radio->ours[OURS_DATA].sent, radio->ours[OURS_DATA].heard, radio->ours[OURS_DATA].unheard);
+			radio->deaf = lasted < 10000 ? radio->deaf + 1 : 0;
 			radio->joined = false;
 			radio->last_error = ECONNRESET;
 			lx_os_net_link(0);
@@ -1893,6 +1939,9 @@ station_leave(struct lx_radio *radio)
 	int state = radio->reached;
 
 	if (radio->joined) {
+		if (lx_os_nanoseconds() - radio->joined_at >= 10000000000ull) {
+			radio->deaf = 0;
+		}
 		radio->joined = false;
 		lx_os_net_link(0);
 	}
@@ -2391,6 +2440,90 @@ out:
 	return (error);
 }
 
+/* ---- a join that is not heard (Stage 10C.40) -------------------------------------------------------------- */
+
+/*
+ * In some boots the access point does not hear us for minutes, though we hear it well (10C.39: 24 of 31 joins failed).
+ * iOS was told "wrong passphrase" for the handshakes that failed so, and stops joining a network by itself after that.
+ * Now the driver's word on each of our frames decides: a handshake whose messages were not acknowledged is no wrong
+ * passphrase, it is a time-out, and the join is tried again. When starting the firmware anew (station_down() and
+ * station_up()) did not help twice, the chip's power is cut as well, which Linux does at every stop.
+ */
+#define JOIN_TRIES      3u
+#define JOIN_MS         7000ull		/* no further try begins after that */
+#define CUTS_MOST       3u		/* in one boot */
+
+extern volatile bool lx_radio_cut;
+
+static void
+ours_say(const struct lx_radio *radio, int error)
+{
+	lx_tell("lx: [10C.40] our frames in this join (%d), sent, acknowledged, not: authentication %u %u %u, association %u %u %u, "
+	    "handshake %u %u %u; the last acknowledgement at %d dBm\n", error, radio->ours[0].sent, radio->ours[0].heard,
+	    radio->ours[0].unheard, radio->ours[1].sent, radio->ours[1].heard, radio->ours[1].unheard, radio->ours[2].sent,
+	    radio->ours[2].heard, radio->ours[2].unheard, radio->ours_signal);
+}
+
+/* Did this join fail because we were not heard? */
+static bool
+join_unheard(const struct lx_radio *radio, int error)
+{
+	if (error == ETIMEDOUT) {
+		return (true);
+	}
+	return (error == EAUTH && radio->handshake != LX_WPA_BAD && radio->ours[OURS_HANDSHAKE].sent != 0 &&
+	    2 * radio->ours[OURS_HANDSHAKE].heard < radio->ours[OURS_HANDSHAKE].sent);
+}
+
+static int
+station_join_heard(struct lx_radio *radio, const struct hakios_sta_join *what)
+{
+	unsigned long long began = lx_os_nanoseconds();
+	int error = 0;
+
+	for (unsigned attempt = 0; attempt < JOIN_TRIES; attempt++) {
+		if (attempt != 0 && lx_os_nanoseconds() - began > JOIN_MS * 1000000ull) {
+			break;
+		}
+		if (radio->deaf >= 2 && radio->cuts < CUTS_MOST && !radio->fw_down && !radio->restart_needed &&
+		    lx_os_option("wifi_power_cut")) {
+			radio->cuts++;
+			radio->deaf = 0;
+			lx_tell("lx: [10C.40] the access point does not hear us: the radio chip's power is cut (%u of %u)\n",
+			    radio->cuts, CUTS_MOST);
+			if (radio->sta != NULL) {
+				station_leave(radio);
+			}
+			lx_radio_cut = true;
+			station_down(radio);
+			lx_radio_cut = false;
+			if ((error = station_up(radio)) != 0) {
+				return (error);
+			}
+		}
+		bzero(radio->ours, sizeof(radio->ours));
+		radio->ours_signal = 0;
+		radio->handshake = LX_WPA_NOTHING;
+		error = station_join(radio, what);
+		if (error == ENOENT || error == ENOTSUP || error == EINVAL) {
+			break;				/* (not heard, or not to be joined: nothing of ours was sent) */
+		}
+		ours_say(radio, error);
+		if (error == 0 || !join_unheard(radio, error)) {
+			break;
+		}
+		error = ETIMEDOUT;			/* (never "wrong passphrase", where we were not heard) */
+		if (radio->target.signal < -75) {
+			break;				/* far away: no wonder, and no reason to cut the power */
+		}
+		radio->deaf++;
+		if (radio->fw_down || radio->restart_needed) {
+			break;
+		}
+	}
+	return (error);
+}
+
 /* ---- for the rest of the layer ---------------------------------------------------------------------------- */
 
 /* Join the network the kernel was given the name and passphrase of. 0 when frames can pass, or an errno. */
@@ -2561,7 +2694,7 @@ boundary_join(const struct hakios_sta_join *what)
 		return (ENXIO);
 	}
 	radio->joining = true;
-	error = station_join(radio, what);
+	error = station_join_heard(radio, what);
 	radio->last_error = error;
 	radio->joining = false;
 	return (error);

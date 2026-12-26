@@ -16,10 +16,10 @@ index f2d8bf8..b5c4b50 100644
  #
 diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe.c
 new file mode 100644
-index 0000000..fc1288e
+index 0000000..ab946da
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,11600 @@
+@@ -0,0 +1,11632 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -11049,6 +11049,7 @@ index 0000000..fc1288e
 +
 +bool hakios_wifi_dsp_is_up(void);
 +bool hakios_wifi_icnss_ready(void);
++bool hakios_wifi_radio_power(bool on);
 +const uint8_t *hakios_wifi_driver_file(const char *name, uint64_t *size);
 +bool hakios_wifi_radio_address(uint8_t *address);
 +bool hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
@@ -11078,6 +11079,37 @@ index 0000000..fc1288e
 +hakios_wifi_icnss_ready(void)
 +{
 +	return s5b.wlfw_fw_ready && !s5b.mpss_err_fatal_dumped;
++}
++
++/*
++ * Stage 10C.40: the radio chip's supplies and clock, off or on. Only while the Wi-Fi firmware is in its mode OFF: Sony's
++ * icnss.c (icnss_hw_power_off(), icnss_hw_power_on()) and Linux's ath10k do the same there, clock first, then the
++ * supplies from the last to the first. Nothing but this chip is on L5, L7, L17 and L25 (msm8998.dtsi).
++ */
++bool
++hakios_wifi_radio_power(bool on)
++{
++	static const struct {
++		unsigned ldo;
++		uint32_t uv;
++	} rails[] = { { 5, 800000u }, { 7, 1800000u }, { 17, 1304000u }, { 25, 3312000u } };
++	const unsigned count = sizeof(rails) / sizeof(rails[0]);
++	bool ok = true;
++
++	if (on) {
++		for (unsigned i = 0; i < count; i++) {
++			ok &= poplar_rpm_ldoa_hpm(rails[i].ldo, rails[i].uv);
++		}
++		ok &= poplar_rpm_clka(5, 1u);
++	} else {
++		ok &= poplar_rpm_clka(5, 0u);
++		for (unsigned i = count; i-- > 0;) {
++			ok &= poplar_rpm_ldoa(rails[i].ldo, 0u);
++		}
++	}
++	delay(5000);
++	printf("WIFI PROBE: [10C.40] the radio chip's power is %s: %s\n", on ? "ON" : "OFF", ok ? "ok" : "NOT ALL ANSWERED");
++	return ok;
 +}
 +
 +const uint8_t *
@@ -11128,7 +11160,7 @@ index 0000000..fc1288e
 +		const char *name;
 +		unsigned value;
 +	} stands_for[] = {
-+		{ "wifi_keep", 1u }, { "wifi_ba", 1u }, { "wifi_wide", 1u },
++		{ "wifi_keep", 1u }, { "wifi_ba", 1u }, { "wifi_wide", 1u }, { "wifi_power_cut", 1u },
 +	};
 +	int value = 0;
 +

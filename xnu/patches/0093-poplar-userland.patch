@@ -2349,7 +2349,7 @@ index 0000000..b7f8ec5
 +
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 90e68bb..eff3f2b 100644
+index 90e68bb..2d1766a 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -824,6 +824,10 @@ vfs_notify_mount(vnode_t pdvp)
@@ -2376,7 +2376,73 @@ index 90e68bb..eff3f2b 100644
  	return error;
  }
  
-@@ -14579,3 +14589,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+@@ -3502,6 +3512,38 @@ out:
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * "On My iPhone" in Files: fileproviderd keeps its files only on a volume whose statfs says "apfs"
++ * (-[FPDVolume isEligibleForFPFS:]); ours is "hfs", so it made no local storage at all. To that program alone the root
++ * volume is named "apfs"; the kernel's own checks and every other program go on seeing "hfs". The idea is HakIOS's
++ * (fs/ramfs/ramfs.c, var_apfs), after the OnePlus Nord 2 port's piece 0734. var_apfs=0 turns it off.
++ */
++static TUNABLE(uint32_t, sweet_var_apfs, "var_apfs", 1);
++
++static const char *
++sweet_fstypename(struct mount *mp, const char *name)
++{
++	static bool said;
++	char who[MAXCOMLEN + 1];
++
++	if (sweet_var_apfs == 0 || !(mp->mnt_flag & MNT_ROOTFS) || strcmp(name, "hfs") != 0) {
++		return name;
++	}
++	proc_selfname(who, sizeof(who));
++	if (strcmp(who, "fileproviderd") != 0) {
++		return name;
++	}
++	if (!said) {
++		said = true;
++		printf("SWEET FILES: [10C.40] the root volume is named \"apfs\" to fileproviderd, for \"On My iPhone\"\n");
++	}
++	return "apfs";
++}
++#else
++#define sweet_fstypename(mp, name) (name)
++#endif
++
+ void
+ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ {
+@@ -3525,7 +3567,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
+ 		strlcpy(&sfs->f_fstypename[0], &mp->fstypename_override[0], MFSTYPENAMELEN);
+ 	} else {
+-		strlcpy(&sfs->f_fstypename[0], &vsfs->f_fstypename[0], MFSTYPENAMELEN);
++		strlcpy(&sfs->f_fstypename[0], sweet_fstypename(mp, &vsfs->f_fstypename[0]), MFSTYPENAMELEN);
+ 	}
+ 	strlcpy(&sfs->f_mntonname[0], &vsfs->f_mntonname[0], MAXPATHLEN);
+ 	strlcpy(&sfs->f_mntfromname[0], &vsfs->f_mntfromname[0], MAXPATHLEN);
+@@ -13614,7 +13656,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
+ 			strlcpy(&sfs.f_fstypename[0], &mp->fstypename_override[0], MFSNAMELEN);
+ 		} else {
+-			strlcpy(&sfs.f_fstypename[0], &sfsp->f_fstypename[0], MFSNAMELEN);
++			strlcpy(&sfs.f_fstypename[0], sweet_fstypename(mp, &sfsp->f_fstypename[0]), MFSNAMELEN);
+ 		}
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+ 		strlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);
+@@ -13692,7 +13734,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
+ 			strlcpy(&sfs.f_fstypename[0], &mp->fstypename_override[0], MFSNAMELEN);
+ 		} else {
+-			strlcpy(&sfs.f_fstypename[0], &sfsp->f_fstypename[0], MFSNAMELEN);
++			strlcpy(&sfs.f_fstypename[0], sweet_fstypename(mp, &sfsp->f_fstypename[0]), MFSNAMELEN);
+ 		}
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+ 		strlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);
+@@ -14579,3 +14621,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
  
  	return error;
  }

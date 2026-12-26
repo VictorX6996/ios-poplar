@@ -242,6 +242,7 @@ jobs:
           if [ "${WIFI_ATH10K:-1}" != "0" ]; then
             test -f xnu/bsd/poplar_ath10k/ath10k.o
             strings xnu/bsd/poplar_ath10k/ath10k.o | grep -q 'cycling radio and retrying on 20 MHz'
+            strings xnu/bsd/poplar_ath10k/ath10k.o | grep -q '\[10C.40\] our frames in this join'
           fi
           grep -q 'SWEET_RESERVE_HOLE_START' xnu/osfmk/arm64/arm_vm_init.c
           grep -q '0x0ffa00000ULL' xnu/osfmk/vm/vm_resident.c
@@ -304,6 +305,8 @@ jobs:
           grep -q 'poplar_panel_reset(void)' xnu/bsd/dev/sweet_poplar_touch.c
           grep -q 'AppleCLCD::panelStart(void)' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '"screen_rest", 43' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '"var_apfs", 1' xnu/bsd/vfs/vfs_syscalls.c
+          grep -q 'hakios_wifi_radio_power(bool on)' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           if grep -rq 'clocks_run_say' xnu/bsd/dev xnu/iokit/Kernel/arm; then exit 1; fi
           grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c
           grep -q 'sweet_hold_start(p, uap->path)' xnu/bsd/kern/kern_exec.c

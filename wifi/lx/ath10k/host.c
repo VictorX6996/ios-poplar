@@ -99,8 +99,32 @@ int devm_regulator_bulk_get(struct device *dev, int count, struct regulator_bulk
 	}
 	return lx_os_radio_powered() ? 0 : -ENODEV;
 }
-int regulator_bulk_enable(int count, struct regulator_bulk_data *rails) { return count == 5 && rails && lx_os_radio_powered() ? 0 : -ENODEV; }
-int regulator_bulk_disable(int count, struct regulator_bulk_data *rails) { return count == 5 && rails ? 0 : -EINVAL; }
+/*
+ * Linux cuts the chip's power at every stop. Here it stays on, except where lx_80211.c asks for a cut (lx_radio_cut): then
+ * the supplies and the clock go off together, at the end of ath10k_snoc_hif_power_down(), with the firmware in mode OFF.
+ */
+volatile bool lx_radio_cut;
+static bool rails_off;
+int regulator_bulk_enable(int count, struct regulator_bulk_data *rails)
+{
+	if (count != 5 || !rails || !lx_os_radio_powered()) return -ENODEV;
+	if (rails_off) {
+		if (!lx_os_radio_power(1) && !lx_os_radio_power(1)) return -EIO;
+		rails_off = false;
+		lx_pause_ms(20);
+	}
+	return 0;
+}
+int regulator_bulk_disable(int count, struct regulator_bulk_data *rails)
+{
+	if (count != 5 || !rails) return -EINVAL;
+	if (lx_radio_cut && !rails_off && lx_os_radio_powered()) {
+		rails_off = true;
+		(void)lx_os_radio_power(0);
+		lx_pause_ms(200);
+	}
+	return 0;
+}
 int devm_clk_bulk_get_optional(struct device *dev, int count, struct clk_bulk_data *clocks)
 {
 	if (dev != &phone.dev || count != 2 || !clocks) return -EINVAL;

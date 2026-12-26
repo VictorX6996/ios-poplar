@@ -102,6 +102,7 @@ void     hakios_sta_lost(int error);                                   /* the ne
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     hakios_sta_present(void);
 int      hakios_sta_ask_power(bool on);
+int      hakios_sta_rest(bool rest);                                   /* off while the screen is, and on again if it was */
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);
 /* ... and joined again whenever the radio is turned on, until some other network is asked for */

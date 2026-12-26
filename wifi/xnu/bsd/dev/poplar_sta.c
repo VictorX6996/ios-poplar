@@ -41,9 +41,10 @@ static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
 static unsigned sta_reads;                      /* ... and so many others are in its state() */
 static bool sta_on;                             /* the radio's power, as last asked for */
+static bool sta_rests;                          /* Stage 10C.35: off all the same, while the screen is; nobody is told */
 
 /* what has been asked for and not begun */
-static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave, asked_leave_quiet;
+static bool asked_power, asked_power_on, asked_power_quiet, asked_scan, asked_join, asked_leave, asked_leave_quiet;
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -73,7 +74,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, leave_quiet = false, do_join = false, do_scan = false;
+		bool power = false, power_on = false, power_quiet = false, leave = false, leave_quiet = false, do_join = false, do_scan = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
@@ -85,7 +86,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		if (asked_power) {
 			power = true;
 			power_on = asked_power_on;
-			asked_power = false;
+			power_quiet = asked_power_quiet;
+			asked_power = asked_power_quiet = false;
 		} else if (asked_leave) {
 			leave = true;
 			leave_quiet = asked_leave_quiet;
@@ -117,9 +119,15 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (!power_on && was_joined) {
 				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
 			}
-			hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
+			if (power_quiet) {
+				printf("wifi: [10C.35] the radio %s with the screen: %d\n", power_on ? "is on again" : "went off", error);
+			}
+			/* (coming back is told, for a network to be looked for) */
+			if (!power_quiet || power_on) {
+				hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
+			}
 			lck_mtx_lock(&sta_lock);
-			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
+			if (error == 0 && power_on && !sta_rests && standing.ssid_length != 0 && !asked_join) {
 				asked_join_what = standing;
 				asked_join = true;
 			}
@@ -210,7 +218,7 @@ hakios_sta_lost(int error)
 {
 	hakios_apple80211_event(HAKIOS_STA_LINK, error != 0 ? error : ECONNRESET);
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops != NULL && sta_on && !asked_power && !asked_join && !asked_leave) {
+	if (sta_ops != NULL && sta_on && !sta_rests && !asked_power && !asked_join && !asked_leave) {
 		asked_leave = true;
 		asked_leave_quiet = true;
 		thread_wakeup((event_t)&sta_ops);
@@ -252,9 +260,36 @@ hakios_sta_ask_power(bool on)
 		return ENXIO;
 	}
 	sta_on = on;
+	if (sta_rests) {
+		lck_mtx_unlock(&sta_lock);
+		return 0;                       /* done when the rest ends */
+	}
 	asked_power = true;
 	asked_power_on = on;
+	asked_power_quiet = false;
 	if (!on) {
+		asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
+	}
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
+	return 0;
+}
+
+int
+hakios_sta_rest(bool rest)
+{
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL || rest == sta_rests || (rest && !sta_on)) {
+		sta_rests = sta_rests && rest;
+		lck_mtx_unlock(&sta_lock);
+		return ENXIO;
+	}
+	sta_rests = rest;
+	if (rest || sta_on) {
+		asked_power = asked_power_quiet = true;
+		asked_power_on = !rest;
+	}
+	if (rest) {
 		asked_scan = asked_join = asked_leave = asked_leave_quiet = false;
 	}
 	lck_mtx_unlock(&sta_lock);
@@ -266,9 +301,9 @@ int
 hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 {
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops == NULL || !sta_on) {
+	if (sta_ops == NULL || !sta_on || sta_rests) {
 		lck_mtx_unlock(&sta_lock);
-		return sta_ops == NULL ? ENXIO : ENETDOWN;
+		return sta_ops == NULL ? ENXIO : sta_on ? EBUSY : ENETDOWN;
 	}
 	asked_scan_what = *what;
 	asked_scan = true;
@@ -294,9 +329,9 @@ int
 hakios_sta_ask_join(const struct hakios_sta_join *what)
 {
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops == NULL || !sta_on) {
+	if (sta_ops == NULL || !sta_on || sta_rests) {
 		lck_mtx_unlock(&sta_lock);
-		return sta_ops == NULL ? ENXIO : ENETDOWN;
+		return sta_ops == NULL ? ENXIO : sta_on ? EBUSY : ENETDOWN;
 	}
 	if (standing.ssid_length != 0) {
 		fallback = standing;

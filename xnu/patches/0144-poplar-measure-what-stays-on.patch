@@ -1,0 +1,533 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+index 0422fc5..1e6d8ee 100644
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -2210,6 +2210,16 @@ static struct {
+ 	uint64_t looked, told;
+ } music;
+ 
++/* Stage 10C.35: with the screen off the stream is closed and the codec without clock, to see what they cost. */
++static uint32_t music_rest_wanted;
++static bool music_rests;
++
++void
++poplar_audio_rest(bool rest)
++{
++	__atomic_store_n(&music_rest_wanted, rest, __ATOMIC_RELAXED);
++}
++
+ /*
+  * In place of the speaker protection that Android has in the DSP; after HakiOS's drivers/board/guard.c.
+  * Full scale here is about 1 dB below Android's (GAIN_LAST), so the limits below are that much stricter than HakiOS's.
+@@ -3473,6 +3483,10 @@ music_play(uint32_t handle)
+ 			}
+ 		}
+ 		good = good && tone_feed() && tone.on && stream.refused == 0 && dsp_alive();
++		if (good && !wanted && !amps_powered && __atomic_load_n(&music_rest_wanted, __ATOMIC_RELAXED)) {
++			music_rests = true;
++			break;
++		}
+ 		if (good) {
+ 			listen();
+ 			router_hello();
+@@ -3509,6 +3523,16 @@ play_music(void)
+ 		printf("SWEET ADSP: [SPK5] start %u: what iOS plays, to the speakers\n", tries);
+ 		music.refused = false;
+ 		(void)with_speakers(music_stream);
++		if (music_rests) {
++			printf("SWEET ADSP: [10C.35] the sound rests: the stream is closed, the codec off\n");
++			while (__atomic_load_n(&music_rest_wanted, __ATOMIC_RELAXED) && dsp_alive()) {
++				listen();
++				router_hello();
++				sleep_ms(20);
++			}
++			music_rests = false;
++			continue;
++		}
+ 		failed += !music.refused;
+ 		sleep_ms(music.refused ? 200 : 2000);
+ 	}
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+index 04c09e4..64a4f48 100644
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -1576,6 +1576,51 @@ cpu_look(void)
+ 	md->release();
+ }
+ 
++/* The core's power and clock; `cfg' is the clock's source once it runs, 0: as it is. (Stage 10C.35: also after poplar_gpu_off().) */
++static bool
++gx_power_on(uint32_t cfg)
++{
++	/* GPU_GX GDSC + reset + CRC bypass + GFX3D CBCR (clock-gpu-8998.c enable_gfx_crc). */
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 1u);
++	IODelay(2);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 0u);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, 0, (1u << 4));
++	IODelay(2);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 4), 0);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 0), 0);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_SW_COLLAPSE, 0);
++	IODelay(10);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
++		IOLog("SWEET GPU: [d14g14] GPU_GX GDSC timeout (0x%08x)\n",
++		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR));
++		return false;
++	}
++	g_gx_on = true;
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_RETAIN_PERIPH | CBCR_EN);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
++		IOLog("SWEET GPU: [d14g14] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
++		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR));
++		return false;
++	}
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_MND_CFG, 0x00015010u);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_SID_FSM, 0x00800000u);
++	IODelay(10);
++	if (cfg != 0u) {
++		/*
++		 * Stage 10C.26: gpu_pll0_out_even / 1, at twice the core's clock, as every row of Sony's
++		 * ftbl_gfx3d_clk_src_v2 has it. It was once the core's clock, and the core ran at half of it.
++		 */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, cfg);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++		if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u)) {
++			IOLog("SWEET GPU: [10C.26] the core does not take the PLL's clock\n");
++			return false;
++		}
++		IODelay(10);
++	}
++	return true;
++}
++
+ static bool
+ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
+ {
+@@ -1672,44 +1717,9 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
+ 	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
+ 
+-	/* GPU_GX GDSC + reset + CRC bypass + GFX3D CBCR (clock-gpu-8998.c enable_gfx_crc). */
+-	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 1u);
+-	IODelay(2);
+-	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_BCR, 0u);
+-	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, 0, (1u << 4));
+-	IODelay(2);
+-	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 4), 0);
+-	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, (1u << 0), 0);
+-	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_SW_COLLAPSE, 0);
+-	IODelay(10);
+-	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, GDSC_PWR_ON, 1000u)) {
+-		IOLog("SWEET GPU: [d14g14] GPU_GX GDSC timeout (0x%08x)\n",
+-		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR));
++	if (!gx_power_on(pll_locked ? (1u << 8) | 1u : 0u)) {
+ 		return false;
+ 	}
+-	g_gx_on = true;
+-	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_RETAIN_PERIPH | CBCR_EN);
+-	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
+-		IOLog("SWEET GPU: [d14g14] GPUCC_GFX3D_CBCR stays off (0x%08x)\n",
+-		    mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR));
+-		return false;
+-	}
+-	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_MND_CFG, 0x00015010u);
+-	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_SID_FSM, 0x00800000u);
+-	IODelay(10);
+-	if (pll_locked) {
+-		/*
+-		 * Stage 10C.26: gpu_pll0_out_even / 1, at twice the core's clock, as every row of Sony's
+-		 * ftbl_gfx3d_clk_src_v2 has it. It was once the core's clock, and the core ran at half of it.
+-		 */
+-		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (1u << 8) | 1u);
+-		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
+-		if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u)) {
+-			IOLog("SWEET GPU: [10C.26] the core does not take the PLL's clock\n");
+-			return false;
+-		}
+-		IODelay(10);
+-	}
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_DD_WRAP_CTRL, 0, 1u);
+ 
+ 	/* Map A540 core MMIO and check RBBM_STATUS, VBIF_VERSION, and ALWAYSON_COUNTER. */
+@@ -2413,6 +2423,14 @@ poplar_adreno_init(void)
+  */
+ #define GPU_REST_MV     668u
+ static bool g_resting;
++/*
++ * Stage 10C.35: also its power taken away, to see what the rest of the rest costs. All that is in the core is lost;
++ * it comes back as after a hang (gpu_restart()).
++ */
++#define GPU_OFFS        3u              /* so many times in a boot: if something keeps waking it, that is no rest */
++static bool g_off;
++static uint32_t g_offs, g_off_cfg;
++static bool gpu_restart(const char *why);
+ 
+ static void
+ gpu_awake(void)
+@@ -2420,14 +2438,14 @@ gpu_awake(void)
+ 	if (!g_resting) {
+ 		return;
+ 	}
+-	if (g_active_mv > GPU_REST_MV) {
++	if (g_off || g_active_mv > GPU_REST_MV) {
+ 		int rc = -1;
+ 		uint8_t st1 = 0;
+ 
+ 		for (int tries = 0; tries < 5 && rc != 0; tries++) {
+ 			rc = sweet_spmi_set_pm8005_s1(g_active_mv, true);
+ 		}
+-		IODelay(200);
++		IODelay(g_off ? 600 : 200);
+ 		for (uint32_t i = 0; i < 200u && (st1 & 0x80u) == 0u; i++) {
+ 			IODelay(10);
+ 			(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x08u, &st1);
+@@ -2436,6 +2454,15 @@ gpu_awake(void)
+ 			IOLog("SWEET GPU: [10C.31] the voltage does not come back: rc=%d status=0x%x\n", rc, st1);
+ 		}
+ 	}
++	if (g_off) {
++		bool on = gx_power_on(g_off_cfg) || gx_power_on(g_off_cfg);
++
++		g_off = g_resting = false;
++		if (!on || !gpu_restart("after its power was off")) {
++			IOLog("SWEET GPU: [10C.35] THE GPU DOES NOT COME BACK (power %s)\n", on ? "on" : "NOT on");
++		}
++		return;
++	}
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_EN);
+ 	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
+ 		IOLog("SWEET GPU: [10C.31] the clock does not come back\n");
+@@ -2467,6 +2494,56 @@ poplar_gpu_rest(void)
+ 	return rests;
+ }
+ 
++/* Stage 10C.35: a resting GPU without power, its supply off too. True while it is so. */
++bool
++poplar_gpu_off(void)
++{
++	if (!g_ready || g_hw_lock == NULL || g_gpu == NULL || g_gpucc == NULL) {
++		return false;
++	}
++	IOLockLock(g_hw_lock);
++	if (!g_off && g_resting && g_offs < GPU_OFFS) {
++		gpu_awake();
++		gpu_wr(0x3080u, 0xfu);  /* A5XX_VBIF_XIN_HALT_CTRL0: nothing more to memory */
++		bool quiet = mmio_poll("gpu", GPU_PA, g_gpu, 4u * 0x3081u, 0xfu, 0xfu, 10000u);
++		gpu_wr(0x3080u, 0u);
++		g_offs++;
++		if (quiet) {
++			g_off_cfg = mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR);
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_EN, 0);
++			(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, CBCR_CLK_OFF, 500u);
++			mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, 0u);  /* CXO */
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++			(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, 0, GDSC_SW_COLLAPSE);
++			bool down = mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_GDSCR, GDSC_PWR_ON, 0, 1000u);
++			mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GX_DOMAIN_MISC, 0, 1u);      /* its outputs held */
++			int rc = down ? sweet_spmi_set_pm8005_s1(GPU_REST_MV, false) : -1;
++			g_off = g_resting = true;
++			IOLog("SWEET GPU: [10C.35] the core's power is %s, its supply %s (clock was 0x%x)\n", down ? "off" : "STILL ON",
++			    rc == 0 ? "off" : "STILL ON", g_off_cfg);
++		} else {
++			IOLog("SWEET GPU: [10C.35] its bus does not fall quiet: the power stays on\n");
++		}
++	}
++	bool is_off = g_off;
++	IOLockUnlock(g_hw_lock);
++	return is_off;
++}
++
++/* ... and with power again, before anybody has to wait for it. */
++void
++poplar_gpu_on(void)
++{
++	if (g_ready && g_hw_lock != NULL) {
++		IOLockLock(g_hw_lock);
++		if (g_off) {
++			gpu_awake();
++		}
++		IOLockUnlock(g_hw_lock);
++	}
++}
++
+ bool
+ poplar_gpu_ready(void)
+ {
+@@ -2619,27 +2696,10 @@ poplar_gpu_report(const char *why)
+ 	}
+ }
+ 
+-/*
+- * Puts a core that has stopped back to where bring-up left it, and gives up everything it had
+- * been given. The caller has seen no fence complete for seconds and keeps other submitters out.
+- *
+- * RBBM_SW_RESET_CMD and then the whole start again is what Linux does (a5xx_recover,
+- * a5xx_hw_init). The command processor and the bus are stopped first, so that no transfer is
+- * under way when the reset comes; a bus that will not stop is reset all the same, the GPU
+- * being lost otherwise. The SMMU is outside the core and keeps its tables. TrustZone keeps the
+- * zap shader and is asked to set it up again.
+- *
+- * The smoke test at the end writes the last submission's number as the fence, so every wait
+- * ends: the submission that hung and those behind it did not run and never will.
+- */
+-bool
+-poplar_gpu_recover(void)
++/* The core reset and set up anew, g_hw_lock held. */
++static bool
++gpu_restart(const char *why)
+ {
+-	if (!g_ready || g_hw_lock == NULL) {
+-		return false;
+-	}
+-	IOLockLock(g_hw_lock);
+-	gpu_awake();
+ 	uint32_t done = 0, last = g_seqno;
+ 	uint64_t began = mach_absolute_time(), ns = 0, res = 0;
+ 
+@@ -2669,8 +2729,33 @@ poplar_gpu_recover(void)
+ 		sweet_dcache_clean((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+-	IOLog("SWEET GPU: [10C.1] core reset %s in %llu ms: bus quiet=%d rbccu=%d sptp=%d zap st=0x%llx res=0x%llx, fences %u..%u given up\n",
+-	    ok ? "OK" : "FAILED", ns / NSEC_PER_MSEC, quiet, rbccu_ok, sptp_ok, st, res, done + 1u, last);
++	IOLog("SWEET GPU: [10C.1] core reset %s %s in %llu ms: bus quiet=%d rbccu=%d sptp=%d zap st=0x%llx res=0x%llx, fences %u..%u given up\n",
++	    why, ok ? "OK" : "FAILED", ns / NSEC_PER_MSEC, quiet, rbccu_ok, sptp_ok, st, res, done + 1u, last);
++	return ok;
++}
++
++/*
++ * Puts a core that has stopped back to where bring-up left it, and gives up everything it had
++ * been given. The caller has seen no fence complete for seconds and keeps other submitters out.
++ *
++ * RBBM_SW_RESET_CMD and then the whole start again is what Linux does (a5xx_recover,
++ * a5xx_hw_init). The command processor and the bus are stopped first, so that no transfer is
++ * under way when the reset comes; a bus that will not stop is reset all the same, the GPU
++ * being lost otherwise. The SMMU is outside the core and keeps its tables. TrustZone keeps the
++ * zap shader and is asked to set it up again.
++ *
++ * The smoke test at the end writes the last submission's number as the fence, so every wait
++ * ends: the submission that hung and those behind it did not run and never will.
++ */
++bool
++poplar_gpu_recover(void)
++{
++	if (!g_ready || g_hw_lock == NULL) {
++		return false;
++	}
++	IOLockLock(g_hw_lock);
++	gpu_awake();
++	bool ok = gpu_restart("after a hang");
+ 	IOLockUnlock(g_hw_lock);
+ 	return ok;
+ }
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 641b4cf..6936515 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -27,6 +27,10 @@ extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t val);
+ /* Sony Xperia XZ1 (poplar) PMI8998 SID 2 constants (dtb/live.dtb + Sony lineage-21). */
+ static const unsigned kPoplarSpmiSid      = 2u;
+ static const unsigned kPoplarDesignMah    = 2792u; /* somc,initial-capacity-uah = 2792000 */
++extern "C" volatile int sweet_battery_ma;
++extern "C" volatile uint32_t sweet_battery_cable, sweet_battery_looks;
++volatile int sweet_battery_ma;
++volatile uint32_t sweet_battery_cable, sweet_battery_looks;
+ extern "C" volatile uint32_t sweet_screen_off;    /* bsd/dev/sweet_cpufreq.c */
+ static const unsigned kPoplarPollMs       = 10000u;
+ static const unsigned kPoplarDetectPollMs = 2000u;
+@@ -1651,6 +1655,9 @@ SweetBattery::pollLocked(void)
+ 
+ 	/* Stage 10C.31: the current over a minute, and how much of it the screen was off for (fLock held) */
+ 	static int minuteMa, minuteLooks, minuteOff;
++	sweet_battery_ma = currentValid ? ma : 0;       /* Stage 10C.35: for the screen's rest */
++	sweet_battery_cable = external ? 1u : 0u;
++	sweet_battery_looks++;
+ 	minuteMa += ma;
+ 	minuteOff += sweet_screen_off != 0u ? 1 : 0;
+ 	if (++minuteLooks >= 6) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 51b0265..5c0def0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -419,10 +419,16 @@ static uint64_t gSweetBasePA;
+ static void sweet_sync_thread(void *, wait_result_t);
+ /* Stage 10C.31, what rests with the screen off: 1 processors (no faster than 1056 MHz), 2 the GPU, 4 the panel */
+ /* bits: 1 the processors, 2 the GPU, 4 the panel (not since Stage 10C.33: the display hung after its pictures were stopped),
+- * 8 less asked of the RPM (Stage 10C.34) */
+-static TUNABLE(uint32_t, gScreenRest, "screen_rest", 11);
++ * 8 less asked of the RPM (Stage 10C.34), 16 one part off after another, once, to measure them (Stage 10C.35) */
++static TUNABLE(uint32_t, gScreenRest, "screen_rest", 27);
+ extern "C" volatile uint32_t sweet_screen_off, sweet_screen_back;       /* bsd/dev/sweet_cpufreq.c */
+ extern "C" bool poplar_gpu_rest(void);
++extern "C" bool poplar_gpu_off(void);
++extern "C" void poplar_gpu_on(void);
++extern "C" void poplar_audio_rest(bool rest);
++extern "C" int hakios_sta_rest(bool rest);
++extern "C" volatile int sweet_battery_ma;
++extern "C" volatile uint32_t sweet_battery_cable, sweet_battery_looks;
+ extern "C" bool poplar_rpm_rest(unsigned step, bool low);
+ extern "C" void poplar_clocks_look(const char *when);
+ static uint32_t gSweetStride;   /* VIG_0's strides as the boot loader set them; 0: they never change */
+@@ -2190,7 +2196,7 @@ AppleCLCD::restMain(void *self, __unused wait_result_t result)
+ #define LOW_LATER_S             5u
+ static unsigned gLow;                   /* how many steps down we are; rest()'s thread alone uses these */
+ static unsigned gLowMost = LOW_STEPS;   /* how many may be taken: fewer once one was refused */
+-static bool gLowKnown;
++static bool gLowKnown = true;           /* measured in Stage 10C.34 */
+ 
+ static void
+ low_end(void)
+@@ -2235,6 +2241,123 @@ low_look(uint32_t seconds)
+ 	gLowKnown = gLowKnown || gLow >= gLowMost;
+ }
+ 
++/*
++ * Stage 10C.35: what the parts that stay on cost. With the cable out and all of the above down, one more goes off every
++ * two minutes and stays off, and the current of each two minutes is said at the end. Until it was done once in a boot.
++ */
++#define SHARE_FIRST_S           30u
++#define SHARE_EACH_S            120u
++#define SHARE_SETTLE_S          25u             /* so long after a change nothing is counted: the gauge is read every 10 s */
++enum { SHARE_ALL, SHARE_WIFI, SHARE_SOUND, SHARE_GPU, SHARE_PANEL, SHARES };
++static const char *const kShares[SHARES] = { "nothing more", "Wi-Fi", "sound", "GPU power", "panel" };
++static struct {
++	unsigned at;                    /* the last one that went off */
++	uint32_t seconds, looks;        /* the time with the cable out; the gauge's looks counted so far */
++	int sum[SHARES], count[SHARES];
++	bool done;                      /* in this boot */
++} gShare;
++
++static void
++share_say(void)
++{
++	for (unsigned i = 0; i <= gShare.at; i++) {
++		IOLog("SWEET FB: [10C.35] MEASURED %u, off: %s%s: %d mA (%d looks)\n", i, i > 1 ? "also " : "", kShares[i],
++		    gShare.count[i] != 0 ? gShare.sum[i] / gShare.count[i] : 0, gShare.count[i]);
++	}
++}
++
++/* Once a second. True: now it is the panel's turn. */
++static bool
++share_look(void)
++{
++	if ((gScreenRest & 16u) == 0 || gShare.done || sweet_battery_cable != 0 || sweet_battery_looks == 0) {
++		return false;
++	}
++	uint32_t seconds = ++gShare.seconds;
++	if (seconds < SHARE_FIRST_S) {
++		return false;
++	}
++	uint32_t in = (seconds - SHARE_FIRST_S) % SHARE_EACH_S;
++	unsigned turn = (seconds - SHARE_FIRST_S) / SHARE_EACH_S;
++
++	if (turn >= SHARES) {
++		gShare.done = true;
++		share_say();
++		return false;
++	}
++	if (gShare.at >= SHARE_GPU) {
++		(void)poplar_gpu_off();         /* (again, should something have woken it) */
++	}
++	if (in < SHARE_SETTLE_S) {
++		gShare.looks = sweet_battery_looks;
++	} else if (gShare.looks != sweet_battery_looks) {
++		gShare.looks = sweet_battery_looks;
++		gShare.sum[turn] += sweet_battery_ma;
++		gShare.count[turn]++;
++	}
++	if (turn <= gShare.at) {
++		return false;
++	}
++	gShare.at = turn;
++	IOLog("SWEET FB: [10C.35] after %u s with the screen off: %s goes off\n", seconds, kShares[turn]);
++	switch (turn) {
++	case SHARE_WIFI: {
++		int error = hakios_sta_rest(true);
++		if (error != 0) {
++			IOLog("SWEET FB: [10C.35] Wi-Fi was not on (%d)\n", error);
++		}
++		break;
++	}
++	case SHARE_SOUND:
++		poplar_audio_rest(true);
++		break;
++	case SHARE_GPU:
++		(void)poplar_gpu_off();
++		break;
++	default:
++		return true;
++	}
++	return false;
++}
++
++/* The screen comes on: the GPU first, it is waited for; the others come back by themselves. */
++static void
++share_end(void)
++{
++	unsigned at = gShare.at;
++
++	if (at >= SHARE_GPU) {
++		poplar_gpu_on();
++	}
++	if (at >= SHARE_SOUND) {
++		poplar_audio_rest(false);
++	}
++	if (at >= SHARE_WIFI) {
++		(void)hakios_sta_rest(false);
++		if (!gShare.done) {
++			share_say();
++		}
++		IOLog("SWEET FB: [10C.35] %s; all on again\n", gShare.done ? "all were measured" : "NOT all were measured: once more next time");
++	}
++	bool done = gShare.done;
++	bzero(&gShare, sizeof(gShare));
++	gShare.done = done;
++}
++
++/* Whether the mixer makes a picture darker by the alpha it has: bit 1 of each half of a stage's word is "by the pixels'". */
++static void
++mixer_say(volatile uint32_t *vig, volatile uint32_t *ctl)
++{
++	volatile uint32_t *mixer = (volatile uint32_t *)ml_io_map_unmappable(0x0c945000ULL, 0x1000, VM_WIMG_IO);
++
++	if (mixer != NULL && vig != NULL && ctl != NULL) {
++		IOLog("SWEET FB: [10C.35] mixer: layers %#x, mode %#x size %#x border %#x %#x; stage 0: %#x alpha %#x, stage 1: %#x alpha %#x, "
++		    "stage 2: %#x alpha %#x; VIG_0 format %#x order %#x\n", ctl[0], mixer[0], mixer[1], mixer[2], mixer[4],
++		    mixer[0x20 / 4], mixer[0x24 / 4], mixer[0x50 / 4], mixer[0x54 / 4], mixer[0x80 / 4], mixer[0x84 / 4],
++		    vig[0x30 / 4], vig[0x34 / 4]);
++	}
++}
++
+ void
+ AppleCLCD::rest(void)
+ {
+@@ -2256,6 +2379,9 @@ AppleCLCD::rest(void)
+ 	if (watch && picturesMove()) {
+ 		picturesRecord("well");
+ 	}
++	if (watch) {
++		mixer_say(gSweetVig0, fCtl0);
++	}
+ 
+ 	for (;;) {
+ 		AbsoluteTime until = 0;
+@@ -2316,6 +2442,10 @@ AppleCLCD::rest(void)
+ 				fStuck = picturesRecover("while the screen is off") ? 0 : fStuck + 1;
+ 			}
+ 			low_look(looks);
++			if (share_look() && watch && !slept) {
++				slept = panelSleep();
++				IOLog("SWEET FB: [10C.35] the panel %s\n", slept ? "sleeps" : "does NOT sleep");
++			}
+ 			IOLockLock(fLock);
+ 			if (fPowerOff) {
+ 				clock_interval_to_deadline(1000, kMillisecondScale, &until);
+@@ -2328,6 +2458,7 @@ AppleCLCD::rest(void)
+ 		uint64_t back = mach_absolute_time(), took = 0;
+ 		unsigned low = gLow;
+ 		low_end();
++		share_end();
+ 		if (slept) {
+ 			panelWake();
+ 			sweet_screen_back++;

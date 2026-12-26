@@ -1957,6 +1957,39 @@ springboard_fixes(void)
 
 extern void poplar_downloads_fixes(void);               /* poplar_downloads.m */
 
+/*
+ * sharingd (Stage 10C.42) asks before all else whether Bluetooth is on, and waits for the answer. There is no Bluetooth
+ * here, bluetoothd ends again and again and never answers, so sharingd never began, and every app whose share button
+ * was touched waited for sharingd. No controller, and no error, is what it takes for "off".
+ */
+static id
+no_bluetooth_controller(id self, SEL name, id endpoint, id *error)
+{
+	static bool said;
+
+	(void)self; (void)name; (void)endpoint;
+	if (error != NULL) {
+		*error = NULL;
+	}
+	if (!said) {
+		said = true;
+		fprintf(stderr, "poplar-why: [10C.42] sharingd is told that there is no Bluetooth\n");
+	}
+	return NULL;
+}
+
+static void
+sharingd_fixes(void)
+{
+	Method method = class_getClassMethod(objc_getClass("CBController"), sel_registerName("controllerInfoWithEndpoint:error:"));
+
+	if (method == NULL) {
+		fprintf(stderr, "poplar-why: [10C.42] sharingd: +[CBController controllerInfoWithEndpoint:error:] NOT FOUND\n");
+		return;
+	}
+	method_setImplementation(method, (IMP)no_bluetooth_controller);
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1976,6 +2009,10 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "com.apple.DocumentManagerCore.Downloads") == 0) {
 		poplar_downloads_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "sharingd") == 0) {
+		sharingd_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "locationd") == 0) {

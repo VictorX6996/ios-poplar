@@ -103,7 +103,7 @@ index bb2a2bf..cb38d9c 100644
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 68612db..50c5c8e 100644
+index 68612db..d68fa80 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -667,12 +667,43 @@ exec_shell_imgact(struct image_params *imgp)
@@ -342,7 +342,7 @@ index 68612db..50c5c8e 100644
 +			}
 +			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
 +			/* no room for these in the 599-byte boot line */
-+			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard"
++			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard sharingd"
 +			    " com.apple.DocumentManagerCore.Downloads"
 +			    "; /poplar/lib/libpoplar-tweaks.dylib *app", sizeof(exec_inject_conf));
 +		}

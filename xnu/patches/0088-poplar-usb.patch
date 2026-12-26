@@ -1,7 +1,7 @@
 USB: the DWC3 controller, network and log over the cable.
 
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index 9c42e45..adf46fd 100644
+index 9c42e45..f81545d 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
 @@ -1,14 +1,25 @@
@@ -441,8 +441,7 @@ index 9c42e45..adf46fd 100644
 +#define USB_CDC_NCM_NDP16_NOCRC_SIGN 0x304d434eu /* "NCM0" */
 +#define USB_CDC_NCM_NDP16_CRC_SIGN   0x314d434eu /* "NCM1" */
 +#define USB_CDC_NCM_BITRATE_HS       425984000u  /* 13 * 512 * 8 * 1000 * 8 */
- 
--#define UD_TXQ          32
++
 +/* DMA area layout (64 KiB contiguous) */
 +#define UD_EVT          0x0000u         /* event buffer, 4 KiB */
 +#define UD_EVT_SIZE     0x1000u
@@ -459,7 +458,8 @@ index 9c42e45..adf46fd 100644
 +#define UD_NTB_MAX      0x4000u         /* 16384 B max NTB */
 +#define UD_ECM_MAX      0x0800u         /* 2048 B max ECM frame */
 +#define UD_SIZE         0x10000u        /* 64 KiB total DMA region */
-+
+ 
+-#define UD_TXQ          32
 +#define UD_NCM_TX_MAX_FRAMES 8u
 +#define UD_NCM_DATA_OFF      56u        /* 12 B NTH16 + up to 44 B NDP16 (8 frames + null) */
 +
@@ -1070,7 +1070,7 @@ index 9c42e45..adf46fd 100644
 +		uint32_t sync_len = (len + 63u) & ~63u;
 +		if (sync_len > rx_max) {
 +			sync_len = rx_max;
- 		}
++		}
 +		ud_sync(UD_RX, sync_len);
 +		const uint8_t *buf = (const uint8_t *)(ud.dma + UD_RX);
 +		if (!ud.ncm) {
@@ -1108,12 +1108,12 @@ index 9c42e45..adf46fd 100644
 +					ndp_off = next_ndp;
 +				}
 +			}
-+		}
-+	}
-+	if (ud.configured && (!ud.ncm || ud.data_alt == 1)) {
-+		ud_rx_arm();
+ 		}
  	}
 -	ud_rx_arm();
++	if (ud.configured && (!ud.ncm || ud.data_alt == 1)) {
++		ud_rx_arm();
++	}
  }
  
 -/* Start the next queued frame if the IN endpoint is idle. ud.lock held. */
@@ -1138,7 +1138,7 @@ index 9c42e45..adf46fd 100644
 +				continue;
 +			}
 +			mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
- 			mbuf_freem(m);
++			mbuf_freem(m);
 +			if ((len % 512u) == 0) {
 +				((uint8_t *)(ud.dma + UD_TX))[len++] = 0;
 +			}
@@ -1184,7 +1184,7 @@ index 9c42e45..adf46fd 100644
 +				bzero(buf + off, aligned - off);
 +			}
 +			mbuf_copydata(m, 0, flen, buf + aligned);
-+			mbuf_freem(m);
+ 			mbuf_freem(m);
 +			dg_off[count] = (uint16_t)aligned;
 +			dg_len[count] = (uint16_t)flen;
 +			count++;
@@ -1403,7 +1403,7 @@ index 9c42e45..adf46fd 100644
  			ud.state = EP0_WAIT_STATUS3;
  			break;
  		case EP0_STATUS:
-@@ -732,7 +1337,7 @@ ud_event(uint32_t ev)
+@@ -732,44 +1337,66 @@ ud_event(uint32_t ev)
  	}
  	if (type == 3 && status == 2) { /* XferNotReady, control status phase */
  		if (ud.state == EP0_WAIT_STATUS2 || ud.state == EP0_WAIT_STATUS3) {
@@ -1412,14 +1412,35 @@ index 9c42e45..adf46fd 100644
  			ud.state = EP0_STATUS;
  			ud_start(ep, UD_DATA, 0, ctl);
  		}
-@@ -743,33 +1348,37 @@ static void
+ 	}
+ }
+ 
++extern volatile uint32_t sweet_screen_off;              /* sweet_cpufreq.c */
++
++/*
++ * How long to the next look at the controller, after `quiet` looks that found nothing (Stage 10C.42). It was 1 ms always,
++ * also without a cable: some 1000 of the 1240 wakes a second of a phone at rest. The first event brings that back, so
++ * only the first packet after a silence waits longer; a host gives a device 50 ms and more to answer.
++ */
++static unsigned
++ud_pause(unsigned quiet)
++{
++	if (quiet < 1000u) {
++		return 1;
++	}
++	return sweet_screen_off != 0u ? 20 : 4;
++}
++
+ static void
  ud_thread(void *arg __unused, wait_result_t wr __unused)
  {
  	uint32_t ticks = 0;
++	unsigned quiet = 0;
 +	uint64_t last_rx = 0, last_tx = 0;
  	for (;;) {
 -		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
 +		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffffu;
++		quiet = count != 0 ? 0 : quiet < 1000u ? quiet + 1u : quiet;
  		if (count) {
  			ud_sync(UD_EVT, UD_EVT_SIZE);
  			for (uint32_t done = 0; done < count; done += 4) {
@@ -1444,7 +1465,8 @@ index 9c42e45..adf46fd 100644
 +				printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
 +			}
  		}
- 		ud_sleep_ms(1);
+-		ud_sleep_ms(1);
++		ud_sleep_ms(ud_pause(quiet));
  	}
  }
  
@@ -1460,7 +1482,7 @@ index 9c42e45..adf46fd 100644
   */
  extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
  extern uint64_t sweet_log_position(void);
-@@ -782,7 +1391,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -782,7 +1409,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  	struct sockaddr_in to;
  	uint64_t pos = sweet_log_position();
  
@@ -1469,7 +1491,7 @@ index 9c42e45..adf46fd 100644
  	bzero(&to, sizeof(to));
  	to.sin_len = sizeof(to);
  	to.sin_family = AF_INET;
-@@ -790,7 +1399,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -790,7 +1417,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
  	for (;;) {
  		ud_sleep_ms(100);
@@ -1478,7 +1500,7 @@ index 9c42e45..adf46fd 100644
  			continue;
  		}
  		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
-@@ -806,19 +1415,209 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -806,19 +1433,209 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  			};
  			size_t sent = 0;
  			if (sock_send(so, &msg, 0, &sent) != 0) {
@@ -1691,7 +1713,7 @@ index 9c42e45..adf46fd 100644
  	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
  		printf("SWEET USB: no DMA memory\n");
  		return;
-@@ -830,29 +1629,90 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -830,29 +1647,90 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  	ud.dma_pa = ptoa_64(pn);
  	ud_if_create();
  
@@ -1789,7 +1811,7 @@ index 9c42e45..adf46fd 100644
  
  	/* Endpoint 0 OUT/IN: start config, control type, max packet 512 until connect done. */
  	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
-@@ -863,26 +1723,15 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -863,26 +1741,15 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  		printf("SWEET USB: endpoint 0 setup failed\n");
  		return;
  	}

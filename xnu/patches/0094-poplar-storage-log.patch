@@ -1,10 +1,10 @@
 UFS, the log kept in userdata, the log of what each program uses.
 
 diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
-index b40eccd..47beece 100644
+index b40eccd..941aaf0 100644
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
-@@ -3,19 +3,21 @@
+@@ -3,26 +3,34 @@
   *
   * The phone has no debugger and daemons log nowhere readable. Every
   * interval a kernel thread prints, for each process named in boot-arg
@@ -28,7 +28,8 @@ index b40eccd..47beece 100644
  #include <kern/task.h>
  #include <kern/thread.h>
  #include <pexpert/pexpert.h>
-@@ -23,6 +25,11 @@
++#include <vm/pmap.h>
+ 
  extern task_t proc_task(proc_t);
  extern int hz;
  extern void sweet_sample_start(void);
@@ -40,7 +41,7 @@ index b40eccd..47beece 100644
  
  static char sweet_sample_names[128];
  
-@@ -33,7 +40,8 @@ sweet_sample_wanted(const char *name)
+@@ -33,7 +41,8 @@ sweet_sample_wanted(const char *name)
  	for (const char *t = sweet_sample_names; *t;) {
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
@@ -50,7 +51,7 @@ index b40eccd..47beece 100644
  			return true;
  		}
  		if (!end) {
-@@ -65,16 +73,220 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -65,16 +74,274 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  {
  	static int chan;
  	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
@@ -230,6 +231,59 @@ index b40eccd..47beece 100644
 +};
 +extern void sweet_idle_look(struct sweet_idle *sum);    /* osfmk/arm64/cpu.c */
 +
++/*
++ * Do the other processors sleep (Stage 10C.42)? The RPM, which holds their power, counts it in its message RAM: a block
++ * for each master, 4 KB apart (msm8998-pm.dtsi rpm-master-stats@778150; Sony's rpm_master_stat.c has the layout). Wi-Fi
++ * runs on the modem's, so this says whether the radio's saving is more than a word. Only read.
++ */
++#define MASTERS_PA      0x00778000u     /* 16 KB hold the first four */
++#define MASTER_AT(m)    (0x150u + (m) * 0x1000u)
++enum { MASTER_SHUT = 0x04, MASTER_XO = 0x34, MASTER_IN = 0x38, MASTER_OUT = 0x40, MASTER_SLEPT = 0x48 };
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++static uint64_t
++master_read(vm_offset_t block, uint32_t at)
++{
++	/* two halves of a count that moves: once more if the upper one did */
++	for (;;) {
++		uint32_t high = *(volatile uint32_t *)(block + at + 4u), low = *(volatile uint32_t *)(block + at);
++
++		if (*(volatile uint32_t *)(block + at + 4u) == high) {
++			return (uint64_t)high << 32 | low;
++		}
++	}
++}
++
++static void
++masters_look(uint64_t ms)
++{
++	static const char *const name[4] = { "ours", "radio", "sound", "sensors" };
++	static uint32_t shut[4], xo[4];
++	static uint64_t slept[4];
++	static vm_offset_t map;
++	static bool looked;
++	char line[256];
++	size_t used = 0;
++
++	if (map == 0) {
++		map = ml_io_map_unmappable(MASTERS_PA, 0x4000u, VM_WIMG_IO);
++	}
++	for (uint32_t m = 0; m < 4u && used < sizeof(line); m++) {
++		vm_offset_t block = map + MASTER_AT(m);
++		uint32_t shut_now = *(volatile uint32_t *)(block + MASTER_SHUT), xo_now = *(volatile uint32_t *)(block + MASTER_XO);
++		uint64_t slept_now = master_read(block, MASTER_SLEPT);
++		bool in = master_read(block, MASTER_IN) > master_read(block, MASTER_OUT);
++
++		used += (size_t)scnprintf(line + used, sizeof(line) - used, "%s %s %u shutdowns, %u without the crystal (%llu ms)%s",
++		    m == 0 ? "" : ";", name[m], shut_now - shut[m], xo_now - xo[m], (slept_now - slept[m]) / 19200u, in ? ", now too" : "");
++		shut[m] = shut_now;
++		xo[m] = xo_now;
++		slept[m] = slept_now;
++	}
++	printf("SWEET RPM: [10C.42] %s %llu ms, processors:%s\n", looked ? "in" : "since power-on, not the last", ms, line);
++	looked = true;
++}
++
 +static void
 +cpulog_thread(__unused void *arg, __unused wait_result_t wr)
 +{
@@ -270,11 +324,12 @@ index b40eccd..47beece 100644
 +			    "%llu%% their L2\n", (rest.wakes - rested.wakes) * 1000u / ms, (rest.core - rested.core) * 100u / all,
 +			    (rest.l2 - rested.l2) * 100u / all);
 +		}
++		masters_look(ms);
 +		rested = rest;
  	}
  }
  
-@@ -82,6 +294,12 @@ void
+@@ -82,6 +349,12 @@ void
  sweet_sample_start(void)
  {
  	thread_t thread;

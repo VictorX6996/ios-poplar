@@ -295,6 +295,9 @@ jobs:
           grep -q '/poplar/bin/poplar-jb' xnu/bsd/kern/kern_exec.c
           grep -q 'NO PICTURES GO TO THE PANEL' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '\[10C.33\] %s: SMMU faults' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'low_look(looks)' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'poplar_rpm_rest(unsigned step' xnu/bsd/dev/sweet_poplar_touch.c
+          grep -q 'keeps its rows of' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c
           grep -q 'sweet_hold_start(p, uap->path)' xnu/bsd/kern/kern_exec.c
           grep -q '"driverkitd"' xnu/bsd/kern/kern_memorystatus.c

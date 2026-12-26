@@ -315,6 +315,21 @@ struct eagl {
 		int made;               /* how many levels are made of the present picture, the first included */
 		unsigned used;          /* the frame it was last used in */
 	} chains[VBLUR_CHAINS];
+	struct {                        /* what is behind a vibrant layer, copied (under_ready()) */
+		GLuint texture, of;     /* ours, as large as the largest target; the target the copy is of */
+		GLsizei width, height;
+		GLint box[4];           /* what of it was copied, left, bottom, right, top */
+		unsigned frame, draws, clears;  /* when: anything drawn since spoils it, but for */
+		int count;              /* ... draws of this kind elsewhere, */
+		GLint drawn[READ_BOXES][4];     /* ... here */
+		bool bound, failed;
+	} under;
+	struct {                        /* the draw that is being made, as CoreAnimation gave it */
+		GLenum mode, type;
+		const void *indices;
+		GLint first;
+		GLsizei count;
+	} given;
 	bool vblur_bound;               /* a draw of ours has textures of its own on units 2 to 5 */
 	unsigned unit;                  /* the texture unit being spoken of */
 	GLuint bound[8];                /* the 2D texture bound to each of the first units */
@@ -454,6 +469,7 @@ static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's
  * CoreAnimation, to see the difference.
  */
 static int fetch_offered = 1;
+static int under_copies = 1;            /* boot-arg glunder=0: without the fetch, vibrant layers are left out, as before 10C.34 */
 static int picture_reads = 2;           /* boot-arg glreads=0: a flush before a draw that reads the picture ends it; 1: it is only a flush (read_flush()) */
 static int tight_draws = 1;             /* boot-arg gltight=0: draws are not kept to the box they cover (keep_begin()) */
 static struct {
@@ -3394,6 +3410,34 @@ static const char vibrant_fragment[] =
     "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
     "  result = mix(behind, s, layer.a);\n"
     "}\n";
+/*
+ * Stage 10C.34: the Adreno 540's library has no EXT_shader_framebuffer_fetch, and every vibrant layer was left out
+ * (tab bars, App Library's boxes). What is behind is copied into a texture of ours first, each pixel to its own
+ * place, and read from there; the arithmetic is the same.
+ */
+#define UNDER_UNIT      7
+#define UNDER_READS \
+    "uniform mediump sampler2D under;\n"
+#define UNDER_MATRIX \
+    "  mediump vec4 behind = texelFetch(under, ivec2(gl_FragCoord.xy), 0), s = behind;\n" \
+    "  s.rgb = s.rgb / max(s.a, .005);\n" \
+    "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n" \
+    "  s.a = clamp(s.a, 0., 1.);\n" \
+    "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n" \
+    "  result = mix(behind, s, layer.a);\n"
+
+static const char vibrant_under_fragment[] =
+    "#version 300 es\n"
+    "uniform lowp sampler2D texture0;\n"
+    UNDER_READS
+    "uniform mediump vec4 colours[5];\n"
+    "in lowp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  mediump vec4 layer = color * texture(texture0, texcoord / vec2(textureSize(texture0, 0)));\n"
+    UNDER_MATRIX
+    "}\n";
 static const char masking_fragment[] =
     "#version 300 es\n"
     "uniform lowp sampler2D texture0;\n"
@@ -4282,6 +4326,27 @@ static const char group_over_fragment[] =
     "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
     "  result = mix(behind, s, layer.a);\n"
     "}\n";
+static const char group_over_under_fragment[] =
+    "#version 300 es\n"
+    "uniform lowp sampler2D texture0;\n"
+    UNDER_READS
+    "uniform highp vec4 texmat;\n"
+    "uniform mediump vec4 colours[5];\n"
+    "in lowp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  mediump vec4 layer = color * texture(texture0, texcoord * texmat.xy + texmat.zw);\n"
+    UNDER_MATRIX
+    "}\n";
+/* (blended with what is there by its opacity: see group_flatten()) */
+static const char group_flat_under_fragment[] =
+    "#version 300 es\n"
+    "uniform mediump vec4 flat_colour;\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  result = flat_colour;\n"
+    "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
     "#extension GL_EXT_shader_framebuffer_fetch : require\n"
@@ -4296,6 +4361,15 @@ static const char group_flat_fragment[] =
 #define GL_BLEND_DST_ALPHA              0x80ca
 #endif
 #define GL_ONE                          1
+#ifndef GL_DST_ALPHA
+#define GL_DST_ALPHA                    0x0304
+#endif
+#ifndef GL_ZERO
+#define GL_ZERO                         0
+#endif
+#define UNDER_ROWS                      64
+static unsigned under_made, under_used;         /* copies of what is behind a vibrant layer; draws that read one */
+static bool driver_has_fb_fetch(void);
 #define GL_ONE_MINUS_SRC_ALPHA          0x0303
 
 static GLfloat
@@ -4317,6 +4391,141 @@ group_of(struct eagl *e, GLuint texture)
 	return &e->groups[texture];
 }
 
+/* Is what is behind a vibrant layer read from a copy? (Else by the fetch, or, without either, not at all.) */
+static bool
+under_wanted(const struct eagl *e)
+{
+	return under_copies && fetch_offered && !driver_has_fb_fetch() && !e->under.failed;
+}
+
+/*
+ * What is behind the draw that is being made, copied and bound for our program. A copy ends the GPU's pass over the
+ * target, so more than the draw needs is taken, the whole width of what may be drawn into and some rows more: the
+ * items of a tab bar come one after the other, and one that touches none of those before it needs no new copy.
+ */
+static bool
+under_ready(struct eagl *e, const GLfloat *matrix)
+{
+	GLint boxes[READ_BOXES][4], view[4] = { 0 }, clip[4] = { 0 }, all[4], want[4], width = 0, height = 0;
+	int count = draw_boxes_by(e, matrix, e->given.mode, e->given.type, e->given.indices, e->given.first, e->given.count, boxes);
+	bool kept;
+
+	if (e->colour == 0 || e->framebuffer == 0) {
+		return false;
+	}
+	glActiveTexture(GL_TEXTURE0 + UNDER_UNIT);
+	glBindTexture(GL_TEXTURE_2D, e->colour);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	glGetIntegerv(GL_VIEWPORT, view);
+	glGetIntegerv(GL_SCISSOR_BOX, clip);
+	const GLint limit[2] = { width, height };
+	for (unsigned axis = 0; axis < 2; axis++) {
+		all[axis] = view[axis];
+		all[2 + axis] = view[axis] + view[2 + axis];
+		if (glIsEnabled(GL_SCISSOR_TEST)) {
+			all[axis] = clip[axis] > all[axis] ? clip[axis] : all[axis];
+			all[2 + axis] = clip[axis] + clip[2 + axis] < all[2 + axis] ? clip[axis] + clip[2 + axis] : all[2 + axis];
+		}
+		all[axis] = all[axis] > 0 ? all[axis] : 0;
+		all[2 + axis] = all[2 + axis] < limit[axis] ? all[2 + axis] : limit[axis];
+	}
+	if (count < 0) {
+		memcpy(boxes[0], all, sizeof(all));
+		count = 1;
+	}
+	kept = e->under.texture != 0 && e->under.of == e->colour && e->under.frame == e->frames &&
+	    e->under.draws + 1 == e->draws && e->under.clears == e->clears && e->under.count + count <= READ_BOXES;
+	memcpy(want, count > 0 ? boxes[0] : all, sizeof(want));
+	for (int i = 0; i < count; i++) {
+		for (unsigned axis = 0; axis < 2; axis++) {
+			want[axis] = boxes[i][axis] < want[axis] ? boxes[i][axis] : want[axis];
+			want[2 + axis] = boxes[i][2 + axis] > want[2 + axis] ? boxes[i][2 + axis] : want[2 + axis];
+		}
+		for (int k = 0; kept && k < e->under.count; k++) {
+			const GLint *was = e->under.drawn[k];
+
+			kept = boxes[i][0] >= was[2] || boxes[i][2] <= was[0] || boxes[i][1] >= was[3] || boxes[i][3] <= was[1];
+		}
+	}
+	for (unsigned axis = 0; axis < 2; axis++) {
+		want[axis] = want[axis] > all[axis] ? want[axis] : all[axis];
+		want[2 + axis] = want[2 + axis] < all[2 + axis] ? want[2 + axis] : all[2 + axis];
+		kept = kept && want[axis] >= e->under.box[axis] && want[2 + axis] <= e->under.box[2 + axis];
+	}
+	if (e->under.texture == 0) {
+		glGenTextures(1, &e->under.texture);
+	}
+	glBindTexture(GL_TEXTURE_2D, e->under.texture);
+	if (!kept) {
+		while (glGetError() != 0) {
+		}
+		if (width > e->under.width || height > e->under.height) {
+			e->under.width = width > e->under.width ? width : e->under.width;
+			e->under.height = height > e->under.height ? height : e->under.height;
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e->under.width, e->under.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		}
+		want[0] = all[0];
+		want[2] = all[2];
+		want[1] = want[1] - UNDER_ROWS > all[1] ? want[1] - UNDER_ROWS : all[1];
+		want[3] = want[3] + UNDER_ROWS < all[3] ? want[3] + UNDER_ROWS : all[3];
+		if (want[0] < want[2] && want[1] < want[3]) {
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, want[0], want[1], want[0], want[1], want[2] - want[0], want[3] - want[1]);
+		}
+		GLenum error = glGetError();
+		if (error != 0) {
+			say("poplar-gl: [10C.34] what is behind texture %u (%d x %d) cannot be copied: error %#x; vibrant layers are left out\n",
+			    e->colour, width, height, error);
+			e->under.failed = true;
+			glBindTexture(GL_TEXTURE_2D, e->bound[UNDER_UNIT]);
+			glActiveTexture(GL_TEXTURE0 + e->unit);
+			return false;
+		}
+		memcpy(e->under.box, want, sizeof(want));
+		e->under.count = 0;
+		under_made++;
+	}
+	under_used++;
+	for (int i = 0; i < count; i++) {
+		memcpy(e->under.drawn[e->under.count++], boxes[i], sizeof(boxes[i]));
+	}
+	e->under.of = e->colour;
+	e->under.frame = e->frames;
+	e->under.draws = e->draws;
+	e->under.clears = e->clears;
+	e->under.bound = true;
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	if (under_used <= 8 || (under_used & (under_used - 1)) == 0) {
+		say("poplar-gl: [10C.34] vibrant draw %u: function %u into picture %u, box %d,%d to %d,%d of %d x %d; %u copies so far\n",
+		    under_used, ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90u, e->colour,
+		    count > 0 ? boxes[0][0] : 0, count > 0 ? boxes[0][1] : 0, count > 0 ? boxes[0][2] : 0,
+		    count > 0 ? boxes[0][3] : 0, width, height, under_made);
+	}
+	return true;
+}
+
+/* After such a draw: the unit as CoreAnimation had it. */
+static void
+under_done(struct eagl *e)
+{
+	if (e->under.bound) {
+		glActiveTexture(GL_TEXTURE0 + UNDER_UNIT);
+		glBindTexture(GL_TEXTURE_2D, e->bound[UNDER_UNIT]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+		e->under.bound = false;
+	}
+}
+
+/* The program in use reads the copy from its unit. */
+static void
+under_unit(GLuint program)
+{
+	glUseProgram(program);
+	glUniform1i(glGetUniformLocation(program, "under"), UNDER_UNIT);
+}
+
 /* Our programs for it, made the first time. */
 static bool
 group_programs(struct eagl *e)
@@ -4327,8 +4536,11 @@ group_programs(struct eagl *e)
 		return !e->group_failed;
 	}
 	e->group_cover = plain_program(group_cover_fragment, "a vibrant layer's coverage, in a group");
-	e->group_over = plain_program(group_over_fragment, "a group's vibrant layer over what is behind it");
-	e->group_flat = plain_program(group_flat_fragment, "a group's vibrant layer as it would have been");
+	bool copies = under_wanted(e);
+	e->group_over = plain_program(copies ? group_over_under_fragment : group_over_fragment,
+	    "a group's vibrant layer over what is behind it");
+	e->group_flat = plain_program(copies ? group_flat_under_fragment : group_flat_fragment,
+	    "a group's vibrant layer as it would have been");
 	glGetProgramiv(e->group_cover, GL_LINK_STATUS, &good);
 	glGetProgramiv(e->group_over, GL_LINK_STATUS, &good2);
 	glGetProgramiv(e->group_flat, GL_LINK_STATUS, &good3);
@@ -4340,6 +4552,10 @@ group_programs(struct eagl *e)
 	e->group_over_colours = glGetUniformLocation(e->group_over, "colours");
 	e->group_flat_matrix = glGetUniformLocation(e->group_flat, "vertex_matrix");
 	e->group_flat_colour = glGetUniformLocation(e->group_flat, "flat_colour");
+	if (copies && !e->group_failed) {
+		under_unit(e->group_over);
+		glUseProgram(e->program);
+	}
 	return !e->group_failed;
 }
 
@@ -4389,7 +4605,19 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		glClear(GL_COLOR_BUFFER_BIT);
 		glClearColor(colour[0], colour[1], colour[2], colour[3]);
 	} else if (group_programs(e)) {
-		glDisable(GL_BLEND);
+		GLint func[4] = { 0 };
+		bool copies = !driver_has_fb_fetch();
+
+		glGetIntegerv(GL_BLEND_SRC_RGB, &func[0]);
+		glGetIntegerv(GL_BLEND_DST_RGB, &func[1]);
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &func[2]);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &func[3]);
+		if (copies) {
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+		} else {
+			glDisable(GL_BLEND);
+		}
 		glUseProgram(e->group_flat);
 		glUniformMatrix4fv(e->group_flat_matrix, 1, 0, identity);
 		glUniform4fv(e->group_flat_colour, 1, flat);
@@ -4407,6 +4635,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		}
 		glUseProgram(e->program);
 		(blending ? glEnable : glDisable)(GL_BLEND);
+		glBlendFuncSeparate((GLenum)func[0], (GLenum)func[1], (GLenum)func[2], (GLenum)func[3]);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	glViewport(view[0], view[1], view[2], view[3]);
@@ -4493,7 +4722,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0) {
 		return 0;
 	}
-	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && (fetch_offered && driver_has_fb_fetch()) && function_given[function] == 20 &&
+	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && ((fetch_offered && driver_has_fb_fetch()) || under_wanted(e)) && function_given[function] == 20 &&
 	    e->bound[0] != 0 && e->bound[0] != e->colour && into != NULL && (into->state == GROUP_FRESH ||
 	    (into->state == GROUP_VIBRANT && memcmp(into->colours, function_values[function], sizeof(into->colours)) == 0))) {
 		/* a vibrant layer drawn into a group with nothing in it: its coverage */
@@ -4562,6 +4791,18 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		into->state = GROUP_VIBRANT;
 		group_covered++;
 	} else {
+		if (into != NULL && into->state == GROUP_VIBRANT) {
+			group_flatten(e, e->colour, into);      /* (before what is there is copied) */
+		}
+		if (!driver_has_fb_fetch() && (!under_wanted(e) || !under_ready(e, matrix))) {
+			if (into != NULL) {
+				into->state = GROUP_NONE;
+			}
+			for (unsigned unit = 0; unit < 4 && e->groups != NULL; unit++) {
+				group_read(e, e->bound[unit]);
+			}
+			return 0;
+		}
 		glUseProgram(e->group_over);
 		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
 		glUniform4fv(e->group_over_texmat, 1, texmat);
@@ -4573,9 +4814,6 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
 		glDisable(GL_BLEND);            /* (the program blends) */
 		if (into != NULL) {
-			if (into->state == GROUP_VIBRANT) {
-				group_flatten(e, e->colour, into);
-			}
 			into->state = GROUP_NONE;
 		}
 		group_laid++;
@@ -4597,6 +4835,7 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
 			glDisableVertexAttribArray(i);
 		}
 	}
+	under_done(e);
 	(e->group_blend ? glEnable : glDisable)(GL_BLEND);
 	glBlendFuncSeparate((GLenum)e->group_blend_func[0], (GLenum)e->group_blend_func[1], (GLenum)e->group_blend_func[2],
 	    (GLenum)e->group_blend_func[3]);
@@ -4685,23 +4924,28 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		bool vibrant = function == FUNCTION_VIBRANT_MATRIX;
 
 		if (vibrant && e->vibrant == 0 && !e->no_vibrant) {
-			if (!driver_has_fb_fetch()) {
+			if (!driver_has_fb_fetch() && !under_wanted(e)) {
 				e->no_vibrant = true;
 			} else {
 				GLint good = 0;
 
-				e->vibrant = plain_program(vibrant_fragment, "a colour matrix over what is behind");
+				e->vibrant = plain_program(under_wanted(e) ? vibrant_under_fragment : vibrant_fragment,
+				    "a colour matrix over what is behind");
 				glGetProgramiv(e->vibrant, GL_LINK_STATUS, &good);
 				e->no_vibrant = !good;          /* (a library without the extension: Mesa's software one) */
 				e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
 				e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
+				if (good && under_wanted(e)) {
+					under_unit(e->vibrant);
+				}
 			}
 		} else if (!vibrant && e->masking == 0) {
 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
 			e->masking_colours = glGetUniformLocation(e->masking, "colours");
 		}
-		if (vibrant && e->no_vibrant) {
+		if (vibrant && (e->no_vibrant || (!driver_has_fb_fetch() &&
+		    (!under_wanted(e) || !under_ready(e, e->matrix != NULL ? e->matrix : identity))))) {
 			census_draw(e, function, CENSUS_NOT_DRAWN);     /* better nothing than the mask as a picture */
 			return false;
 		}
@@ -4810,6 +5054,7 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
 		glActiveTexture(GL_TEXTURE0 + e->unit);
 		e->vblur_bound = false;
 	}
+	under_done(e);
 	glUseProgram(0);
 	if (e->blended) {
 		glEnable(GL_BLEND);
@@ -5052,6 +5297,11 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
 	read_before_draw(e, mode, 0, NULL, first, count);
+	e->given.mode = mode;
+	e->given.type = 0;
+	e->given.indices = NULL;
+	e->given.first = first;
+	e->given.count = count;
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, first, 0, NULL);
 		glDrawArrays(mode, first, count);
@@ -5103,6 +5353,11 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
 	read_before_draw(e, mode, type, indices, 0, count);
+	e->given.mode = mode;
+	e->given.type = type;
+	e->given.indices = indices;
+	e->given.first = 0;
+	e->given.count = count;
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, 0, type, indices);
 		glDrawElements(mode, count, type, indices);
@@ -6277,6 +6532,7 @@ install(void)
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
+		under_copies = strstr(arguments, "glunder=0") == NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

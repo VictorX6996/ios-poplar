@@ -151,7 +151,7 @@ enum {
 	OBJECT_LAST = OBJECT_CODEC_SOURCE
 };
 
-#define VOLUME_RANGE_DB         48.0
+#define VOLUME_RANGE_DB         58.0            /* Android's, see volume_curve */
 
 struct device {
 	AudioObjectID object;
@@ -204,19 +204,38 @@ say(const char *format, ...)
 	(void)write(2, line, (size_t)n);
 }
 
+/* What Android on this phone has for music from the speakers (its default_volume_tables.xml), straight in between. */
+static const struct { Float32 scalar, db; } volume_curve[] = {
+	{ 0.01f, -VOLUME_RANGE_DB }, { 0.2f, -40 }, { 0.6f, -17 }, { 1, 0 }
+};
+#define VOLUME_POINTS           (sizeof(volume_curve) / sizeof(volume_curve[0]))
+
 static Float32
 scalar_to_db(Float32 scalar)
 {
-	scalar = scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
-	return (Float32)(-VOLUME_RANGE_DB * (1.0 - scalar));
+	for (size_t i = VOLUME_POINTS - 1; i > 0; i--) {
+		if (scalar >= volume_curve[i].scalar) {
+			return i == VOLUME_POINTS - 1 ? 0 : volume_curve[i].db + (scalar - volume_curve[i].scalar) *
+			    (volume_curve[i + 1].db - volume_curve[i].db) / (volume_curve[i + 1].scalar - volume_curve[i].scalar);
+		}
+	}
+	return scalar <= volume_curve[0].scalar ? volume_curve[0].db : volume_curve[0].db + (scalar - volume_curve[0].scalar) *
+	    (volume_curve[1].db - volume_curve[0].db) / (volume_curve[1].scalar - volume_curve[0].scalar);
 }
 
 static Float32
 db_to_scalar(Float32 db)
 {
-	Float32 scalar = (Float32)(1.0 + db / VOLUME_RANGE_DB);
-
-	return scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
+	if (db <= volume_curve[0].db) {
+		return 0;
+	}
+	for (size_t i = 1; i < VOLUME_POINTS; i++) {
+		if (db < volume_curve[i].db) {
+			return volume_curve[i - 1].scalar + (db - volume_curve[i - 1].db) * (volume_curve[i].scalar - volume_curve[i - 1].scalar) /
+			    (volume_curve[i].db - volume_curve[i - 1].db);
+		}
+	}
+	return 1;
 }
 
 static void

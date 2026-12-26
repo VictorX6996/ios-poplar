@@ -1,0 +1,66 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -334,6 +334,7 @@
+ 	uint16_t      fWledLevel;
+ 	uint16_t      fWledSavedLevel;
+ 	uint32_t      fBootBrightness;
++	uint32_t      fLastBrightness;  /* the last that was one, not a token */
+ 	bool          fBootZeroSeen;
+ 	bool          fAllowBLZeroDrop;
+ 	bool          fAllowFBZeroDrop;
+@@ -672,6 +673,7 @@
+ 	}
+ 	uint32_t initFp = initNits << 16;
+ 	fBootBrightness = initFp;
++	fLastBrightness = 0;
+ 	fBootZeroSeen = false;
+ 	fAllowBLZeroDrop = false;
+ 	fAllowFBZeroDrop = false;
+@@ -2073,7 +2075,9 @@
+ }
+ 
+ /* Legacy CoreBrightness issues zero, then a raw on token before its
+- * first slider update. Only the first nonzero write can be that token. */
++ * first slider update. The token can also come after that (Stage 10C.29:
++ * the screen stayed at the lowest level until it was unlocked), so alone
++ * it always means "on, as bright as last". */
+ uint32_t
+ AppleCLCD::bootBrightness(uint32_t fp, bool standalone, bool iomfb)
+ {
+@@ -2086,7 +2090,13 @@
+ 		return 0xffffffffu;
+ 	}
+ 	bool restore = fBootBrightness && fBootZeroSeen && standalone && fp == 1u;
+-	if (restore) fp = fBootBrightness;
++	if (restore) {
++		fp = fBootBrightness;
++	} else if (standalone && fp == 1u && fLastBrightness) {
++		restore = true;
++		fp = fLastBrightness;
++	}
++	if (fp > 1u && fp != 0xffffffffu) fLastBrightness = fp;
+ 	if (fp && fBootBrightness && !fPowerOff) {
+ 		uint64_t window = 0;
+ 		nanoseconds_to_absolutetime(500000000ULL, &window);
+@@ -2099,7 +2109,7 @@
+ 		fAllowBLZeroDrop = fAllowFBZeroDrop = false;
+ 	}
+ 	IOLockUnlock(fLock);
+-	if (restore) IOLog("SWEET BL: [d14g14] boot restore q16=%u\n", fp);
++	if (restore) IOLog("SWEET BL: [10C.30] a token, taken as q16=%u\n", fp);
+ 	return fp;
+ }
+ 
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -174,7 +174,7 @@
+ static bool
+ sweet_null_kept(struct uio *uio)
+ {
+-	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-gl: [10C.29]", "poplar-tweaks:" };
++	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-gl: [10C.29]", "poplar-gl: [10C.30]", "poplar-tweaks:" };
+ 	char start[20] = "";
+ 	user_size_t length = uio_curriovlen(uio);
+ 

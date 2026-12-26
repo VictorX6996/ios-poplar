@@ -1876,6 +1876,7 @@ frame_begin(struct eagl *e)
  */
 static void frame_functions(struct eagl *e);
 static void bar_frame(const struct eagl *e);
+static void folder_frame(const struct eagl *e);
 static void
 frame_end(struct eagl *e, bool finished)
 {
@@ -1942,6 +1943,7 @@ frame_end(struct eagl *e, bool finished)
 	e->in_frame = false;
 	e->frames++;
 	bar_frame(e);
+	folder_frame(e);
 	picture_ends(e, after, after - before);
 	asked_for(e, target, after - e->began);
 	static __thread unsigned slow_reports;
@@ -4683,6 +4685,154 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
 	}
 }
 
+/*
+ * Stage 10C.30: what draws the box of a folder. While it opens or closes it is opaque white (the user's video), and the
+ * log does not say with what. A box about square, a quarter to nine tenths of the screen wide, that has another size
+ * in each of four pictures in a row is taken for one that opens; of the next picture every draw of some size is said,
+ * into whichever target, with what it left at two places. Eight such pictures at most, a second apart.
+ */
+static struct {
+	GLint size[2], before[2];               /* of the box in this picture, and in the one before */
+	unsigned grows, lists, lines;
+	bool listing;
+	uint64_t at;
+	uint32_t programs[8];                   /* a bit for each whose uniforms were said */
+} folder;
+
+static void
+folder_frame(const struct eagl *e)
+{
+	bool other = folder.size[0] != 0 && folder.before[0] != 0 && (abs(folder.size[0] - folder.before[0]) > 5 ||
+	    abs(folder.size[1] - folder.before[1]) > 5);
+
+	if (folder.listing) {
+		say("poplar-gl: [10C.30] list %u ends, frame %u\n", folder.lists, e->frames);
+	}
+	folder.listing = false;
+	folder.grows = other ? folder.grows + 1 : 0;
+	if (folder.grows >= 3 && folder.lists < 8 && now_us() - folder.at > 1000000) {
+		folder.listing = true;
+		folder.lists++;
+		folder.lines = 0;
+		folder.at = now_us();
+		say("poplar-gl: [10C.30] list %u: a box of %d x %d, %d x %d before; every large draw of the picture after frame %u\n",
+		    folder.lists, folder.size[0], folder.size[1], folder.before[0], folder.before[1], e->frames);
+	}
+	memcpy(folder.before, folder.size, sizeof(folder.before));
+	folder.size[0] = folder.size[1] = 0;
+}
+
+static void
+folder_uniforms(const struct eagl *e)
+{
+	uint32_t *word = &folder.programs[e->program / 32 % 8], bit = 1u << e->program % 32;
+	char text[200] = "";
+	size_t used = 0;
+	GLint count = 0;
+
+	if (e->program == 0 || (*word & bit) != 0) {
+		return;
+	}
+	*word |= bit;
+	glGetProgramiv(e->program, 0x8b86 /* GL_ACTIVE_UNIFORMS */, &count);
+	for (GLint i = 0; i < count && used < sizeof(text) - 40; i++) {
+		char name[32] = "";
+		GLsizei length = 0;
+		GLint size = 0;
+		GLenum type = 0;
+
+		glGetActiveUniform(e->program, (GLuint)i, sizeof(name), &length, &size, &type, name);
+		used += (size_t)snprintf(text + used, sizeof(text) - used, " %s", name);
+	}
+	say("poplar-gl: [10C.30] program %u takes%s\n", e->program, text);
+}
+
+/* After a draw. */
+static void
+folder_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count, bool drawn)
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	const GLfloat *matrix = e->program == 0 ? (e->matrix != NULL ? e->matrix : identity) :
+	    p->program == e->program && p->known ? p->matrix : NULL;
+	GLint boxes[READ_BOXES][4], view[4] = { 0 }, all[4], blend[2] = { 0 }, size[2] = { 0 }, pack = 0, skip = 0;
+	uint8_t left[2][4] = { { 0 } }, colour[4] = { 0 };
+	unsigned function;
+	int found;
+
+	if (folder.lists >= 8 && !folder.listing) {
+		return;
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	if (!folder.listing && (view[2] < 1000 || view[3] < 1900)) {
+		return;
+	}
+	found = draw_boxes_by(e, matrix, mode, type, indices, first, count, boxes);
+	if (found <= 0) {
+		if (found < 0 && folder.listing && folder.lines < 60) {
+			folder.lines++;
+			say("poplar-gl: [10C.30] draw %u: where is not known; p%u t%u into %u\n", e->draws, e->program, e->bound[0], e->colour);
+		}
+		return;
+	}
+	memcpy(all, boxes[0], sizeof(all));
+	for (int i = 1; i < found; i++) {
+		all[0] = boxes[i][0] < all[0] ? boxes[i][0] : all[0];
+		all[1] = boxes[i][1] < all[1] ? boxes[i][1] : all[1];
+		all[2] = boxes[i][2] > all[2] ? boxes[i][2] : all[2];
+		all[3] = boxes[i][3] > all[3] ? boxes[i][3] : all[3];
+	}
+	GLint wide = all[2] - all[0], high = all[3] - all[1];
+	if (view[2] >= 1000 && view[3] >= 1900 && wide >= 250 && wide <= 1010 && high >= 250 &&
+	    abs(wide - high) * 4 < wide) {
+		folder.size[0] = wide;
+		folder.size[1] = high;
+	}
+	if (!folder.listing || folder.lines >= 60 || wide * 8 < view[2] || high * 12 < view[3]) {
+		return;
+	}
+	folder.lines++;
+	function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
+	if (e->bound[0] != 0) {
+		glActiveTexture(GL_TEXTURE0);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &size[0]);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &size[1]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+	}
+	if (type == 0 || indices != NULL) {
+		unsigned vertex = type == 0 ? (unsigned)first : type == GL_UNSIGNED_SHORT ? *(const uint16_t *)indices :
+		    type == GL_UNSIGNED_BYTE ? *(const uint8_t *)indices : *(const uint32_t *)indices;
+
+		if (e->arrays[1].type == GL_HALF_FLOAT && e->arrays[1].pointer != NULL && e->arrays[1].size == 4 && e->array_buffer == 0) {
+			uint16_t halves[4];
+
+			memcpy(halves, (const uint8_t *)e->arrays[1].pointer + (size_t)vertex * (e->arrays[1].stride != 0 ?
+			    (size_t)e->arrays[1].stride : 8), sizeof(halves));
+			for (unsigned i = 0; i < 4; i++) {
+				float value = half_float(halves[i]);
+				colour[i] = value >= 1 ? 255 : value > 0 ? (uint8_t)(value * 255) : 0;
+			}
+		} else {
+			bar_colour(e, vertex, colour);
+		}
+	}
+	glGetIntegerv(0x88ed /* GL_PIXEL_PACK_BUFFER_BINDING */, &pack);
+	glGetIntegerv(0x0d03 /* GL_PACK_SKIP_ROWS */, &skip);
+	if (pack == 0 && skip == 0) {
+		for (int i = 0; i < 2; i++) {
+			glReadPixels(all[0] + wide / 2, all[1] + high * (i == 0 ? 1 : 4) / 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left[i]);
+		}
+	}
+	say("poplar-gl: [10C.30] draw %u: %d,%d %dx%d into %u %dx%d; f%u %s p%u%s t%u %dx%d t%u; %02x%02x%02x%02x; blend %d %x %x; "
+	    "left %02x%02x%02x%02x %02x%02x%02x%02x\n", e->draws, all[0], all[1], wide, high, e->colour, view[2], view[3], function,
+	    census_name(function), e->program, drawn ? "" : " NOT DRAWN", e->bound[0], size[0], size[1], e->bound[1], colour[0], colour[1],
+	    colour[2], colour[3], glIsEnabled(GL_BLEND), (unsigned)blend[0], (unsigned)blend[1], left[0][0], left[0][1], left[0][2],
+	    left[0][3], left[1][0], left[1][1], left[1][2], left[1][3]);
+	folder_uniforms(e);
+}
+
 static void
 my_glUseProgram(void *context, GLuint program)
 {
@@ -4774,6 +4924,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		trace_effective(e, mode, count, first, 0, NULL);
 		glDrawArrays(mode, first, count);
 		group_draw_end(e, enabled);
+		folder_draw(e, mode, 0, NULL, first, count, true);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
@@ -4787,6 +4938,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
+		folder_draw(e, mode, 0, NULL, first, count, plain || e->program != 0);
 	}
 	if (trace_listed) {
 		trace_placed_look(e);
@@ -4823,6 +4975,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		trace_effective(e, mode, count, 0, type, indices);
 		glDrawElements(mode, count, type, indices);
 		group_draw_end(e, enabled);
+		folder_draw(e, mode, type, indices, 0, count, true);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
@@ -4836,6 +4989,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
+		folder_draw(e, mode, type, indices, 0, count, plain || e->program != 0);
 	}
 	if (trace_listed) {
 		trace_placed_look(e);

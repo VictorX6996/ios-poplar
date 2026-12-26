@@ -288,7 +288,6 @@ struct eagl {
 	GLuint plain, lookup;           /* programs of ours for when that is none (plain_draw_begin()) */
 	GLint plain_matrix, plain_textured, lookup_matrix;
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
-	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
 	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours;
 	GLbitfield unclear;             /* a glClear put off until the next draw (clear_now()), and what it was to be made with */
@@ -3381,6 +3380,10 @@ static const char table_fragment[] =
  *   the matrix over what is there, tex_color_matrix_4x4_bias, and tex_mix by the layer's alpha);
  *   the matrix arithmetic is also in the OpenGL ES renderer's own shaders, colorMatrix4x4Bias.
  *   What is there is read with EXT_shader_framebuffer_fetch.
+ *   What comes out is then blended with what is there like any other layer (the software renderer's
+ *   scanline() does so after every function, by the context's blending, which is on for these). The
+ *   lock screen's matrix makes the brightness the opacity: until Stage 10C.41 blending was turned off
+ *   here, the wallpaper was left multiplied by its own brightness, dark at the top, and see-through.
  *
  *   "c4p" (20), the filter colorMatrix told that its input is premultiplied
  *   (inputPremultipliedValues): the matrix over the layer's pixels as they are. The clock's
@@ -4831,7 +4834,8 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
 		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
 		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
-		glDisable(GL_BLEND);            /* (the program blends) */
+		glEnable(GL_BLEND);             /* (as the layer itself would be: see vibrant_fragment) */
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		if (into != NULL) {
 			into->state = GROUP_NONE;
 		}
@@ -4937,7 +4941,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	if ((int)function == trace_function && --trace_function_after == 0) {
 		trace_function_met = 1;
 	}
-	e->blended = 0;
 	if (e->bound[0] != 0 && plain_draws != 3 && function < 90 && ((function == FUNCTION_VIBRANT_MATRIX && fetch_offered) ||
 	    function == FUNCTION_MATRIX_PREMULTIPLIED) && function_given[function] == 20) {
 		bool vibrant = function == FUNCTION_VIBRANT_MATRIX;
@@ -4973,10 +4976,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		glUseProgram(program);
 		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
-		if (vibrant && glIsEnabled(GL_BLEND)) {
-			e->blended = 1;                 /* the program has blended already */
-			glDisable(GL_BLEND);
-		}
 		for (GLuint i = 0; i < 3; i++) {
 			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
 			if (!enabled[i]) {
@@ -5075,10 +5074,6 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
 	}
 	under_done(e);
 	glUseProgram(0);
-	if (e->blended) {
-		glEnable(GL_BLEND);
-		e->blended = 0;
-	}
 }
 
 /*

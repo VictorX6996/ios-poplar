@@ -1078,10 +1078,10 @@ index 0000000..0a43874
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 1981490..6356065 100644
+index 1981490..e855d9c 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
-@@ -1,30 +1,91 @@
+@@ -1,30 +1,90 @@
  /*
 - * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
 - * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
@@ -1108,7 +1108,6 @@ index 1981490..6356065 100644
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
-+void sweet_spmi_rails_say(void);
  
 -#define SP_CORE_PA 0x0c440000u
 -#define SP_OBS_PA  0x0e600000u
@@ -1187,7 +1186,7 @@ index 1981490..6356065 100644
  
  static uint32_t
  sp_rd(vm_offset_t base, unsigned off)
-@@ -34,93 +95,701 @@ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,93 +94,632 @@ sp_rd(vm_offset_t base, unsigned off)
  	return value;
  }
  
@@ -1413,75 +1412,6 @@ index 1981490..6356065 100644
 +	return -1;
 +}
 +
-+/* One byte of a block that is not in the list above, by its own way; only ever read. */
-+static int
-+sp_peek(vm_offset_t obs, unsigned reg, uint8_t *out)
-+{
-+	__asm__ volatile("dmb oshst" ::: "memory");
-+	*(volatile uint32_t *)obs = 1u << 27 | (reg & 0xffu) << 4;
-+	__asm__ volatile("dsb osh" ::: "memory");
-+	for (unsigned i = 0; i < 1000; ++i) {
-+		uint32_t status = sp_rd(obs, 0x08u);
-+
-+		if (status & 1u) {
-+			*out = (uint8_t)sp_rd(obs, 0x18u);
-+			return (status & 0x0eu) != 0 ? -1 : 0;
-+		}
-+		delay(1);
-+	}
-+	return -1;
-+}
-+
-+/*
-+ * Stage 10C.36: which of PM8998's supplies are on, their voltage and mode (bit 7 of 0x46: on; 0x40/0x41: mV; 0x45: mode,
-+ * 7 is full power, 6 by itself, 4 and 5 little), to find what nobody needs with the screen off. S1-S13 are three blocks
-+ * each from 0x14, L1-L28 one from 0x40 (Sony's msm-pm8998.dtsi).
-+ */
-+void
-+sweet_spmi_rails_say(void)
-+{
-+	char line[200];
-+	size_t at = 0;
-+	unsigned on = 0, silent = 0;
-+
-+	if (!sp_ready) {
-+		return;
-+	}
-+	for (unsigned i = 0; i < 13u + 28u; i++) {
-+		unsigned block = i < 13u ? 0x14u + 3u * i : 0x40u + i - 13u;
-+		uint8_t owner = 7u, enabled = 0, low = 0, high = 0, mode = 0;
-+		uint16_t apid = sp_find_apid(SP_PM8998_SID << 8 | block, 0x800u, &owner);
-+		vm_offset_t obs = apid == SP_NO_APID ? 0 : ml_io_map_unmappable(SP_OBS_PA + 0x8000u * apid, PAGE_SIZE, VM_WIMG_IO);
-+
-+		if (obs == 0) {
-+			silent++;
-+			continue;
-+		}
-+		sweet_spmi_obs_lock();
-+		int error = sp_peek(obs, 0x46u, &enabled);
-+		if (error == 0 && (enabled & 0x80u) != 0) {
-+			error = sp_peek(obs, 0x40u, &low) | sp_peek(obs, 0x41u, &high) | sp_peek(obs, 0x45u, &mode);
-+		}
-+		sweet_spmi_obs_unlock();
-+		ml_io_unmap(obs, PAGE_SIZE);            /* whole pages only (16 KB): anything else is a panic */
-+		if (error != 0) {
-+			silent++;
-+			continue;
-+		}
-+		if ((enabled & 0x80u) == 0) {
-+			continue;
-+		}
-+		on++;
-+		if (at + 24u > sizeof(line)) {
-+			printf("SWEET POWER: [10C.36] PM8998 supplies on:%s\n", line);
-+			at = 0;
-+		}
-+		at += (size_t)scnprintf(line + at, sizeof(line) - at, " %c%u %u/%u", i < 13u ? 'S' : 'L', i < 13u ? i + 1u : i - 12u,
-+		    (unsigned)high << 8 | low, mode);
-+	}
-+	printf("SWEET POWER: [10C.36] PM8998 supplies on:%s (mV/mode; %u on, %u do not say)\n", at != 0 ? line : "", on, silent);
-+}
-+
 +/*
 + * qpnp-rtc: subtype 0x01 at 0x05, enable in bit 7 of 0x46, count at 0x48..0x4b
 + * (LSB first). The bytes are not latched together, so reread the low byte and
@@ -1513,8 +1443,8 @@ index 1981490..6356065 100644
 +			return 0;
 +		}
 +	}
-+	return -1;
-+}
+ 	return -1;
+ }
 +
 +static int
 +sp_write_byte(struct sp_slot_entry *slot, unsigned addr, uint8_t val)
@@ -1742,8 +1672,8 @@ index 1981490..6356065 100644
 +	printf("SWEET GPU: SPMI PM8005 S1 en write timeout en=%u APID=%u disabled\n",
 +	    enable ? 1u : 0u, slot->apid);
 +	sweet_spmi_obs_unlock();
- 	return -1;
- }
++	return -1;
++}
 +
 +static int
 +sp_slot_write1(struct sp_slot_entry *slot, uint8_t reg_off, uint8_t val)

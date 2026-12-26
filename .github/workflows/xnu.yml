@@ -303,9 +303,8 @@ jobs:
           grep -q 'poplar_audio_rest(bool rest)' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'poplar_panel_reset(void)' xnu/bsd/dev/sweet_poplar_touch.c
           grep -q 'AppleCLCD::panelStart(void)' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          grep -q 'sweet_spmi_rails_say(void)' xnu/bsd/dev/sweet_spmi.c
-          grep -q 'ml_io_unmap(obs, PAGE_SIZE)' xnu/bsd/dev/sweet_spmi.c
-          grep -q '10C.38. MEASURED' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '"screen_rest", 43' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          if grep -rq 'clocks_run_say' xnu/bsd/dev xnu/iokit/Kernel/arm; then exit 1; fi
           grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c
           grep -q 'sweet_hold_start(p, uap->path)' xnu/bsd/kern/kern_exec.c
           grep -q '"driverkitd"' xnu/bsd/kern/kern_memorystatus.c

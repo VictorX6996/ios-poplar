@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..1ea40bd 100644
+index a62416c..c311af6 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -236,7 +236,7 @@ index a62416c..1ea40bd 100644
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -96,36 +277,224 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -96,36 +277,223 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
  	uint64_t            fVsyncCount;
@@ -392,17 +392,16 @@ index a62416c..1ea40bd 100644
 +/* bits: 1 the processors, 2 the GPU, 4 the panel (not since Stage 10C.33: the display hung after its pictures were stopped),
 + * 8 less asked of the RPM (Stage 10C.34), 16 one part off after another, once, to measure them (Stages 10C.35 and 36),
 + * 32 Wi-Fi saves power (Stage 10C.36). The panel (reset when it wakes since Stage 10C.36) stays awake again since Stage
-+ * 10C.38: the DSI still hung after its pictures were stopped. */
-+static TUNABLE(uint32_t, gScreenRest, "screen_rest", 59);
++ * 10C.38: the DSI still hung after its pictures were stopped. 16 is only for a test since Stage 10C.39: Stage 10C.38
++ * measured 521 mA, 584 with Wi-Fi awake, 551 with touch off (no gain), 503 with Wi-Fi off. */
++static TUNABLE(uint32_t, gScreenRest, "screen_rest", 43);
 +extern "C" volatile uint32_t sweet_screen_off, sweet_screen_back;       /* bsd/dev/sweet_cpufreq.c */
 +extern "C" bool poplar_gpu_rest(void);
 +extern "C" int hakios_sta_rest(bool rest);
 +extern "C" int hakios_sta_save(bool save);
 +extern "C" bool poplar_panel_pin(void);         /* bsd/dev/sweet_poplar_touch.c */
 +extern "C" void poplar_panel_reset(void);
-+extern "C" void poplar_clocks_run_say(void);
 +extern "C" volatile uint32_t sweet_touch_hold, sweet_touch_sleeps;
-+extern "C" void sweet_spmi_rails_say(void);     /* bsd/dev/sweet_spmi.c */
 +extern "C" volatile int sweet_battery_ma;
 +extern "C" volatile uint32_t sweet_battery_cable, sweet_battery_looks;
 +extern "C" bool poplar_rpm_rest(unsigned step, bool low);
@@ -463,7 +462,7 @@ index a62416c..1ea40bd 100644
  class IOMobileFramebufferUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
  
-@@ -149,6 +518,54 @@ public:
+@@ -149,6 +517,54 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -518,7 +517,7 @@ index a62416c..1ea40bd 100644
  bool
  AppleCLCD::start(IOService *provider)
  {
-@@ -157,6 +574,10 @@ AppleCLCD::start(IOService *provider)
+@@ -157,6 +573,10 @@ AppleCLCD::start(IOService *provider)
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -529,7 +528,7 @@ index a62416c..1ea40bd 100644
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
  	fWidth = (uint32_t)video.v_width;
-@@ -176,48 +597,405 @@ AppleCLCD::start(IOService *provider)
+@@ -176,48 +596,405 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -942,7 +941,7 @@ index a62416c..1ea40bd 100644
  	IOLockLock(fb->fLock);
  	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
-@@ -225,38 +1003,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -225,38 +1002,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -1023,7 +1022,7 @@ index a62416c..1ea40bd 100644
  }
  
  void
-@@ -275,7 +1080,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
+@@ -275,7 +1079,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
  	if (i != (unsigned int)-1) {
  		fClients->removeObject(i);
  	}
@@ -1039,7 +1038,7 @@ index a62416c..1ea40bd 100644
  }
  
  static uint32_t
-@@ -286,119 +1099,2009 @@ get32(const uint8_t *p, uint32_t off)
+@@ -286,119 +1098,1998 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -2413,8 +2412,6 @@ index a62416c..1ea40bd 100644
 +	bool done;                      /* in this boot */
 +} gShare;
 +static bool gSaves;                     /* Wi-Fi was told to */
-+#define LISTS_MOST      8u
-+static uint32_t gLists;                 /* seconds towards the two lists of what is on; once in a boot */
 +
 +static bool
 +share_wanted(void)
@@ -2438,15 +2435,6 @@ index a62416c..1ea40bd 100644
 +
 +	if (saves != gSaves && hakios_sta_save(saves) == 0) {
 +		gSaves = saves;
-+	}
-+	if (gShare.done && gLists < LISTS_MOST) {
-+		/* some seconds after the last of what was measured, for that to be written before anything new is read */
-+		gLists++;
-+		if (gLists == LISTS_MOST / 2u) {
-+			poplar_clocks_run_say();
-+		} else if (gLists == LISTS_MOST) {
-+			sweet_spmi_rails_say();
-+		}
 +	}
 +	if (!wanted) {
 +		return;
@@ -3118,7 +3106,7 @@ index a62416c..1ea40bd 100644
  }
  
  bool
-@@ -519,6 +3222,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -519,6 +3210,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
@@ -3136,7 +3124,7 @@ index a62416c..1ea40bd 100644
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
-@@ -535,17 +3249,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,17 +3237,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -3232,7 +3220,7 @@ index a62416c..1ea40bd 100644
  	default:
  		break;
  	}
-@@ -568,4 +3358,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +3346,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

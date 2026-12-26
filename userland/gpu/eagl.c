@@ -1828,6 +1828,7 @@ frame_begin(struct eagl *e)
  * library has been waited for already.
  */
 static void frame_functions(struct eagl *e);
+static void bar_frame(const struct eagl *e);
 static void
 frame_end(struct eagl *e, bool finished)
 {
@@ -1893,6 +1894,7 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	bar_frame(e);
 	asked_for(e, target, after - e->began);
 	static __thread unsigned slow_reports;
 	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0 ||
@@ -2216,6 +2218,83 @@ touch(struct eagl *e, int count, GLint boxes[][4])
 	}
 }
 
+/*
+ * Stage 10C.26: the scroll bar, for the log. A narrow box 3 to 6 points from the right edge of the display's
+ * picture is the bar; a wide one that reaches as far draws over its place. A picture that draws over it but
+ * not the bar, between two that have the bar, shows it gone.
+ */
+struct bar {
+	unsigned frame, bars, over, after, blind;       /* after: drawn over it once it was there */
+	GLint box[4], cover[4];
+	GLuint program, texture, target;
+};
+static struct bar bar_now, bar_was[2];
+
+static void
+bar_draw(struct eagl *e, int found, GLint boxes[][4])
+{
+	const struct image *image = e->colour != 0 ? image_of(e, e->colour) : NULL;
+
+	if (image == NULL || !image->target || image->width < 1000 || image->height < image->width) {
+		return;
+	}
+	bar_now.blind += found < 0;
+	for (int i = 0; i < found; i++) {
+		const GLint *b = boxes[i];
+		GLint width = (GLint)image->width;
+
+		if (b[2] <= width - 12) {
+			continue;
+		}
+		if (b[0] >= width - 24 && b[3] - b[1] >= 60) {
+			bar_now.bars++;
+			bar_now.after = 0;
+			bar_now.program = e->program;
+			bar_now.texture = e->bound[0];
+			bar_now.target = IOSurfaceGetID(image->surface);
+			memcpy(bar_now.box, b, sizeof(bar_now.box));
+		} else if (b[0] < width - 60) {
+			const GLint *place = bar_now.bars != 0 ? bar_now.box : bar_was[1].bars != 0 ? bar_was[1].box : bar_was[0].box;
+
+			if (b[1] < place[3] && place[1] < b[3]) {
+				bar_now.over++;
+				bar_now.after++;
+				memcpy(bar_now.cover, b, sizeof(bar_now.cover));
+			}
+		}
+	}
+}
+
+static void
+bar_frame(const struct eagl *e)
+{
+	static unsigned with, gone, covered;
+
+	bar_now.frame = e->frames;
+	with += bar_now.bars != 0;
+	if (bar_was[0].bars != 0 && bar_was[1].bars == 0 && bar_was[1].over != 0 && bar_now.bars != 0 &&
+	    bar_now.frame - bar_was[0].frame == 2 && ++gone <= 60) {
+		say("poplar-gl: [10C.26] scroll bar NOT DRAWN in frame %u: %u draws over its place, the last %d,%d to %d,%d, %u not known; "
+		    "before it at %d,%d to %d,%d, after it at %d,%d to %d,%d (program %u, texture %u, surface %u); at %llu us\n",
+		    bar_was[1].frame, bar_was[1].over, bar_was[1].cover[0], bar_was[1].cover[1], bar_was[1].cover[2], bar_was[1].cover[3],
+		    bar_was[1].blind, bar_was[0].box[0], bar_was[0].box[1], bar_was[0].box[2], bar_was[0].box[3], bar_now.box[0], bar_now.box[1],
+		    bar_now.box[2], bar_now.box[3], bar_now.program, bar_now.texture, bar_now.target, now_us());
+	}
+	if (bar_now.bars != 0 && bar_now.after != 0 && ++covered <= 20) {
+		say("poplar-gl: [10C.26] scroll bar DRAWN OVER in frame %u: %d,%d to %d,%d by %u draws, the last %d,%d to %d,%d; at %llu us\n",
+		    bar_now.frame, bar_now.box[0], bar_now.box[1], bar_now.box[2], bar_now.box[3], bar_now.after, bar_now.cover[0],
+		    bar_now.cover[1], bar_now.cover[2], bar_now.cover[3], now_us());
+	}
+	if (bar_now.bars != 0 && (with <= 8 || with % 120 == 0)) {
+		say("poplar-gl: [10C.26] scroll bar in frame %u: %d,%d to %d,%d, program %u, texture %u, surface %u; %u pictures with it, "
+		    "%u without it between two, %u drawn over; at %llu us\n", bar_now.frame, bar_now.box[0], bar_now.box[1], bar_now.box[2],
+		    bar_now.box[3], bar_now.program, bar_now.texture, bar_now.target, with, gone, covered, now_us());
+	}
+	bar_was[0] = bar_was[1];
+	bar_was[1] = bar_now;
+	bzero(&bar_now, sizeof(bar_now));
+}
+
 /* Before every draw: the flush held back for it, if what it reads was drawn since the last; and its own account. */
 static void
 read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2256,6 +2335,7 @@ read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, 
 		}
 		e->read_wanted = false;
 	}
+	bar_draw(e, found, boxes);
 	touch(e, found, boxes);
 }
 

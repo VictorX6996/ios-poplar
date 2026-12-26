@@ -1,0 +1,347 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -206,12 +206,14 @@
+ 	return r[0] == 0 && r[1] == 0;
+ }
+ 
++static bool walked;                     /* the whole way was gone once and the phone lives: no more pauses for the log */
++
+ /* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
+ static void
+ announce(const char *what)
+ {
+ 	printf("SWEET ADSP: next: %s\n", what);
+-	sleep_ms(2200);
++	sleep_ms(walked ? 20 : 2200);
+ }
+ 
+ static uint32_t
+@@ -2178,6 +2180,7 @@
+ #define RING_MOST               6144u           /* more than that only makes the sound late */
+ #define MUSIC_QUEUED            5u              /* periods with the DSP, 100 ms */
+ #define MUSIC_SILENT            8               /* samples no larger are silence */
++#define PORT_REFUSALS           5u
+ #define MUSIC_REST_MS           5000u           /* so long after the last sound the amplifiers go off */
+ #define GUARD_ONE               (1ull << 30)
+ #define GUARD_PEAK              26216u          /* the loudest test tone's */
+@@ -2198,6 +2201,8 @@
+ 	bool ready;                             /* the way is open: nothing is announced any more */
+ 	bool open;                              /* the amplifiers are on: what the ring has goes out */
+ 	bool fault;                             /* an amplifier's: no more sound until the phone starts again */
++	bool refused;                           /* the codec took no samples: from its reset on once more */
++	uint32_t refusals;                      /* so many times; after PORT_REFUSALS it goes on without them */
+ 	uint32_t starts, unclean;
+ 	uint64_t looked, told;
+ } music;
+@@ -2415,7 +2420,7 @@
+ 		return tone_feed();
+ 	}
+ 	printf("SWEET ADSP: next: %s\n", what);
+-	return tone_rest(2200);
++	return tone_rest(walked ? 20 : 2200);
+ }
+ 
+ /* ... the codec ... */
+@@ -3103,6 +3108,10 @@
+  * A port that was flooded before the codec's paths ran stops for good, and opening it again works only
+  * sometimes, for each port by itself (Stage 10C.20: the top speaker was silent). So again until both take
+  * the samples, and in the last quarter of the tries until one does. The amplifiers are off meanwhile.
++ *
++ * Whether opening again can work at all is settled when the codec starts: within 2 tries, or never in 24
++ * (Stage 10C.25: two boots without sound, then one with). So what iOS plays gives up after 4, and the
++ * codec starts over from its reset (play_music()); only after PORT_REFUSALS of those is less enough.
+  */
+ static bool
+ ports_well(uint32_t most)
+@@ -3110,11 +3119,15 @@
+ 	const uint8_t shut = 0;
+ 	uint8_t faults = 0;
+ 	uint32_t tries = 0;
++	bool strict = music.on && music.refusals < PORT_REFUSALS;
+ 
++	if (strict) {
++		most = 4;
++	}
+ 	if (!ports_look(20, &faults)) {
+ 		return false;
+ 	}
+-	while (faults != 0 && tries < most && !(faults != 3 && tries >= most - most / 4)) {
++	while (faults != 0 && tries < most && (strict || !(faults != 3 && tries >= most - most / 4))) {
+ 		uint32_t rest = tries++ % 2 != 0 ? 10 : 100;
+ 		if (!channels_close() || !bus_put(sound.interface, 0x40, &shut, 1) || !bus_put(sound.interface, 0x41, &shut, 1) ||
+ 		    !ports_clear() || !tone_rest(rest) || !channels_open() || !tone_rest(20) || !ports_look(20, &faults) ||
+@@ -3127,6 +3140,12 @@
+ 		printf("SWEET ADSP: [10C.21] the codec TAKES %s after %u tries\n", faults == 0 ? "BOTH CHANNELS" :
+ 		    faults == 1 ? "ONLY THE RIGHT CHANNEL" : faults == 2 ? "ONLY THE LEFT CHANNEL" : "NO CHANNEL", tries);
+ 	}
++	if (strict && faults != 0) {
++		music.refused = walked = true;
++		music.refusals++;
++		printf("SWEET ADSP: [10C.26] the codec starts over from its reset (%u of %u)\n", music.refusals, PORT_REFUSALS);
++		return false;
++	}
+ 	return true;
+ }
+ 
+@@ -3445,10 +3464,12 @@
+ play_music(void)
+ {
+ 	/* what fails for another reason than an amplifier's fault is tried again, from the codec's reset on */
+-	for (uint32_t tries = 1; tries <= 3 && !music.fault && !gate.on && dsp_alive(); tries++) {
++	for (uint32_t tries = 1, failed = 0; failed < 3 && !music.fault && !gate.on && dsp_alive(); tries++) {
+ 		printf("SWEET ADSP: [SPK5] start %u: what iOS plays, to the speakers\n", tries);
++		music.refused = false;
+ 		(void)with_speakers(music_stream);
+-		sleep_ms(2000);
++		failed += !music.refused;
++		sleep_ms(music.refused ? 200 : 2000);
+ 	}
+ 	printf("SWEET ADSP: [SPK5] NO SOUND from now on\n");
+ }
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -77,7 +77,7 @@
+ bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
+ bool poplar_gpu_recover(void);
+ uint32_t poplar_gpu_last(void);
+-bool poplar_gpu_busy(uint64_t *cycles, uint32_t *mhz);
++bool poplar_gpu_busy(uint64_t *cycles, uint64_t *all);
+ void poplar_gpu_report(const char *why);
+ void PoplarGPUStart(void);
+ }
+@@ -1640,7 +1640,7 @@
+ 		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_L, opp->pll_l);
+ 		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_CAL_L, opp->pll_l);
+ 		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_FRAC, opp->pll_frac);
+-		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0x0fffu, 0x0101u);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0x0fffu, 0x0001u); /* out_even: the PLL / 1 */
+ 		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, (1u << 2));  /* RESET_N=1 */
+ 		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 1u);           /* RUN */
+ 		pll_locked = mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE,
+@@ -1651,7 +1651,7 @@
+ 		}
+ 	}
+ 	if (pll_locked) {
+-		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (1u << 8) | 1u); /* gpu_pll0_out_even / 1 */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, 0u); /* CXO until the CRC below is set up */
+ 		g_active_mhz = opp->mhz;
+ 	} else {
+ 		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (5u << 8) | 3u); /* GPLL0 / 2 = 300 MHz */
+@@ -1684,7 +1684,20 @@
+ 	}
+ 	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_MND_CFG, 0x00015010u);
+ 	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_CRC_SID_FSM, 0x00800000u);
+-	IODelay(2);
++	IODelay(10);
++	if (pll_locked) {
++		/*
++		 * Stage 10C.26: gpu_pll0_out_even / 1, at twice the core's clock, as every row of Sony's
++		 * ftbl_gfx3d_clk_src_v2 has it. It was once the core's clock, and the core ran at half of it.
++		 */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (1u << 8) | 1u);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++		if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u)) {
++			IOLog("SWEET GPU: [10C.26] the core does not take the PLL's clock\n");
++			return false;
++		}
++		IODelay(10);
++	}
+ 	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_DD_WRAP_CTRL, 0, 1u);
+ 
+ 	/* Map A540 core MMIO and check RBBM_STATUS, VBIF_VERSION, and ALWAYSON_COUNTER. */
+@@ -1882,6 +1895,19 @@
+ 	return true;
+ }
+ 
++/* What the core's clock really is, over a millisecond (RBBM's counter 1 counts every cycle). */
++static uint32_t
++core_mhz(void)
++{
++	uint32_t cycles = gpu_rd(0x3b2u);
++	uint64_t since = mach_absolute_time(), ns = 0;
++
++	IODelay(1000);
++	cycles = gpu_rd(0x3b2u) - cycles;
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	return ns != 0u ? (uint32_t)((uint64_t)cycles * 1000u / ns) : 0u;
++}
++
+ static bool
+ step4_cp_me_init(void)
+ {
+@@ -1908,9 +1934,20 @@
+ 
+ 	gpu_wr(0x046fu, 0xffffffffu); /* A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED */
+ 	gpu_wr(0x046bu, 6u);          /* A5XX_RBBM_PERFCTR_RBBM_SEL_0: busy cycles (poplar_gpu_busy()) */
++	gpu_wr(0x046cu, 0u);          /* A5XX_RBBM_PERFCTR_RBBM_SEL_1: every cycle */
+ 	gpu_wr(0x0093u, 0x00000001u); /* A5XX_RBBM_AHB_CNTL0 */
+ 	gpu_wr(0x002fu, (1u << 30) | 0x3ffffu); /* A5XX_RBBM_INTERFACE_HANG_INT_CNTL */
+ 	gpu_wr(0x0464u, 0x00000001u); /* A5XX_RBBM_PERFCTR_CNTL */
++	uint32_t measured = core_mhz();
++	IOLog("SWEET GPU: [10C.26] the core's clock: %u MHz measured, %u MHz set\n", measured, g_active_mhz);
++	if (measured > g_active_mhz + g_active_mhz / 8u) {
++		/* faster than its voltage is for: the same source / 2, before it has anything to do */
++		mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, (1u << 8) | 3u);
++		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++		(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
++		IODelay(10);
++		IOLog("SWEET GPU: [10C.26] TOO FAST: halved, %u MHz measured\n", core_mhz());
++	}
+ 
+ 	/* UCHE trap, write-thru, GMEM 1 MiB */
+ 	gpu_wr(0x0e96u, 0x00000002u); /* A5XX_UCHE_CACHE_WAYS */
+@@ -2440,19 +2477,26 @@
+ 	return (int32_t)(value - fence) >= 0;
+ }
+ 
+-/* The cycles the GPU has been busy for since it was started, and how many a microsecond has. */
++static uint64_t
++gpu_counter(uint32_t low_at)
++{
++	uint32_t high = gpu_rd(low_at + 1u), low = gpu_rd(low_at), again = gpu_rd(low_at + 1u);
++
++	if (again != high) {
++		low = gpu_rd(low_at);
++	}
++	return (uint64_t)again << 32 | low;
++}
++
++/* The cycles the GPU has been busy for since it was started, and all of them. */
+ bool
+-poplar_gpu_busy(uint64_t *cycles, uint32_t *mhz)
++poplar_gpu_busy(uint64_t *cycles, uint64_t *all)
+ {
+ 	if (!g_ready || g_gpu == NULL) {
+ 		return false;
+ 	}
+-	uint32_t high = gpu_rd(0x3b1u), low = gpu_rd(0x3b0u), again = gpu_rd(0x3b1u);
+-	if (again != high) {
+-		low = gpu_rd(0x3b0u);
+-	}
+-	*cycles = (uint64_t)again << 32 | low;
+-	*mhz = g_active_mhz;
++	*cycles = gpu_counter(0x3b0u);
++	*all = gpu_counter(0x3b2u);
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -36,7 +36,7 @@
+ void poplar_gpu_mapped(void);
+ void poplar_gpu_unmap(uint64_t address, uint64_t size);
+ void poplar_gpu_to_memory(void *start, uint64_t size);
+-bool poplar_gpu_busy(uint64_t *cycles, uint32_t *mhz);
++bool poplar_gpu_busy(uint64_t *cycles, uint64_t *all);
+ uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
+ uint32_t poplar_gpu_last(void);
+@@ -1349,16 +1349,17 @@
+ 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0ull,
+ 		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0ull,
+ 		    gGPUStat.given_again, fBufferCount, fBufferBytes >> 20, fKeptBytes >> 20);
+-		static uint64_t busyBefore;
+-		uint64_t busy = 0;
+-		uint32_t mhz = 0;
+-
+-		if (poplar_gpu_busy(&busy, &mhz) && mhz != 0u) {
+-			if (busyBefore != 0 && busy > busyBefore) {
+-				IOLog("SWEET GPU: [10C.25] busy %llu%% of the time at %u MHz; %u of %u submissions found it idle\n",
+-				    (busy - busyBefore) / mhz * 100ull / (nanos / NSEC_PER_USEC), mhz, gGPUStat.idle, gGPUStat.submissions);
++		static uint64_t busyBefore, allBefore;
++		uint64_t busy = 0, all = 0;
++
++		if (poplar_gpu_busy(&busy, &all)) {
++			if (allBefore != 0 && busy >= busyBefore && all > allBefore) {
++				IOLog("SWEET GPU: [10C.25] busy %llu%% of the time at %llu MHz (measured); %u of %u submissions found it idle\n",
++				    (busy - busyBefore) * 100ull / (all - allBefore), (all - allBefore) * 1000ull / nanos,
++				    gGPUStat.idle, gGPUStat.submissions);
+ 			}
+ 			busyBefore = busy;
++			allBefore = all;
+ 		}
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,7 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_cpufreq_frame_boost(void);        /* bsd/dev/sweet_cpufreq.c */
+ bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
+@@ -1251,6 +1252,57 @@
+ }
+ 
+ /*
++ * Stage 10C.26: the scroll bar, a thin line 3 to 6 points from the right edge. How much of it stands out
++ * from the edge itself, over every eighth row of the finished picture; what is there, gone for one picture
++ * and there again (or the other way round) is a flicker. The GPU drew the picture, so the CPU's cache is
++ * emptied of the few lines looked at first.
++ */
++static void
++sweet_say_bar(uint32_t swap, uint32_t surface, uint32_t fence, const uint8_t *pixels, uint32_t width, uint32_t height,
++    uint32_t rowBytes)
++{
++	static struct { uint32_t much, from, to, swap; uint64_t at; } was[2];
++	static uint32_t looks, count, seen;
++	uint32_t much = 0, from = 0, to = 0, bar = width - width * 9u / 750u, edge = width - 2u;
++
++	for (uint32_t y = height / 16u; y < height - height / 16u; y += 8u) {
++		const uint8_t *row = pixels + (uint64_t)y * rowBytes;
++		uint32_t apart = 0;
++
++		sweet_dcache_flush((vm_offset_t)(row + bar * 4u), (edge - bar + 1u) * 4u);
++		for (uint32_t c = 0; c < 3u; c++) {
++			uint8_t a = row[bar * 4u + c], b = row[edge * 4u + c];
++			apart += a > b ? a - b : b - a;
++		}
++		if (apart >= 36u) {
++			much += apart;
++			from = from == 0u ? y : from;
++			to = y;
++		}
++	}
++	uint64_t now = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	seen += much != 0u;
++	looks++;
++	uint32_t less = was[0].much < much ? was[0].much : much, more = was[0].much > much ? was[0].much : much;
++	bool gone = less >= 600u && was[1].much * 3u <= less, flash = was[1].much >= 600u && more * 3u <= was[1].much;
++	if (looks > 2u && now - was[0].at < 200ull * NSEC_PER_MSEC && (gone || flash) && (++count <= 60u || count % 50u == 0u)) {
++		IOLog("SWEET FB: [10C.26] scroll bar %s for one picture: swap %u: %u at %u-%u; %u: %u at %u-%u; %u: %u at %u-%u (of %u rows); surface %u fence %u, at %llu us; count=%u looks=%u\n",
++		    gone ? "GONE" : "THERE", was[0].swap, was[0].much, was[0].from, was[0].to, was[1].swap, was[1].much, was[1].from,
++		    was[1].to, swap, much, from, to, height, surface, fence, now / NSEC_PER_USEC, count, looks);
++	}
++	if (looks % 1200u == 0u) {
++		IOLog("SWEET FB: [10C.26] scroll bar: %u pictures, %u with something there, %u flickers\n", looks, seen, count);
++	}
++	was[0] = was[1];
++	was[1].much = much;
++	was[1].from = from;
++	was[1].to = to;
++	was[1].swap = swap;
++	was[1].at = now;
++}
++
++/*
+  * What of a menu layer's top and bottom is there: the mean alpha of 9 points across each, in
+  * percent. Said when it changes by a third or more from the frame before, as a menu that goes for
+  * a frame was then missing from its finished buffer and not from the copy.
+@@ -1805,6 +1857,10 @@
+ 	panel->flushed = fence;
+ 	t.gpuTimeout = !poplar_surface_drawn(panel, fence, 100);
+ 	t.gpu += mach_absolute_time() - before;
++	if (!t.gpuTimeout) {
++		sweet_say_bar(get32(rec, 0x50), t.firstSurface, fence, (const uint8_t *)panel->kernelAddress(), fWidth, fHeight,
++		    fSlotRow[slot]);
++	}
+ 	return !t.gpuTimeout;
+ }
+ 

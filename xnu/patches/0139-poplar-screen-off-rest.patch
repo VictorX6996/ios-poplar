@@ -340,7 +340,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +/* Stage 10C.31, what rests with the screen off: 1 processors (no faster than 1056 MHz), 2 the GPU, 4 the panel */
 +static TUNABLE(uint32_t, gScreenRest, "screen_rest", 7);
 +extern "C" volatile uint32_t sweet_screen_off, sweet_screen_back;       /* bsd/dev/sweet_cpufreq.c */
-+bool poplar_gpu_rest(void);
++extern "C" bool poplar_gpu_rest(void);
  static uint32_t gSweetStride;   /* VIG_0's strides as the boot loader set them; 0: they never change */
  
  extern "C" void

@@ -48,10 +48,19 @@ index 0422fc5..1e6d8ee 100644
  		sleep_ms(music.refused ? 200 : 2000);
  	}
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
-index 04c09e4..64a4f48 100644
+index 04c09e4..0239e42 100644
 --- a/iokit/Kernel/arm/PoplarAdreno.cpp
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
-@@ -1576,6 +1576,51 @@ cpu_look(void)
+@@ -78,6 +78,8 @@ void poplar_gpu_times(void);
+ bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
+ bool poplar_gpu_recover(void);
+ bool poplar_gpu_rest(void);
++bool poplar_gpu_off(void);
++void poplar_gpu_on(void);
+ uint32_t poplar_gpu_last(void);
+ bool poplar_gpu_busy(uint64_t *cycles, uint64_t *all);
+ void poplar_gpu_report(const char *why);
+@@ -1576,6 +1578,51 @@ cpu_look(void)
  	md->release();
  }
  
@@ -103,7 +112,7 @@ index 04c09e4..64a4f48 100644
  static bool
  step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_gpll0)
  {
-@@ -1672,44 +1717,9 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
+@@ -1672,44 +1719,9 @@ step2_power_and_clocks(const struct gpu_opp *opp, uint16_t target_mv, bool use_g
  	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
  	(void)mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
  
@@ -149,7 +158,7 @@ index 04c09e4..64a4f48 100644
  	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_DD_WRAP_CTRL, 0, 1u);
  
  	/* Map A540 core MMIO and check RBBM_STATUS, VBIF_VERSION, and ALWAYSON_COUNTER. */
-@@ -2413,6 +2423,14 @@ poplar_adreno_init(void)
+@@ -2413,6 +2425,14 @@ poplar_adreno_init(void)
   */
  #define GPU_REST_MV     668u
  static bool g_resting;
@@ -164,7 +173,7 @@ index 04c09e4..64a4f48 100644
  
  static void
  gpu_awake(void)
-@@ -2420,14 +2438,14 @@ gpu_awake(void)
+@@ -2420,14 +2440,14 @@ gpu_awake(void)
  	if (!g_resting) {
  		return;
  	}
@@ -181,7 +190,7 @@ index 04c09e4..64a4f48 100644
  		for (uint32_t i = 0; i < 200u && (st1 & 0x80u) == 0u; i++) {
  			IODelay(10);
  			(void)sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x08u, &st1);
-@@ -2436,6 +2454,15 @@ gpu_awake(void)
+@@ -2436,6 +2456,15 @@ gpu_awake(void)
  			IOLog("SWEET GPU: [10C.31] the voltage does not come back: rc=%d status=0x%x\n", rc, st1);
  		}
  	}
@@ -197,7 +206,7 @@ index 04c09e4..64a4f48 100644
  	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, 0, CBCR_EN);
  	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, 0, 500u)) {
  		IOLog("SWEET GPU: [10C.31] the clock does not come back\n");
-@@ -2467,6 +2494,56 @@ poplar_gpu_rest(void)
+@@ -2467,6 +2496,56 @@ poplar_gpu_rest(void)
  	return rests;
  }
  
@@ -254,7 +263,7 @@ index 04c09e4..64a4f48 100644
  bool
  poplar_gpu_ready(void)
  {
-@@ -2619,27 +2696,10 @@ poplar_gpu_report(const char *why)
+@@ -2619,27 +2698,10 @@ poplar_gpu_report(const char *why)
  	}
  }
  
@@ -285,7 +294,7 @@ index 04c09e4..64a4f48 100644
  	uint32_t done = 0, last = g_seqno;
  	uint64_t began = mach_absolute_time(), ns = 0, res = 0;
  
-@@ -2669,8 +2729,33 @@ poplar_gpu_recover(void)
+@@ -2669,8 +2731,33 @@ poplar_gpu_recover(void)
  		sweet_dcache_clean((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
  	}
  	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);

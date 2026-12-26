@@ -79,7 +79,7 @@ Bootloader Sony (đã mở khoá)
 | Đường dẫn | Nội dung |
 | --- | --- |
 | `shim/` | Phần khởi động chạy trực tiếp trên phần cứng: màn hình, nhật ký, chuyển sang nhân Gold, thiết lập GIC, nạp payload |
-| `xnu/patches/` | Các bản vá XNU, CI áp dụng theo thứ tự: `0001`–`0079` của sweet, `0080`–`0083` của topaz, từ `0084` trở đi của poplar |
+| `xnu/patches/` | Các bản vá XNU, CI áp dụng theo thứ tự: `0001`–`0079` của sweet, `0080`–`0083` của topaz, `0084`–`0094` của poplar, mỗi bản cho một phần |
 | `userland/gpu/` | Lớp OpenGL ES cho CoreAnimation, driver Metal, các bản sửa được nạp vào tiến trình, các bài thử GPU |
 | `userland/mesa/` | Bản vá Mesa, phần thay thế libdrm và trình biên dịch AIR (shader của Metal) |
 | `userland/audio/` | Plug-in CoreAudio phát tiếng qua `/dev/poplar-audio` |

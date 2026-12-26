@@ -1,0 +1,555 @@
+The board: memory map, early screen, watchdog, processors, caches, boot-time holds, the lists of files to build.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..8731683 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,7 +110,17 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
++bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_poplar_touch.c		standard
++bsd/dev/sweet_poplar_wifi_probe.c	standard
++bsd/dev/sweet_poplar_adsp.c	standard
++bsd/dev/poplar_gic.c		standard
++bsd/dev/poplar_qmi.c		standard
++bsd/dev/poplar_lx.c			standard
++bsd/dev/poplar_net.c		standard
++bsd/dev/poplar_sta.c		standard
++bsd/dev/poplar_apple80211.c	standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -389,6 +399,7 @@ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
+ bsd/kern/sweet_amfi.c			standard
++bsd/kern/sweet_stage.c			standard
+ 
+ # Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
+ bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
+diff --git a/iokit/DriverKit/IORPC.h b/iokit/DriverKit/IORPC.h
+index 3ded78c..2e3d318 100644
+--- a/iokit/DriverKit/IORPC.h
++++ b/iokit/DriverKit/IORPC.h
+@@ -224,6 +224,10 @@ struct IORPC {
+ 	IORPCMessageMach * reply;
+ 	uint32_t           sendSize;
+ 	uint32_t           replySize;
++#ifdef KERNEL
++	/* Set by newer iig (Xcode 16+) kernel stubs, read by their Dispatch. */
++	IORPCMessage     * kernelContent;
++#endif /* KERNEL */
+ };
+ typedef struct IORPC IORPC;
+ 
+diff --git a/iokit/IOKit/IORPC.h b/iokit/IOKit/IORPC.h
+index 3ded78c..2e3d318 100644
+--- a/iokit/IOKit/IORPC.h
++++ b/iokit/IOKit/IORPC.h
+@@ -224,6 +224,10 @@ struct IORPC {
+ 	IORPCMessageMach * reply;
+ 	uint32_t           sendSize;
+ 	uint32_t           replySize;
++#ifdef KERNEL
++	/* Set by newer iig (Xcode 16+) kernel stubs, read by their Dispatch. */
++	IORPCMessage     * kernelContent;
++#endif /* KERNEL */
+ };
+ typedef struct IORPC IORPC;
+ 
+diff --git a/iokit/Kernel/IOLib.cpp b/iokit/Kernel/IOLib.cpp
+index 7addbb3..0753d54 100644
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -764,10 +764,13 @@ IOKernelAllocateWithPhysicalRestrict(
+ 				maxPhys = 0;
+ 			} else
+ #endif
++#if !defined(ARM64_BOARD_CONFIG_SWEET) && !defined(SWEET)
+ 			if (maxPhys <= 0xFFFFFFFF) {
+ 				maxPhys = 0;
+ 				options = (kma_flags_t)(options | KMA_LOMEM);
+-			} else if (gIOLastPage && (atop_64(maxPhys) > gIOLastPage)) {
++			} else
++#endif
++			if (gIOLastPage && (atop_64(maxPhys) > gIOLastPage)) {
+ 				maxPhys = 0;
+ 			}
+ 		}
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4a06407..624021d 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -555,7 +555,12 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Stage 10C.31: no system sleep. The processors have no way to stop and come back (SweetCPU::haltCPU() panics). */
++static uint32_t         gSleepDisabledFlag = 1;
++#else
+ static uint32_t         gSleepDisabledFlag = 0;
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 59c834e..6a518c3 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1200,7 +1200,9 @@ IOService::iokitDaemonLaunched(void)
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
++#if !defined(ARM64_BOARD_CONFIG_SWEET)                 /* SWEET takes no hold for it (IOStartIOKit.cpp) */
+ 	getServiceRoot()->adjustBusy(-1);
++#endif
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+ }
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..0f71f63 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -188,7 +188,16 @@ StartIOKitMatching(void)
+ 	}
+ 
+ #if !NO_KEXTD
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * SWEET: no IOKit daemon ever reports that it has launched (no kexts to manage), so this
++	 * hold kept the registry root busy forever: IOKit never quiesced, configd's InterfaceNamer
++	 * never said "quiet", and wifid (and SpringBoard behind it) waited for that at boot.
++	 */
++	if (false) {
++#else
+ 	if (OSKext::iokitDaemonAvailable()) {
++#endif
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
+diff --git a/iokit/Kernel/IOUserServer.cpp b/iokit/Kernel/IOUserServer.cpp
+index 5d1d922..a36b956 100644
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -3209,7 +3209,7 @@ IOUserServer::server(ipc_kmsg_t requestkmsg, ipc_kmsg_t * pReply)
+ 		msgout = (typeof(msgout))ikm_header(replykmsg);
+ 	}
+ 
+-	IORPC rpc = { .message = msgin, .reply = msgout, .sendSize = msgin->msgh.msgh_size, .replySize = replyAlloc };
++	IORPC rpc = { .message = msgin, .reply = msgout, .sendSize = msgin->msgh.msgh_size, .replySize = replyAlloc, .kernelContent = message };
+ 
+ 	if (object) {
+ 		kern_allocation_name_t prior;
+@@ -3355,6 +3355,7 @@ IOUserServerUEXTTrap(OSObject * object, void * p1, void * p2, void * p3, void *
+ 	mach->msgh_body.msgh_descriptor_count = ((mach_msg_size_t) refs);
+ 
+ 	rpc.message   = mach;
++	rpc.kernelContent = message;
+ 	rpc.sendSize  = mach->msgh.msgh_size;
+ 	rpc.reply     = (IORPCMessageMach *) (p + inSize);
+ 	rpc.replySize = ((uint32_t) (sizeof(buffer.buffer) - inSize));    // inSize was checked
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 96c557b..1000414 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -82,7 +82,7 @@ SweetCPU::start(IOService *provider)
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+ 	}
+-	cpuName = OSSymbol::withCStringNoCopy("Kryo 260");
++	cpuName = OSSymbol::withCStringNoCopy("Kryo 280");
+ 	if (cpuName == NULL) {
+ 		return false;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 0631685..c2d76a1 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -22,6 +22,63 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+ 
++/*
++ * poplar (MSM8998): the shim arms the APSS watchdog (qcom,wdt@17817000, ~30 s
++ * bite) and sets the PON/IMEM restart reason to bootloader, so a kernel that
++ * hangs or panics resets the phone into fastboot. Pet it while threads run.
++ * poplarwdt=0 turns it off; polarreboot=N stops petting after about N seconds,
++ * which bounds an unattended test run.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define POPLAR_WDT_PA    0x17817000
++#define POPLAR_WDT_RST   0x04
++#define POPLAR_WDT_EN    0x08
++#define POPLAR_WDT_PET_S 5
++
++static void
++poplar_wdt_thread(void *arg)
++{
++	volatile uint32_t *wdt = (volatile uint32_t *)arg;
++	int reboot_s = 0;
++	PE_parse_boot_argn("poplarreboot", &reboot_s, sizeof(reboot_s));
++	for (int t = 0; reboot_s <= 0 || t < reboot_s; t += POPLAR_WDT_PET_S) {
++		wdt[POPLAR_WDT_RST / 4] = 1;
++		IOSleep(POPLAR_WDT_PET_S * 1000);
++	}
++	IOLog("POPLAR WDT: polarreboot=%d reached, no more pets: reset follows\n", reboot_s);
++	wdt[0x10 / 4] = 32765;
++	wdt[0x14 / 4] = 65530;
++	wdt[POPLAR_WDT_RST / 4] = 1;
++	for (;;) {
++		IOSleep(1000000);
++	}
++}
++
++static void
++poplar_wdt_start(void)
++{
++	int enabled = 1;
++	PE_parse_boot_argn("poplarwdt", &enabled, sizeof(enabled));
++	volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(POPLAR_WDT_PA, 0x1000);
++	if (wdt == NULL) {
++		IOLog("POPLAR WDT: mapping failed\n");
++		return;
++	}
++	if (!(wdt[POPLAR_WDT_EN / 4] & 1)) {
++		IOLog("POPLAR WDT: not armed by the shim\n");
++		return;
++	}
++	wdt[POPLAR_WDT_RST / 4] = 1;
++	if (!enabled) {
++		wdt[POPLAR_WDT_EN / 4] = 0;
++		IOLog("POPLAR WDT: disabled (poplarwdt=0)\n");
++		return;
++	}
++	IOCreateThread(poplar_wdt_thread, (void *)wdt);
++	IOLog("POPLAR WDT: petting every %d s\n", POPLAR_WDT_PET_S);
++}
++
+ bool
+ SweetPlatformExpert::start(IOService *provider)
+ {
+@@ -29,6 +86,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
+ 	}
++	poplar_wdt_start();
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
+ 	return true;
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index acc9ae0..342e22f 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,10 @@ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitc
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/PoplarAdreno.cpp                                optional iokitcpp
++iokit/Kernel/arm/PoplarGPU.cpp                                   optional iokitcpp
++iokit/Kernel/arm/PoplarWLAN.cpp                                  optional iokitcpp
++iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..655b9cc 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -382,6 +382,57 @@ platform_cache_flush_wimg(
+ 
+ #else   /* __ARM_COHERENT_IO__ */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * poplar/sweet: Apple SoCs keep DMA coherent with CPU caches so these are
++ * no-ops upstream. Qualcomm MDP, UFS, and Adreno GPU/SMMU read DRAM behind
++ * CPU caches: clean (dc cvac) or clean+invalidate (dc civac) to PoC.
++ */
++static void
++sweet_dcache_op(vm_offset_t addr, unsigned length, boolean_t phys, bool invalidate)
++{
++	uint64_t ctr;
++	vm_offset_t line, end;
++
++	if (length == 0) {
++		__builtin_arm_dsb(DSB_SY);
++		return;
++	}
++	if (phys) {
++		addr = phystokv((pmap_paddr_t)addr);
++	}
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++	line = 4UL << ((ctr >> 16) & 0xf);
++	end = addr + length;
++	__builtin_arm_dsb(DSB_SY);
++	for (vm_offset_t va = addr & ~(line - 1); va < end; va += line) {
++		if (invalidate) {
++			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
++		} else {
++			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++flush_dcache(
++	vm_offset_t addr,
++	unsigned length,
++	boolean_t phys)
++{
++	sweet_dcache_op(addr, length, phys, true);
++}
++
++void
++clean_dcache(
++	vm_offset_t addr,
++	unsigned length,
++	boolean_t phys)
++{
++	sweet_dcache_op(addr, length, phys, false);
++}
++#else
+ void
+ flush_dcache(
+ 	__unused vm_offset_t addr,
+@@ -399,6 +450,7 @@ clean_dcache(
+ {
+ 	__builtin_arm_dsb(DSB_SY);
+ }
++#endif
+ 
+ void
+ flush_dcache_syscall(
+@@ -491,3 +543,20 @@ platform_cache_flush_wimg(
+ }
+ 
+ #endif  /* __ARM_COHERENT_IO__ */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++
++void
++sweet_dcache_clean(vm_offset_t addr, unsigned length)
++{
++	clean_dcache(addr, length, FALSE);
++}
++
++void
++sweet_dcache_flush(vm_offset_t addr, unsigned length)
++{
++	flush_dcache(addr, length, FALSE);
++}
++#endif
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 06bb568..0bee361 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1587,6 +1587,11 @@ arm_vm_physmap_init(boot_args *args)
+ 
+ #else
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#define SWEET_RESERVE_HOLE_START 0x0ffa00000ULL
++#define SWEET_RESERVE_HOLE_END   0x0ffe00000ULL
++#endif
++
+ static void
+ arm_vm_physmap_init(boot_args *args)
+ {
+@@ -1600,8 +1605,30 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
+ 
+-	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+-	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (args->topOfKernelData < SWEET_RESERVE_HOLE_START &&
++	    real_avail_end > SWEET_RESERVE_HOLE_END) {
++		arm_vm_physmap_slide(temp_ptov_table,
++		    (args->topOfKernelData - gPhysBase + gVirtBase),
++		    SWEET_RESERVE_HOLE_START - args->topOfKernelData,
++		    AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++		arm_vm_physmap_slide(temp_ptov_table,
++		    (SWEET_RESERVE_HOLE_END - gPhysBase + gVirtBase),
++		    real_avail_end - SWEET_RESERVE_HOLE_END,
++		    AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	} else if (args->topOfKernelData >= SWEET_RESERVE_HOLE_START &&
++	    args->topOfKernelData < SWEET_RESERVE_HOLE_END &&
++	    real_avail_end > SWEET_RESERVE_HOLE_END) {
++		arm_vm_physmap_slide(temp_ptov_table,
++		    (SWEET_RESERVE_HOLE_END - gPhysBase + gVirtBase),
++		    real_avail_end - SWEET_RESERVE_HOLE_END,
++		    AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	} else
++#endif
++	{
++		arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
++		    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
++	}
+ 
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+@@ -1843,7 +1870,7 @@ sweet_early_map_final(void)
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+ 	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	*slot = (tt_entry_t)SWEET_EARLY_FB_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+@@ -2190,7 +2217,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ #if defined(SWEET)
+ 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
+-	sweet_early_relocate(SWEET_EARLY_FB_VA);
++	sweet_early_relocate(SWEET_EARLY_FB_VA + (SWEET_EARLY_FB_PA - SWEET_EARLY_FB_BLOCK_PA));
+ #endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index b082a10..67b6fdc 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -568,7 +568,11 @@ cpu_idle(void)
+ #endif /* MONOTONIC */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		/*
++		 * Stage 10C.24: not on SWEET. A core keeps its caches while it waits, and this emptied its first
++		 * and the second, which all four share, by set and way, every time any of them had nothing to do.
++		 */
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(ARM64_BOARD_CONFIG_SWEET)
+ 		platform_cache_idle_enter();
+ #endif
+ 
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 9faf940..9488199 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -1378,10 +1378,12 @@ LEXT(_sweet_lse_\sfx)
+ 	cmp	\r\()12, \r\()13
+ 	csel	\r\()11, \r\()10, \r\()2, lt
+ 	b	5f
+-27:	cmp	\r\()10, \r\()2
++27:	cmp	w1, #6
++	b.ne	28f
++	cmp	\r\()10, \r\()2
+ 	csel	\r\()11, \r\()10, \r\()2, hi
+-	cmp	w1, #6
+-	b.eq	5f
++	b	5f
++28:	cmp	\r\()10, \r\()2
+ 	csel	\r\()11, \r\()10, \r\()2, lo
+ 5:	\stx	w9, \r\()11, [x0]
+ 	cbnz	w9, 1b
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 023086f..a113d23 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -325,6 +325,9 @@ Lsweet_secondary_bad_el:
+ 	b		.
+ Lsweet_secondary_el1:
+ 	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
++	mov		x1, #(3 << 20)
++	msr		CPACR_EL1, x1
++	isb
+ 	msr		SPSel, #1
+ 	b		EXT(LowResetVectorBase)
+ #endif /* SWEET */
+@@ -515,10 +518,10 @@ LEXT(start_first_cpu)
+ 
+ #if defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-	MOV64	x0, (0x9c000000 + 2368 * 4320)
++	MOV64	x0, (SWEET_EARLY_FB_PA + (SWEET_EARLY_FB_HEIGHT - 32) * SWEET_EARLY_FB_STRIDE)
+ 	mov		w1, #-1
+ 	mov		x2, #32
+-	mov		x4, #4320
++	mov		x4, #SWEET_EARLY_FB_STRIDE
+ Lsweet_mark_row:
+ 	mov		x3, #64
+ 	mov		x5, x0
+@@ -686,7 +689,7 @@ Lkernelcache_base_found:
+ 	 * SWEET uses 16K pages and all bring-up RAM is below 4GB, so the first
+ 	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
+ 	 */
+-	MOV64	x10, 0x9c000000
++	MOV64	x10, SWEET_EARLY_FB_BLOCK_PA
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 6928957..c3ab94f 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -11,11 +11,11 @@
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
+ 
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)SWEET_EARLY_FB_PA;
+ #define EARLY_FB early_fb
+-#define EARLY_WIDTH 1080u
+-#define EARLY_HEIGHT 2400u
+-#define EARLY_STRIDE (4320u / 4)
++#define EARLY_WIDTH ((unsigned int)SWEET_EARLY_FB_WIDTH)
++#define EARLY_HEIGHT ((unsigned int)SWEET_EARLY_FB_HEIGHT)
++#define EARLY_STRIDE ((unsigned int)SWEET_EARLY_FB_STRIDE / 4)
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index c86b9e7..4caee42 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -268,6 +268,7 @@ _cnputc(char c, bool poll)
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c */
++extern void sweet_fb_panic_unflip(void);                /* iokit/Kernel/arm/SweetFramebuffer.cpp */
+ /*
+  * Set by AppleCLCD (boot-arg sweetfb_noconsole=1) once the GUI presents:
+  * console text still goes to the persistent log, but is not drawn over
+@@ -283,7 +284,9 @@ _cnputs(char *c, int size, bool poll)
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_log_append(c, size);
+-	if (sweet_console_muted && !panic_active()) {
++	if (panic_active()) {
++		sweet_fb_panic_unflip();
++	} else if (sweet_console_muted) {
+ 		return;
+ 	}
+ #endif
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index 424e1c0..91cedbd 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -51,6 +51,18 @@
+ #define SWEET_VTIMER_INTID        19
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
++/*
++ * Sony Xperia XZ1 (poplar, MSM8998): splash framebuffer XBL scans out
++ * (cont_splash_mem at 0x9d400000; shim enables PP_0 autorefresh on the
++ * 1080x1920 command-mode DSI panel), 4320-byte rows.
++ * SWEET_EARLY_FB_BLOCK_PA is the 32MB L2 block (0x9c000000) holding it.
++ */
++#define SWEET_EARLY_FB_PA         0x9d400000
++#define SWEET_EARLY_FB_BLOCK_PA   0x9c000000
++#define SWEET_EARLY_FB_WIDTH      1080
++#define SWEET_EARLY_FB_HEIGHT     1920
++#define SWEET_EARLY_FB_STRIDE     4320
++
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 
+ #define GICR_PE_SIZE              0x20000 // Size of each redistributor region

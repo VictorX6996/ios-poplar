@@ -1,0 +1,3698 @@
+Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers.
+
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+new file mode 100644
+index 0000000..1e6d8ee
+--- /dev/null
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -0,0 +1,3690 @@
++/*
++ * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
++ *
++ * boot-arg adsp=1 asks for step 1, adsp=2 for 1 and 2, adsp=3 for 1 and 3, adsp=4 for 1
++ * and 4, adsp=5 for 1 and 5; without that nothing here is touched. A thread waits adsp_delay seconds (default 40), then:
++ *   1  finds our shared-memory partition with the DSP and checks the image in the modem partition
++ *   2  makes our items there: SMP2P (429), GLINK's descriptor (478) and our queue (479)
++ *   3  has TrustZone take the image's header and its place, and copies the image there
++ *   4  has TrustZone check the image and start the DSP, and waits for its "up"
++ *   5  takes up GLINK and answers the channels IPCRTR and apr_audio_svc
++ *   6  asks the DSP's core service whether the audio services are up, and for their versions
++ * and for step 2, three seconds of silence sent through the DSP, all of it taken down afterwards:
++ *   7  shows the DSP our samples (all zero, read-only) through a context of its SMMU
++ *   8  starts a port, routes a stream to it and counts the periods the DSP gives back: first a port
++ *      with a clock of the DSP's own (MI2S, whose pins stay as they are), which shows whether all
++ *      before the port works, then SLIMbus's as on Android, whose codec nobody has woken yet
++ * and for step 3, the codec (WCD9335) asked for its name, all of it given back afterwards:
++ *   9  takes the codec out of reset and has the DSP switch SLIMbus on
++ *  10  takes our place on the bus, by its registers alone: nothing there reaches our memory
++ *  11  asks the bus's master for the codec's address, and the codec for its chip ID
++ * and for step 4, tones of 0.5 s from each speaker, all of it off again afterwards:
++ *  12  gives the codec its clock and wakes the amplifiers (WSA881x) on the codec's SoundWire
++ *  13  opens the way from the DSP's port over SLIMbus and the codec to them, and carries silence
++ *  14  switches them on, plays, and takes everything down in the other order
++ * and for step 5 the same way, kept open for what iOS writes to /dev/poplar-audio, behind a guard for the speakers;
++ * the amplifiers are on only while there is sound.
++ * The DSP then stays up and the thread goes on listening. One that does not come up is shut down.
++ *
++ * Sources: Sony's kernel (subsys-pil-tz.c, smp2p.c, glink_smem_native_xprt.c, apr*.c,
++ * arm-smmu.c, msm_audio_ion.c, q6afe.c, q6adm.c, q6asm.c), the phone's device tree
++ * (qcom,lpass@17300000, arm,smmu-lpass_q6@5100000), and HakiOS's drivers/board/adsp.c and sound.c
++ * for the order of things; for step 3 slim-msm-ngd.c, slim-msm.c, wcd9xxx-core.c and wcd9335.c; for
++ * step 4 those, wcd9xxx-slimslave.c, wcd9xxx-resmgr-v2.c, swr-wcd-ctrl.c and wsa881x.c.
++ */
++#ifndef ADSP_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <mach/vm_types.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void ml_io_unmap(vm_offset_t virt_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern bool poplar_rpm_mss_proxy_votes(void);
++extern bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
++extern int sweet_spmi_codec_clock(bool on);
++/* bsd/dev/sweet_poplar_wifi_probe.c: files of the modem partition's /IMAGE directory */
++extern bool poplar_modem_image_file(const char *name, uint32_t *cluster, uint32_t *size);
++extern int poplar_modem_image_read(uint32_t cluster, uint32_t size, void *to);
++#endif
++extern void sweet_poplar_adsp_init(void);
++
++#define ADSP_PA                 0x8b200000u     /* pil_adsp_region */
++#define ADSP_SIZE               0x01a00000u
++#define SMEM_PA                 0x86000000u
++#define SMEM_SIZE               0x00200000u
++#define SMEM_TOC_PA             (SMEM_PA + SMEM_SIZE - 0x1000u)
++#define HWLOCK_PA               0x01f43000u     /* TCSR mutex 3: shared memory's */
++#define IPC_PA                  0x17911000u
++#define IPC_REG                 0x08u
++#define IPC_ADSP_GLINK          (1u << 9)
++#define IPC_ADSP_SMP2P          (1u << 10)
++#define HOST_APPS               0u
++#define HOST_ADSP               2u
++#define PAS_ADSP                1u
++#define MAP_DEVICE              7u              /* VM_WIMG_IO */
++#define MAP_COMBINED            6u              /* VM_WIMG_WCOMB */
++
++#define SMEM_TOC_MAGIC          0x434f5424u
++#define SMEM_PART_MAGIC         0x54525024u
++#define SMEM_CANARY             0xa5a5u
++#define ITEM_CRASH_REASON       423u
++#define ITEM_SMP2P_OURS         429u            /* 427 + 0 * 8 + 2 */
++#define ITEM_SMP2P_THEIRS       443u            /* 427 + 2 * 8 + 0 */
++#define ITEM_GLINK_MARKS        478u
++#define ITEM_GLINK_OURS         479u
++#define ITEM_GLINK_THEIRS       480u
++#define GLINK_QUEUE_SIZE        0x4000u
++
++#define SMP2P_MAGIC             0x504d5324u
++#define SMP2P_SIZE              340u
++#define DSP_FATAL               (1u << 0)       /* bits of the DSP's entry "slave-kernel" */
++#define DSP_READY               (1u << 1)
++
++static struct {
++	vm_offset_t part, lock, ipc;
++	uint32_t part_size, line;
++	uint32_t smp2p_ours, smp2p_theirs, state;
++	uint32_t marks, tx, tx_size, rx, rx_size;
++	bool started;
++} adsp;
++
++/* ---- registers and shared memory ---- */
++
++#ifndef ADSP_TEST
++static uint32_t
++rd32(vm_offset_t base, uint32_t offset)
++{
++	uint32_t value = *(volatile uint32_t *)(base + offset);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return value;
++}
++
++static void
++wr32(vm_offset_t base, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(base + offset) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static void
++pause_us(uint32_t us)
++{
++	delay_for_interval(us, NSEC_PER_USEC);
++}
++
++static uint64_t
++now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0];
++	register uint64_t x1 __asm__("x1") = a[1];
++	register uint64_t x2 __asm__("x2") = a[2];
++	register uint64_t x3 __asm__("x3") = a[3];
++	register uint64_t x4 __asm__("x4") = a[4];
++	register uint64_t x5 __asm__("x5") = a[5];
++	register uint64_t x6 __asm__("x6") = a[6];
++	register uint64_t x7 __asm__("x7") = a[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3;
++	a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++}
++
++/* What others are to read is written out of our caches; where it is. */
++static uint64_t
++to_memory(void *data, uint32_t size)
++{
++	for (uint32_t i = 0; i < size; i += 64) {
++		__asm__ volatile ("dc cvac, %0" :: "r"((uint8_t *)data + i) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return ((uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)data) << PAGE_SHIFT) | ((uintptr_t)data & PAGE_MASK);
++}
++
++static uint32_t
++header_to_memory(uint8_t *header, uint32_t size)
++{
++	uint64_t pa = to_memory(header, size);
++	return (pa >> 32) == 0 ? (uint32_t)pa : 0;
++}
++#endif
++
++/* Sony's scm_call2(): a call TrustZone broke off is taken up again, one it was too busy for is made again. */
++static bool
++trustzone(const char *what, uint32_t command, uint32_t arguments, uint64_t a, uint64_t b, uint64_t c)
++{
++	uint64_t r[8] = { 0 };
++
++	for (unsigned tries = 0; tries < 20; tries++) {
++		uint64_t session = 0;
++		r[0] = 0x42000200u | command;
++		for (unsigned n = 0; n < (1u << 20); n++) {
++			r[1] = arguments; r[2] = a; r[3] = b; r[4] = c; r[5] = 0; r[6] = session; r[7] = 0;
++			smc(r);
++			if (r[0] != 1) {
++				break;
++			}
++			session = r[6];
++		}
++		if ((int32_t)r[0] != -12) {
++			break;
++		}
++		sleep_ms(30);
++	}
++	printf("SWEET ADSP: TrustZone, %s: %d, answer %#llx\n", what, (int32_t)r[0], r[1]);
++	return r[0] == 0 && r[1] == 0;
++}
++
++static bool walked;                     /* the whole way was gone once and the phone lives: no more pauses for the log */
++
++/* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
++static void
++announce(const char *what)
++{
++	printf("SWEET ADSP: next: %s\n", what);
++	sleep_ms(walked ? 20 : 2200);
++}
++
++static uint32_t
++part_rd(uint32_t offset)
++{
++	return rd32(adsp.part, offset);
++}
++
++static void
++part_wr(uint32_t offset, uint32_t value)
++{
++	wr32(adsp.part, offset, value);
++}
++
++static void
++ring(uint32_t bit)
++{
++	wr32(adsp.ipc, IPC_REG, bit);
++}
++
++static bool
++find_partition(void)
++{
++	vm_offset_t toc = ml_io_map_unmappable(SMEM_TOC_PA, 0x1000, MAP_DEVICE);
++
++	if (toc == 0 || rd32(toc, 0) != SMEM_TOC_MAGIC) {
++		return false;
++	}
++	uint32_t count = rd32(toc, 8);
++	for (uint32_t i = 0; i < count && i < 84; i++) {
++		uint32_t at = 32 + 48 * i, offset = rd32(toc, at), size = rd32(toc, at + 4), hosts = rd32(toc, at + 12);
++		if (hosts != (HOST_APPS | HOST_ADSP << 16) && hosts != (HOST_ADSP | HOST_APPS << 16)) {
++			continue;
++		}
++		if (size < 0x1000 || size > SMEM_SIZE || offset > SMEM_SIZE - size || ((offset | size) & 7)) {
++			return false;
++		}
++		adsp.line = rd32(toc, at + 16);
++		adsp.part_size = size;
++		adsp.part = ml_io_map_unmappable(SMEM_PA + offset, size, MAP_DEVICE);
++		if (adsp.part == 0 || part_rd(0) != SMEM_PART_MAGIC) {
++			return false;
++		}
++		printf("SWEET ADSP: partition %u at +%#x, %#x bytes, line %u, free %#x..%#x\n", i, offset, size, adsp.line,
++		    part_rd(12), part_rd(16));
++		return true;
++	}
++	return false;
++}
++
++/* An item of the partition: the uncached ones grow from its start, the cached ones from its end. 0: not there. */
++static uint32_t
++item_find(uint32_t item, uint32_t *size_out)
++{
++	uint32_t size = adsp.part_size, low = part_rd(12), high = part_rd(16);
++
++	if (low > size || high > size || low > high) {
++		return 0;
++	}
++	for (uint32_t at = 32; at + 16 <= low;) {
++		uint32_t tag = part_rd(at), bytes = part_rd(at + 4), pads = part_rd(at + 8);
++		uint32_t data = at + 16 + (pads >> 16);
++		if ((tag & 0xffff) != SMEM_CANARY || bytes > size || data > low || bytes > low - data ||
++		    (pads & 0xffff) > bytes || (data & 3)) {
++			return 0;
++		}
++		if (tag >> 16 == item) {
++			*size_out = bytes - (pads & 0xffff);
++			return data;
++		}
++		at = data + bytes;
++	}
++	uint32_t line = adsp.line >= 16 && adsp.line <= 256 ? adsp.line : 32, step = (16 + line - 1) / line * line;
++	for (uint32_t at = size; at >= high + step;) {
++		uint32_t head = at - step, tag = part_rd(head), bytes = part_rd(head + 4), pad = part_rd(head + 8) & 0xffff;
++		if ((tag & 0xffff) != SMEM_CANARY || bytes > head - high || pad > bytes || (bytes & 3)) {
++			return 0;
++		}
++		if (tag >> 16 == item) {
++			*size_out = bytes - pad;
++			return head - bytes;
++		}
++		at = head - bytes;
++	}
++	return 0;
++}
++
++/* Sony allocates all three of ours uncached. The DSP does not run yet, so nobody else is in this partition. */
++static uint32_t
++item_make(uint32_t item, uint32_t bytes)
++{
++	uint32_t have = 0, at = item_find(item, &have), round = (bytes + 7) & ~7u;
++	bool locked = false;
++
++	if (at != 0) {
++		printf("SWEET ADSP: item %u is there, %u bytes\n", item, have);
++		return have >= bytes ? at : 0;
++	}
++	for (unsigned ms = 0; ms < 1000 && !locked; ms++) {
++		wr32(adsp.lock, 0, 1);
++		locked = rd32(adsp.lock, 0) == 1;
++		if (!locked) {
++			sleep_ms(1);
++		}
++	}
++	if (!locked) {
++		printf("SWEET ADSP: shared memory's lock is held by %u\n", rd32(adsp.lock, 0));
++		return 0;
++	}
++	uint32_t low = part_rd(12), high = part_rd(16);
++	if (low >= 32 && high <= adsp.part_size && low <= high && high - low >= 16 + round) {
++		part_wr(low, SMEM_CANARY | item << 16);
++		part_wr(low + 4, round);
++		part_wr(low + 8, round - bytes);
++		part_wr(low + 12, 0);
++		for (uint32_t i = 0; i < round; i += 4) {
++			part_wr(low + 16 + i, 0);
++		}
++		part_wr(12, low + 16 + round);
++	}
++	wr32(adsp.lock, 0, 0);
++	at = item_find(item, &have);
++	printf("SWEET ADSP: item %u %s at +%#x\n", item, at != 0 ? "made" : "NOT made", at);
++	return at;
++}
++
++static void
++put_name(uint32_t at, const char *name)
++{
++	uint32_t words[4] = { 0 };
++
++	strlcpy((char *)words, name, sizeof(words));
++	for (unsigned i = 0; i < 4; i++) {
++		part_wr(at + 4 * i, words[i]);
++	}
++}
++
++static bool
++make_items(void)
++{
++	uint32_t at = adsp.smp2p_ours = item_make(ITEM_SMP2P_OURS, SMP2P_SIZE);
++
++	adsp.marks = item_make(ITEM_GLINK_MARKS, 32);
++	adsp.tx = item_make(ITEM_GLINK_OURS, GLINK_QUEUE_SIZE);
++	adsp.tx_size = GLINK_QUEUE_SIZE;
++	if (at == 0 || adsp.marks == 0 || adsp.tx == 0) {
++		return false;
++	}
++	part_wr(adsp.marks + 4, 0);
++	part_wr(adsp.marks + 8, 0);
++	for (uint32_t i = 0; i < SMP2P_SIZE; i += 4) {
++		part_wr(at + i, 0);
++	}
++	put_name(at + 20, "master-kernel");
++	part_wr(at + 8, HOST_APPS | HOST_ADSP << 16);
++	part_wr(at + 12, 16 | 1u << 16);
++	part_wr(at, SMP2P_MAGIC);
++	part_wr(at + 4, 1 | 1u << 8);           /* version 1, with the restart acknowledged; last: it makes the item valid */
++	ring(IPC_ADSP_SMP2P);
++	return true;
++}
++
++/* The words of the DSP when it gives up: in our partition, or in the memory all processors share. */
++static void
++show_crash_reason(void)
++{
++	char text[96];
++	uint32_t size = 0, at = item_find(ITEM_CRASH_REASON, &size);
++	vm_offset_t base = adsp.part;
++
++	if (at == 0) {
++		base = ml_io_map_unmappable(SMEM_PA, 0xc1000, MAP_DEVICE);
++		uint32_t entry = 0xd0 + 16 * ITEM_CRASH_REASON;
++		if (base == 0 || rd32(base, 0) == SMEM_PART_MAGIC || rd32(base, entry) == 0) {
++			printf("SWEET ADSP: it left no reason\n");
++			return;
++		}
++		at = rd32(base, entry + 4);
++		size = rd32(base, entry + 8);
++		if ((at & 3) || at < 0x20d0 || at >= 0xc1000 || size > 0xc1000 - at) {
++			return;
++		}
++	}
++	uint32_t n = 0;
++	for (; n < size && n < sizeof(text) - 1; n++) {
++		uint8_t c = (uint8_t)(rd32(base, at + (n & ~3u)) >> (8 * (n & 3)));
++		if (c == 0) {
++			break;
++		}
++		text[n] = c >= 32 && c < 127 ? (char)c : '.';
++	}
++	text[n] = 0;
++	printf("SWEET ADSP: its reason: %s\n", text);
++}
++
++/* What the DSP says in SMP2P: up, given up; a restart it reports is acknowledged. */
++static void
++smp2p_look(void)
++{
++	uint32_t size = 0, at = adsp.smp2p_theirs;
++
++	if (at == 0) {
++		at = item_find(ITEM_SMP2P_THEIRS, &size);
++		if (at == 0 || size < SMP2P_SIZE) {
++			return;
++		}
++		adsp.smp2p_theirs = at;
++	}
++	if (part_rd(at) != SMP2P_MAGIC) {
++		return;
++	}
++	uint32_t flags = part_rd(adsp.smp2p_ours + 16), want = (part_rd(at + 16) & 1) << 1;
++	if ((flags & 2) != want) {
++		part_wr(adsp.smp2p_ours + 16, (flags & ~2u) | want);
++		ring(IPC_ADSP_SMP2P);
++	}
++	uint32_t count = part_rd(at + 12) >> 16;
++	for (uint32_t i = 0; i < count && i < 16; i++) {
++		uint32_t name[5] = { 0 }, entry = at + 20 + 20 * i;
++		for (unsigned w = 0; w < 4; w++) {
++			name[w] = part_rd(entry + 4 * w);
++		}
++		if (strncmp((const char *)name, "slave-kernel", 16) != 0) {
++			continue;
++		}
++		uint32_t state = part_rd(entry + 16);
++		if (state != adsp.state) {
++			printf("SWEET ADSP: its state is %#x%s%s\n", state, state & DSP_READY ? " up" : "",
++			    state & DSP_FATAL ? " GIVEN UP" : "");
++			if ((state & ~adsp.state) & DSP_FATAL) {
++				show_crash_reason();
++			}
++			adsp.state = state;
++		}
++	}
++}
++
++/* ---- the image ---- */
++
++struct segment {
++	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
++};
++
++#define MAX_SEGMENTS            32u
++static uint8_t image_header[16384] __attribute__((aligned(4096)));
++static uint32_t image_header_size, image_base, image_size;
++static struct segment image_segment[MAX_SEGMENTS];
++static uint32_t image_cluster[MAX_SEGMENTS], image_segments;
++
++static bool
++loaded(const struct segment *s)
++{
++	return s->type == 1 && (s->flags & 0x07000000u) != 0x02000000u && s->memory_size != 0;
++}
++
++static bool
++check_image(void)
++{
++	uint32_t cluster = 0, size = 0, low = ~0u, high = 0, files = 0;
++	uint16_t entry_size, entries;
++	uint32_t table;
++
++	if (!poplar_modem_image_file("adsp.mdt", &cluster, &size) || size < 52 || size > sizeof(image_header) ||
++	    poplar_modem_image_read(cluster, size, image_header) != 0) {
++		printf("SWEET ADSP: adsp.mdt cannot be read\n");
++		return false;
++	}
++	image_header_size = size;
++	memcpy(&table, image_header + 28, 4);
++	memcpy(&entry_size, image_header + 42, 2);
++	memcpy(&entries, image_header + 44, 2);
++	if (memcmp(image_header, "\177ELF\1", 5) != 0 || entry_size != sizeof(struct segment) || entries == 0 ||
++	    entries > MAX_SEGMENTS || table > size || entries * sizeof(struct segment) > size - table) {
++		printf("SWEET ADSP: adsp.mdt is not such a header\n");
++		return false;
++	}
++	memcpy(image_segment, image_header + table, entries * sizeof(struct segment));
++	image_segments = entries;
++	for (uint32_t i = 0; i < entries; i++) {
++		const struct segment *s = &image_segment[i];
++		if (!loaded(s)) {
++			continue;
++		}
++		if (s->file_size > s->memory_size || s->paddr + s->memory_size < s->paddr || !(s->flags & 0x08000000u)) {
++			printf("SWEET ADSP: segment %u makes no sense\n", i);
++			return false;
++		}
++		low = MIN(low, s->paddr);
++		high = MAX(high, s->paddr + s->memory_size);
++		if (s->file_size != 0) {
++			char name[16];
++			snprintf(name, sizeof(name), "adsp.b%02u", i);
++			if (!poplar_modem_image_file(name, &image_cluster[i], &size) || size != s->file_size) {
++				printf("SWEET ADSP: %s is missing or has another size\n", name);
++				return false;
++			}
++			files += size;
++		}
++	}
++	image_base = low;
++	image_size = high > low ? (high - low + 0xfff) & ~0xfffu : 0;
++	if (image_size == 0 || image_size > ADSP_SIZE) {
++		printf("SWEET ADSP: the image does not fit (%#x bytes)\n", image_size);
++		return false;
++	}
++	printf("SWEET ADSP: image whole: %u segments, %u bytes of files, %#x from %#x goes to %#x\n", entries, files, image_size,
++	    low, ADSP_PA);
++	return true;
++}
++
++static bool
++copy_image(void)
++{
++	vm_offset_t to = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, MAP_COMBINED);
++	bool good = to != 0;
++
++	if (!good) {
++		return false;
++	}
++	for (uint32_t i = 0; i < ADSP_SIZE; i += 8) {
++		*(volatile uint64_t *)(to + i) = 0;
++	}
++	for (uint32_t i = 0; i < image_segments && good; i++) {
++		const struct segment *s = &image_segment[i];
++		if (loaded(s) && s->file_size != 0) {
++			int error = poplar_modem_image_read(image_cluster[i], s->file_size, (void *)(to + (s->paddr - image_base)));
++			if (error != 0) {
++				printf("SWEET ADSP: adsp.b%02u: error %d\n", i, error);
++				good = false;
++			}
++		}
++	}
++	__sync_synchronize();
++	ml_io_unmap(to, ADSP_SIZE);             /* before TrustZone closes this memory to us */
++	return good;
++}
++
++static void
++shut_down(void)
++{
++	(void)trustzone("shut it down", 6, 1, PAS_ADSP, 0, 0);
++	adsp.started = false;
++}
++
++static bool
++start_dsp(void)
++{
++	uint32_t header = header_to_memory(image_header, image_header_size);
++
++	if (header == 0) {
++		printf("SWEET ADSP: the header has no 32-bit address\n");
++		return false;
++	}
++	announce("power votes, and TrustZone takes the image's header");
++	if (!poplar_rpm_mss_proxy_votes()) {
++		return false;
++	}
++	if (!trustzone("take the header", 1, 2 | 2u << 6, PAS_ADSP, header, 0)) {
++		return false;
++	}
++	if (!trustzone("take its place", 2, 3, PAS_ADSP, ADSP_PA, image_size) || !copy_image()) {
++		shut_down();
++		return false;
++	}
++	announce("TrustZone checks the image and starts the audio DSP");
++	uint64_t began = now_ms();
++	adsp.started = trustzone("check and start", 5, 1, PAS_ADSP, 0, 0);
++	if (!adsp.started) {
++		shut_down();
++		return false;
++	}
++	while (now_ms() - began < 10000 && !(adsp.state & (DSP_READY | DSP_FATAL))) {
++		smp2p_look();
++		sleep_ms(1);
++	}
++	bool up = (adsp.state & (DSP_READY | DSP_FATAL)) == DSP_READY;
++	printf("SWEET ADSP: [SPK1] the audio DSP is %s after %llu ms\n", up ? "UP" : "NOT up", now_ms() - began);
++	if (!up) {
++		show_crash_reason();
++		shut_down();
++	}
++	return up;
++}
++
++/* ---- GLINK ---- */
++
++enum {
++	G_VERSION, G_VERSION_ACK, G_OPEN, G_CLOSE, G_OPEN_ACK, G_INTENT, G_DONE, G_INTENT_REQUEST, G_INTENT_REQUEST_ACK, G_DATA,
++	G_CLOSE_ACK = 11, G_DATA_MORE, G_READ_NOTIFY, G_DONE_REUSE, G_SIGNALS
++};
++#define MAX_INTENTS             32u
++#define MAX_PACKET              4096u
++
++struct channel {
++	const char *name;
++	uint32_t intents, intent_size;          /* what we give the DSP to send into */
++	uint32_t theirs;                        /* the DSP's number for it */
++	bool asked, acknowledged, open;
++	bool dropping;
++	struct {
++		uint32_t id, size;
++		bool there, busy;
++	} into[MAX_INTENTS];                    /* what the DSP gave us to send into */
++	uint32_t fill;
++	uint8_t packet[MAX_PACKET];
++};
++
++enum { IPCRTR, APR, CHANNELS };
++static struct channel channels[CHANNELS] = {
++	[IPCRTR] = { .name = "IPCRTR", .intents = 5, .intent_size = 2048 },
++	[APR] = { .name = "apr_audio_svc", .intents = 8, .intent_size = 512 },
++};
++static bool glink_agreed, glink_broken;
++static unsigned glink_lines;
++
++static uint32_t
++queue_unread(void)
++{
++	uint32_t tail = part_rd(adsp.marks + 8), head = part_rd(adsp.marks + 12);
++
++	return tail >= adsp.rx_size || head >= adsp.rx_size ? 0 : head >= tail ? head - tail : adsp.rx_size - tail + head;
++}
++
++static void
++queue_peek(uint32_t offset, void *to, uint32_t count)
++{
++	uint32_t at = (part_rd(adsp.marks + 8) + offset) % adsp.rx_size;
++
++	for (uint32_t i = 0; i < count; i++, at = (at + 1) % adsp.rx_size) {
++		((uint8_t *)to)[i] = (uint8_t)(part_rd(adsp.rx + (at & ~3u)) >> (8 * (at & 3)));
++	}
++}
++
++static bool
++glink_say(uint32_t command, uint32_t one, uint32_t two, const void *more, uint32_t more_size)
++{
++	uint32_t whole = (8 + more_size + 7) & ~7u, head = part_rd(adsp.marks + 4);
++	uint32_t first[2] = { command | one << 16, two };
++
++	for (unsigned ms = 0;; ms++) {
++		uint32_t tail = part_rd(adsp.marks);
++		if (head >= adsp.tx_size || (head & 7) || tail >= adsp.tx_size) {
++			return false;
++		}
++		if ((tail <= head ? adsp.tx_size - head + tail : tail - head) >= whole + 16) {
++			break;
++		}
++		if (ms >= 200) {
++			printf("SWEET ADSP: no room in our queue\n");
++			return false;
++		}
++		sleep_ms(1);
++	}
++	for (uint32_t i = 0; i < whole; i += 4) {
++		uint32_t word = 0;
++		if (i < 8) {
++			word = first[i / 4];
++		} else if (i - 8 < more_size) {
++			memcpy(&word, (const uint8_t *)more + (i - 8), MIN(4, more_size - (i - 8)));
++		}
++		part_wr(adsp.tx + (head + i) % adsp.tx_size, word);
++	}
++	part_wr(adsp.marks + 4, (head + whole) % adsp.tx_size);
++	ring(IPC_ADSP_GLINK);
++	return true;
++}
++
++static struct channel *
++channel_of(uint32_t theirs)
++{
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		if (channels[c].theirs == theirs && theirs != 0) {
++			return &channels[c];
++		}
++	}
++	return NULL;
++}
++
++static uint32_t
++channel_ours(const struct channel *c)
++{
++	return (uint32_t)(c - channels) + 1;
++}
++
++static void apr_packet(const uint8_t *data, uint32_t size);
++static void router_packet(const uint8_t *data, uint32_t size);
++
++static void
++channel_opened(struct channel *c)
++{
++	if (c->theirs == 0 || !c->acknowledged || c->open) {
++		return;
++	}
++	c->open = true;
++	printf("SWEET ADSP: channel %s is open\n", c->name);
++	uint32_t words[2 * 8];
++	for (uint32_t i = 0; i < c->intents; i++) {
++		words[2 * i] = c->intent_size;
++		words[2 * i + 1] = i + 1;
++	}
++	(void)glink_say(G_INTENT, channel_ours(c), c->intents, words, 8 * c->intents);
++}
++
++/* One message of the DSP's; false: there is none that is whole. */
++static bool
++glink_hear(void)
++{
++	uint32_t waiting = queue_unread(), word[4] = { 0 };
++	uint64_t whole = 8;
++
++	if (glink_broken || waiting < 8) {
++		return false;
++	}
++	queue_peek(0, word, 8);
++	uint32_t command = word[0] & 0xffff, one = word[0] >> 16, two = word[1];
++	if (command == G_OPEN) {
++		whole += two;
++	} else if (command == G_INTENT) {
++		whole += 8ull * two;
++	} else if (command == G_DATA || command == G_DATA_MORE) {
++		if (waiting < 16) {
++			return false;
++		}
++		queue_peek(8, word + 2, 8);
++		whole = 16ull + word[2];
++	}
++	whole = (whole + 7) & ~7ull;
++	if (whole >= adsp.rx_size || command > G_SIGNALS) {
++		printf("SWEET ADSP: message %u %u %#x is not understood: no more is read\n", command, one, two);
++		glink_broken = true;
++		return false;
++	}
++	if (whole > waiting) {
++		return false;
++	}
++
++	struct channel *c = channel_of(one);
++	char name[33] = { 0 };
++	struct { uint32_t size, id; } intent;
++	switch (command) {
++	case G_OPEN:
++		queue_peek(8, name, MIN(two, sizeof(name) - 1));
++		break;
++	case G_INTENT:
++		for (uint32_t i = 0; c != NULL && i < two; i++) {
++			unsigned slot = MAX_INTENTS;
++			queue_peek(8 + 8 * i, &intent, 8);
++			for (unsigned n = 0; n < MAX_INTENTS; n++) {
++				if (c->into[n].there && c->into[n].id == intent.id) {
++					slot = n;
++					break;
++				}
++				if (!c->into[n].there && slot == MAX_INTENTS) {
++					slot = n;
++				}
++			}
++			if (slot < MAX_INTENTS) {
++				c->into[slot].id = intent.id;
++				c->into[slot].size = intent.size;
++				c->into[slot].there = true;
++				c->into[slot].busy = false;
++			}
++		}
++		break;
++	case G_DATA:
++	case G_DATA_MORE:
++		if (c == NULL) {
++			break;
++		}
++		if (c->dropping || word[2] > MAX_PACKET - c->fill) {
++			c->dropping = true;
++		} else {
++			queue_peek(16, c->packet + c->fill, word[2]);
++			c->fill += word[2];
++		}
++		break;
++	default:
++		break;
++	}
++	part_wr(adsp.marks + 8, (part_rd(adsp.marks + 8) + (uint32_t)whole) % adsp.rx_size);
++
++	switch (command) {
++	case G_VERSION:
++		(void)glink_say(G_VERSION_ACK, 1, two & 1, NULL, 0);
++		break;
++	case G_VERSION_ACK:
++		glink_agreed = one == 1;
++		printf("SWEET ADSP: GLINK version %u, features %#x\n", one, two);
++		break;
++	case G_OPEN:
++		for (unsigned i = 0; i < CHANNELS; i++) {
++			if (strcmp(name, channels[i].name) == 0) {
++				c = &channels[i];
++				c->theirs = one;
++			}
++		}
++		if (glink_lines++ < 24) {
++			for (unsigned i = 0; name[i] != 0; i++) {
++				name[i] = name[i] >= 32 && name[i] < 127 ? name[i] : '.';
++			}
++			printf("SWEET ADSP: it opens %s as %u\n", name, one);
++		}
++		(void)glink_say(G_OPEN_ACK, one, 0, NULL, 0);
++		if (c != NULL && c->theirs == one) {
++			if (!c->asked) {
++				c->asked = true;
++				(void)glink_say(G_OPEN, channel_ours(c), (uint32_t)strlen(c->name) + 1, c->name,
++				    (uint32_t)strlen(c->name) + 1);
++			}
++			channel_opened(c);
++		}
++		break;
++	case G_OPEN_ACK:                        /* names our number, as does a closing's acknowledgement */
++		if (one >= 1 && one <= CHANNELS) {
++			channels[one - 1].acknowledged = true;
++			channel_opened(&channels[one - 1]);
++		}
++		break;
++	case G_CLOSE:
++		(void)glink_say(G_CLOSE_ACK, one, 0, NULL, 0);
++		if (c != NULL) {
++			printf("SWEET ADSP: it closes %s\n", c->name);
++			if (c->asked) {
++				(void)glink_say(G_CLOSE, channel_ours(c), 0, NULL, 0);
++			}
++			c->theirs = c->fill = 0;
++			c->asked = c->acknowledged = c->open = c->dropping = false;
++			bzero(c->into, sizeof(c->into));
++		}
++		break;
++	case G_DONE:
++	case G_DONE_REUSE:
++		for (unsigned n = 0; c != NULL && n < MAX_INTENTS; n++) {
++			if (c->into[n].there && c->into[n].id == two) {
++				c->into[n].busy = false;
++				c->into[n].there = command == G_DONE_REUSE;
++			}
++		}
++		break;
++	case G_INTENT_REQUEST:                  /* ours are given back after each packet: no more of them are needed */
++		if (c != NULL) {
++			printf("SWEET ADSP: %s: it wants %u bytes of us\n", c->name, two);
++			(void)glink_say(G_INTENT_REQUEST_ACK, channel_ours(c), 0, NULL, 0);
++		}
++		break;
++	case G_DATA:
++	case G_DATA_MORE:
++		if (c != NULL && word[3] == 0) {
++			uint32_t size = c->dropping ? 0 : c->fill;
++			c->fill = 0;
++			c->dropping = false;
++			if (size != 0) {
++				(c == &channels[APR] ? apr_packet : router_packet)(c->packet, size);
++			}
++			(void)glink_say(G_DONE_REUSE, channel_ours(c), two, NULL, 0);
++		}
++		break;
++	case G_READ_NOTIFY:
++		ring(IPC_ADSP_GLINK);
++		break;
++	default:
++		break;
++	}
++	return true;
++}
++
++static void
++listen(void)
++{
++	smp2p_look();
++	if (adsp.rx == 0) {
++		uint32_t size = 0, at = item_find(ITEM_GLINK_THEIRS, &size);
++		if (at == 0 || size < 1024 || (size & 7)) {
++			return;
++		}
++		adsp.rx = at;
++		adsp.rx_size = size;
++		printf("SWEET ADSP: its queue is at +%#x, %#x bytes\n", at, size);
++	}
++	for (unsigned n = 0; n < 256 && glink_hear(); n++) {
++	}
++}
++
++static bool
++channel_send(struct channel *c, const void *data, uint32_t size)
++{
++	uint8_t frame[8 + 256];
++	uint32_t words[2] = { size, 0 };
++
++	if (size > sizeof(frame) - 8) {
++		return false;
++	}
++	for (unsigned ms = 0; ms < 2000 && c->open && !(adsp.state & DSP_FATAL); ms++) {
++		for (unsigned n = 0; n < MAX_INTENTS; n++) {
++			if (!c->into[n].there || c->into[n].busy || c->into[n].size < size) {
++				continue;
++			}
++			memcpy(frame, words, 8);
++			memcpy(frame + 8, data, size);
++			c->into[n].busy = glink_say(G_DATA, channel_ours(c), c->into[n].id, frame, 8 + size);
++			return c->into[n].busy;
++		}
++		if (ms == 0) {
++			(void)glink_say(G_INTENT_REQUEST, channel_ours(c), size, NULL, 0);
++		}
++		sleep_ms(1);
++		listen();
++	}
++	printf("SWEET ADSP: %s: the DSP gave us nothing to send into\n", c->name);
++	return false;
++}
++
++/* ---- the router of QMI services: its hello is answered, and what it has is written down ---- */
++
++#define ROUTER_PORT             0x4001u         /* ours, for questions */
++
++static bool router_greeted, router_answered;
++static uint32_t router_node, router_services;
++static uint32_t bus_node, bus_port;             /* of the DSP's SLIMbus service */
++static uint32_t resume_node;                    /* it waits for our word before it sends more */
++static struct {
++	uint16_t token, message;                /* of the question; message 0: none is open */
++	uint16_t result, error;
++	bool there;
++} qmi;
++
++/* A QMI answer: what it is, then pieces of a kind, a length and that many bytes. */
++static void
++qmi_packet(const uint8_t *data, uint32_t size)
++{
++	uint16_t token, message, length;
++
++	if (size < 7 || data[0] != 2) {
++		return;
++	}
++	memcpy(&token, data + 1, 2);
++	memcpy(&message, data + 3, 2);
++	if (qmi.message == 0 || token != qmi.token || message != qmi.message || qmi.there) {
++		return;
++	}
++	for (uint32_t at = 7; at + 3 <= size; at += 3u + length) {
++		memcpy(&length, data + at + 1, 2);
++		if (length > size - at - 3) {
++			return;
++		}
++		if (data[at] == 2 && length >= 4) {
++			memcpy(&qmi.result, data + at + 3, 2);
++			memcpy(&qmi.error, data + at + 5, 2);
++			qmi.there = true;
++			return;
++		}
++	}
++}
++
++static void
++router_packet(const uint8_t *data, uint32_t size)
++{
++	uint32_t head[8], body[5] = { 0 };
++
++	if (size < sizeof(head)) {
++		return;
++	}
++	memcpy(head, data, sizeof(head));
++	if (head[0] != 1 || head[5] > size - sizeof(head)) {
++		return;
++	}
++	memcpy(body, data + sizeof(head), MIN(head[5], sizeof(body)));
++	if (head[1] == 1 && head[7] == ROUTER_PORT) {
++		if (head[4] != 0) {
++			resume_node = head[2];
++		}
++		qmi_packet(data + sizeof(head), head[5]);
++	} else if (head[1] == 4 && body[1] == 0x301 && body[2] == 1) {
++		bus_node = body[3];
++		bus_port = body[4];
++	}
++	if (head[1] == 2) {
++		router_node = head[2];
++		router_greeted = true;          /* answered outside of glink_hear(): an answer may have to wait */
++	} else if (head[1] == 4 && router_services++ < 24) {
++		printf("SWEET ADSP: it has service %#x, instance %#x, at %u:%u\n", body[1], body[2], body[3], body[4]);
++	} else if (head[1] == 10) {
++		printf("SWEET ADSP: it looks for service %#x\n", body[1]);
++	}
++}
++
++static void
++router_hello(void)
++{
++	uint32_t hello[8 + 5] = { 1, 2, 1, 0xfffffffeu, 0, 20, router_node, 0xfffffffeu, 2 };
++
++	if (router_greeted && !router_answered && channels[IPCRTR].open) {
++		router_answered = true;
++		printf("SWEET ADSP: hello of node %u %s\n", router_node,
++		    channel_send(&channels[IPCRTR], hello, sizeof(hello)) ? "answered" : "NOT answered");
++	}
++}
++
++static void
++router_resume(void)
++{
++	uint32_t resume[8 + 5] = { 1, 7, 1, 0xfffffffeu, 0, 20, resume_node, 0xfffffffeu, 7, 1, ROUTER_PORT };
++
++	if (resume_node != 0) {
++		resume_node = 0;
++		(void)channel_send(&channels[IPCRTR], resume, sizeof(resume));
++	}
++}
++
++/* ---- APR: the audio services' own protocol ---- */
++
++#define APR_CORE                3u
++#define APR_AFE                 4u
++#define APR_ASM                 7u
++#define APR_ADM                 8u
++#define APR_RESULT              0x000110e8u     /* the plain answer: which command, and its status */
++#define AVCS_GET_VERSIONS       0x00012905u
++#define AVCS_GET_STATE          0x0001290cu
++#define AVCS_GET_STATE_ANSWER   0x0001290du
++
++static struct {
++	uint32_t token;                         /* of the question; 0: none is open */
++	uint32_t opcode, size, words[64];
++	bool there;
++} answer;
++
++static bool stream_event(uint32_t opcode, uint32_t token, const uint8_t *data, uint32_t size);
++
++static void
++apr_packet(const uint8_t *data, uint32_t size)
++{
++	uint16_t kind, length;
++	uint32_t token, opcode, head, first[2] = { 0 };
++
++	if (size < 20) {
++		return;
++	}
++	memcpy(&kind, data, 2);
++	memcpy(&length, data + 2, 2);
++	memcpy(&token, data + 12, 4);
++	memcpy(&opcode, data + 16, 4);
++	head = ((kind >> 4) & 15) * 4;
++	if (head < 20 || length < head || length > size) {
++		printf("SWEET ADSP: APR packet makes no sense (%#x, %u of %u bytes)\n", kind, length, size);
++		return;
++	}
++	if (data[4] == APR_ASM && stream_event(opcode, token, data + head, length - head)) {
++		return;
++	}
++	memcpy(first, data + head, MIN(length - head, sizeof(first)));
++	if (glink_lines++ < 120) {
++		printf("SWEET ADSP: APR from service %u: %#x, token %u, %u bytes: %#x %#x\n", data[4], opcode, token, length - head,
++		    first[0], first[1]);
++	}
++	if (token != 0 && token == answer.token && !answer.there) {
++		bzero(answer.words, sizeof(answer.words));
++		answer.size = MIN(length - head, sizeof(answer.words));
++		memcpy(answer.words, data + head, answer.size);
++		answer.opcode = opcode;
++		answer.there = true;
++	}
++}
++
++/* A command (2) with a header of 5 words; from the processor (domain 5) to the DSP (4). */
++static bool
++apr_send(uint32_t service, uint32_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t size)
++{
++	uint32_t packet[5 + 32] = { 2u << 8 | 5u << 4 | (20 + size) << 16, service | 5u << 8 | port << 16,
++		                    service | 4u << 8 | port << 16, token, opcode };
++
++	if (size > sizeof(packet) - 20) {
++		return false;
++	}
++	if (size != 0) {
++		memcpy(packet + 5, payload, size);
++	}
++	return channel_send(&channels[APR], packet, 20 + size);
++}
++
++static bool
++apr_command(uint32_t service, uint32_t port, uint32_t opcode, const void *payload, uint32_t size, uint32_t ms)
++{
++	static uint32_t token;
++
++	answer.there = false;
++	answer.token = ++token;
++	if (apr_send(service, port, token, opcode, payload, size)) {
++		for (uint32_t waited = 0; waited < ms && !answer.there && !(adsp.state & DSP_FATAL); waited++) {
++			listen();
++			sleep_ms(1);
++		}
++	}
++	answer.token = 0;
++	return answer.there;
++}
++
++static bool
++apr_ask(uint32_t service, uint32_t opcode, uint32_t ms)
++{
++	return apr_command(service, 0, opcode, NULL, 0, ms);
++}
++
++static bool
++ask_services(void)
++{
++	uint64_t began = now_ms();
++	uint32_t asked = 0, state = 0;
++
++	while (now_ms() - began < 20000 && state != 1 && channels[APR].open && !(adsp.state & DSP_FATAL)) {
++		asked++;
++		if (apr_ask(APR_CORE, AVCS_GET_STATE, 500) && answer.opcode == AVCS_GET_STATE_ANSWER) {
++			state = answer.words[0];
++		}
++		router_hello();
++		if (state != 1) {
++			sleep_ms(200);
++		}
++	}
++	printf("SWEET ADSP: [SPK1] the audio services are %s after %llu ms, %u questions\n", state == 1 ? "UP" : "NOT up",
++	    now_ms() - began, asked);
++	if (apr_ask(APR_CORE, AVCS_GET_VERSIONS, 1000)) {
++		for (uint32_t i = 0; i < answer.size / 4; i += 8) {
++			const uint32_t *w = &answer.words[i];           /* a multiple of 8 words is there, zeroes at the end */
++			printf("SWEET ADSP: versions (%#x) +%u: %#x %#x %#x %#x %#x %#x %#x %#x\n", answer.opcode, i, w[0], w[1], w[2],
++			    w[3], w[4], w[5], w[6], w[7]);
++		}
++	}
++	return state == 1;
++}
++
++/* ---- step 2: how the DSP sees our samples ---- */
++
++#define GCC_LPASS_PA            0x0017d000u
++#define LPASS_SMMU_CLOCK        0x14u           /* hlos1_vote_lpass_adsp_smmu_clk */
++#define LPASS_SMMU_POWER        0x34u           /* gdsc_hlos1_vote_lpass_adsp */
++#define GATE_PA                 0x05100000u     /* arm,smmu-lpass_q6 */
++#define GATE_SIZE               0x40000u
++#define GATE_CONTEXT(n)         (GATE_SIZE / 2 + 0x1000u * (n))
++#define SOUND_STREAM            1u              /* qcom,msm-audio-ion: iommus = <&lpass_q6_smmu 1> */
++#define SOUND_ADDRESS           0x10000000u     /* MSM_AUDIO_ION_VA_START */
++#define PERIODS                 8u
++#define PERIOD_BYTES            3840u           /* 20 ms of 2 channels of 16 bits at 48 kHz, each at a page of its own */
++#define SAMPLES_SIZE            (PERIODS * 4096u)
++
++static uint8_t samples[SAMPLES_SIZE] __attribute__((aligned(4096)));   /* zero but for step 4's tone */
++static uint64_t gate_table[3][512] __attribute__((aligned(4096)));
++
++static struct {
++	vm_offset_t gcc, base;
++	uint32_t old_power, old_clock;
++	uint32_t match, context;
++	uint32_t old_control, old_smr, old_s2cr, old_sctlr;
++	bool powered, on;
++	uint64_t address;                       /* of the samples, as the DSP is to be told */
++} gate;
++
++/* The device tree's attach-impl-defs for this SMMU. */
++static const struct { uint16_t at; uint32_t value; } gate_defaults[] = {
++	{ 0x6000, 0x3270 }, { 0x6060, 0x1055 }, { 0x6070, 0xe0 }, { 0x6074, 0xe0 }, { 0x6078, 0xe0 }, { 0x607c, 0xe0 },
++	{ 0x60f0, 0xc0 }, { 0x60f4, 0xc8 }, { 0x60f8, 0xd0 }, { 0x60fc, 0xd8 }, { 0x6170, 0x0 }, { 0x6174, 0x30 },
++	{ 0x6178, 0x60 }, { 0x617c, 0x90 }, { 0x6270, 0x0 }, { 0x6274, 0x2 }, { 0x6278, 0x4 }, { 0x627c, 0x6 },
++	{ 0x62f0, 0x8 }, { 0x62f4, 0xe }, { 0x62f8, 0x14 }, { 0x62fc, 0x1a }, { 0x6370, 0x20 }, { 0x6374, 0x40 },
++	{ 0x6378, 0x60 }, { 0x637c, 0x80 }, { 0x67a0, 0x0 }, { 0x67a4, 0x0 }, { 0x67a8, 0x20 }, { 0x67b0, 0x0 },
++	{ 0x67b4, 0x8 }, { 0x67b8, 0xc8 }, { 0x67d0, 0x4 }, { 0x67dc, 0x8 }, { 0x67e0, 0x8 }, { 0x6800, 0x6 },
++	{ 0x6900, 0x3ff }, { 0x6924, 0x202 }, { 0x6928, 0x10a00 }, { 0x6930, 0x500 }, { 0x6b64, 0x121151 },
++	{ 0x6b68, 0x8a840080 }, { 0x6c00, 0x0 }, { 0x6c04, 0x0 }, { 0x6c08, 0x0 }, { 0x6c0c, 0x0 }, { 0x6c10, 0x1 },
++	{ 0x6c14, 0x1 }, { 0x6c18, 0x1 }, { 0x6c1c, 0x1 }, { 0x6c20, 0x2 }, { 0x6c24, 0x2 }, { 0x6c28, 0x2 }, { 0x6c2c, 0x2 },
++	{ 0x6c30, 0x3 }, { 0x6c34, 0x3 }, { 0x6c38, 0x3 }, { 0x6c3c, 0x3 },
++};
++
++static bool
++wait_bits(vm_offset_t base, uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
++{
++	for (; (rd32(base, at) & mask) != want; ms--) {
++		if (ms == 0) {
++			return false;
++		}
++		sleep_ms(1);
++	}
++	return true;
++}
++
++/* Our own votes for the SMMU's power and clock: without them its registers must not be read. */
++static bool
++gate_power(void)
++{
++	gate.gcc = ml_io_map_unmappable(GCC_LPASS_PA, 0x1000, MAP_DEVICE);
++	if (gate.gcc == 0) {
++		return false;
++	}
++	gate.old_power = rd32(gate.gcc, LPASS_SMMU_POWER);
++	gate.old_clock = rd32(gate.gcc, LPASS_SMMU_CLOCK);
++	printf("SWEET ADSP: the SMMU's power %#x, clock %#x\n", gate.old_power, gate.old_clock);
++	if (gate.old_power & 2) {
++		printf("SWEET ADSP: its power is under hardware control: left alone\n");
++		return false;
++	}
++	gate.powered = true;
++	wr32(gate.gcc, LPASS_SMMU_POWER, gate.old_power & ~1u);
++	if (!wait_bits(gate.gcc, LPASS_SMMU_POWER, 1u << 31, 1u << 31, 20)) {
++		printf("SWEET ADSP: its power does not come on: %#x\n", rd32(gate.gcc, LPASS_SMMU_POWER));
++		return false;
++	}
++	wr32(gate.gcc, LPASS_SMMU_CLOCK, gate.old_clock | 1);
++	if (!wait_bits(gate.gcc, LPASS_SMMU_CLOCK, 0xd0000000u, 0, 20)) {       /* on is 0, or 2 in the upper four bits */
++		printf("SWEET ADSP: its clock does not come on: %#x\n", rd32(gate.gcc, LPASS_SMMU_CLOCK));
++		return false;
++	}
++	return true;
++}
++
++static void
++gate_power_off(void)
++{
++	if (gate.powered) {
++		wr32(gate.gcc, LPASS_SMMU_CLOCK, gate.old_clock);
++		wr32(gate.gcc, LPASS_SMMU_POWER, gate.old_power);
++		gate.powered = false;
++	}
++}
++
++static void
++gate_faults(void)
++{
++	uint32_t context = GATE_CONTEXT(gate.context);
++
++	if (!gate.on) {
++		return;
++	}
++	printf("SWEET ADSP: the SMMU %s: context %u: status %#x, address %#x%08x, syndrome %#x; as a whole: %#x, stream %#x\n",
++	    (rd32(gate.base, context + 0x58) & 0xc00001feu) || rd32(gate.base, 0x48) ? "HAS REFUSED SOMETHING" : "has refused nothing",
++	    gate.context, rd32(gate.base, context + 0x58), rd32(gate.base, context + 0x64), rd32(gate.base, context + 0x60),
++	    rd32(gate.base, context + 0x68), rd32(gate.base, 0x48), rd32(gate.base, 0x54));
++}
++
++static void
++gate_close(void)
++{
++	if (gate.on) {
++		gate_faults();
++		wr32(gate.base, 0x800 + 4 * gate.match, gate.old_smr);
++		wr32(gate.base, 0xc00 + 4 * gate.match, gate.old_s2cr);
++		wr32(gate.base, GATE_CONTEXT(gate.context), gate.old_sctlr);
++		wr32(gate.base, 0, gate.old_control);
++		gate.on = false;
++		printf("SWEET ADSP: the SMMU is given back\n");
++	}
++	gate_power_off();
++}
++
++/* A free match register and a free context; those of others are only read. */
++static bool
++gate_look(bool *passes)
++{
++	uint32_t id0 = rd32(gate.base, 0x20), id1 = rd32(gate.base, 0x24), context;
++	uint32_t matches = id0 & 0xff, contexts = id1 & 0xff, used[8] = { 0 };
++
++	gate.old_control = rd32(gate.base, 0);
++	gate.match = ~0u;
++	printf("SWEET ADSP: SMMU: control %#x, %#x %#x %#x, refused %#x: %u match registers, %u contexts\n", gate.old_control, id0, id1,
++	    rd32(gate.base, 0x28), rd32(gate.base, 0x48), matches, contexts);
++	if (!(id0 & 1u << 27) || (id1 >> 31) || 0x2000u << ((id1 >> 28) & 7) != GATE_SIZE / 2 || contexts > GATE_SIZE / 2 / 0x1000) {
++		printf("SWEET ADSP: ... which is not the SMMU this is written for\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < matches && i < 128; i++) {
++		uint32_t smr = rd32(gate.base, 0x800 + 4 * i), s2cr = rd32(gate.base, 0xc00 + 4 * i);
++		if (!(smr >> 31)) {
++			if (gate.match == ~0u) {
++				gate.match = i;
++				gate.old_smr = smr;
++				gate.old_s2cr = s2cr;
++			}
++			continue;
++		}
++		printf("SWEET ADSP: match %u: stream %#x, mask %#x, %#x\n", i, smr & 0x7fff, smr >> 16 & 0x7fff, s2cr);
++		used[(s2cr & 0xff) / 32] |= 1u << (s2cr & 31);
++		if ((((smr & 0x7fff) ^ SOUND_STREAM) & ~(smr >> 16 & 0x7fff)) == 0) {
++			*passes = (s2cr >> 16 & 3) == 1;
++			if (!*passes) {
++				printf("SWEET ADSP: the sound's stream is somebody's already: left alone\n");
++			}
++			return *passes;
++		}
++	}
++	for (context = id1 >> 16 & 0xff; context < contexts; context++) {       /* the first ones may be stage 2's only */
++		if (!(used[context / 32] & 1u << (context & 31)) && !(rd32(gate.base, GATE_CONTEXT(context)) & 1)) {
++			break;
++		}
++	}
++	if (gate.match == ~0u || context >= contexts) {
++		printf("SWEET ADSP: the SMMU has nothing free\n");
++		return false;
++	}
++	gate.context = context;
++	gate.old_sctlr = rd32(gate.base, GATE_CONTEXT(context));
++	return true;
++}
++
++/* The device tree's values want the SMMU halted meanwhile. */
++static void
++gate_set_defaults(void)
++{
++	wr32(gate.base, 0x6000, rd32(gate.base, 0x6000) | 1u << 2);
++	if (wait_bits(gate.base, 0x6000, 1u << 3, 1u << 3, 30)) {
++		for (unsigned i = 0; i < sizeof(gate_defaults) / sizeof(gate_defaults[0]); i++) {
++			wr32(gate.base, gate_defaults[i].at, gate_defaults[i].value | (gate_defaults[i].at == 0x6000 ? 1u << 2 : 0));
++		}
++	} else {
++		printf("SWEET ADSP: the SMMU does not halt: its defaults stay\n");
++	}
++	wr32(gate.base, 0x6000, rd32(gate.base, 0x6000) & ~(1u << 2));
++}
++
++/* The samples at SOUND_ADDRESS for the DSP's stream, to be read only. */
++static bool
++gate_open(void)
++{
++	uint64_t first = to_memory(samples, SAMPLES_SIZE), table[3];
++	bool passes = false;
++
++	announce("power and clock of the DSP's SMMU, and a look at it");
++	if (!gate_power()) {
++		return false;
++	}
++	gate.base = ml_io_map_unmappable(GATE_PA, GATE_SIZE, MAP_DEVICE);
++	if (gate.base == 0 || !gate_look(&passes)) {
++		return false;
++	}
++	if (passes) {
++		for (uint32_t at = 0; at < SAMPLES_SIZE; at += 4096) {
++			if (to_memory(samples + at, 64) != first + at) {
++				printf("SWEET ADSP: the samples are not one piece of memory\n");
++				return false;
++			}
++		}
++		printf("SWEET ADSP: the sound's stream passes untranslated\n");
++		gate.address = first | (uint64_t)SOUND_STREAM << 32;
++		return (first >> 32) == 0;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		table[i] = to_memory(gate_table[i], 4096);
++	}
++	gate_table[0][SOUND_ADDRESS >> 30] = table[1] | 3;
++	gate_table[1][SOUND_ADDRESS >> 21 & 511] = table[2] | 3;
++	for (uint32_t i = 0; i < SAMPLES_SIZE / 4096; i++) {    /* a page, unprivileged, read-only, shared, used, uncached */
++		gate_table[2][i] = to_memory(samples + 4096 * i, 4096) | 3 | 1u << 6 | 1u << 7 | 2u << 8 | 1u << 10;
++	}
++	(void)to_memory(gate_table, sizeof(gate_table));
++
++	uint32_t context = GATE_CONTEXT(gate.context), smr = 1u << 31 | SOUND_STREAM;
++	printf("SWEET ADSP: match %u and context %u are free (%#x %#x %#x), tables at %#llx\n", gate.match, gate.context, gate.old_smr,
++	    gate.old_s2cr, gate.old_sctlr, table[0]);
++	announce("the DSP's SMMU gets our tables");
++	gate_set_defaults();
++	gate.on = true;
++	wr32(gate.base, 0x48, rd32(gate.base, 0x48));
++	wr32(gate.base, context, 0);
++	wr32(gate.base, 0x1800 + 4 * gate.context, 1);                  /* 64-bit tables */
++	wr32(gate.base, 0x1000 + 4 * gate.context, 0x0001f300);         /* stage 1 */
++	wr32(gate.base, context + 0x10, 0x00038011);                    /* 36 bits of address, 16 of tag */
++	wr32(gate.base, context + 0x30, 25u | 2u << 12 | 1u << 23);     /* 39 bits, pages of 4K, tables read uncached */
++	wr32(gate.base, context + 0x20, (uint32_t)table[0]);
++	wr32(gate.base, context + 0x24, (uint32_t)(table[0] >> 32) | gate.context << 16);
++	wr32(gate.base, context + 0x28, 0);
++	wr32(gate.base, context + 0x2c, 0);
++	wr32(gate.base, context + 0x38, 0x0004ff44);
++	wr32(gate.base, context + 0x3c, 0);
++	wr32(gate.base, context + 0x04, 0x70000000);
++	wr32(gate.base, context + 0x58, 0xc00001feu);
++	wr32(gate.base, context + 0x610, gate.context);
++	wr32(gate.base, context + 0x7f0, 1);
++	if (!wait_bits(gate.base, context + 0x7f4, 1, 0, 100)) {
++		printf("SWEET ADSP: the SMMU does not forget old translations\n");
++		return false;
++	}
++	wr32(gate.base, context, 0x1127);
++	wr32(gate.base, 0xc00 + 4 * gate.match, gate.context);
++	wr32(gate.base, 0x800 + 4 * gate.match, smr);
++	if (gate.old_control & 1) {
++		wr32(gate.base, 0, gate.old_control & ~1u);
++	}
++	bool taken = rd32(gate.base, 0x800 + 4 * gate.match) == smr && (rd32(gate.base, context) & 1) &&
++	    (rd32(gate.base, 0xc00 + 4 * gate.match) & 0x300ff) == gate.context && !(rd32(gate.base, 0) & 1) &&
++	    rd32(gate.base, context + 0x20) == (uint32_t)table[0];
++	printf("SWEET ADSP: [SPK2] the SMMU %s our tables (control %#x, match %#x %#x, context %#x %#x)\n", taken ? "TOOK" : "DID NOT TAKE",
++	    rd32(gate.base, 0), rd32(gate.base, 0x800 + 4 * gate.match), rd32(gate.base, 0xc00 + 4 * gate.match),
++	    rd32(gate.base, context), rd32(gate.base, context + 0x20));
++	gate.address = SOUND_ADDRESS | (uint64_t)SOUND_STREAM << 32;
++	return taken;
++}
++
++/* ---- step 2: a stream of silence ---- */
++
++#define AFE_PORT_START          0x000100e5u
++#define AFE_PORT_STOP           0x000100e6u
++#define AFE_PORT_SET            0x000100efu
++#define AFE_SET                 0x000100f3u
++#define AFE_MODULE_PORT         0x0001020cu
++#define AFE_SLIMBUS_CONFIG      0x00010212u
++#define AFE_I2S_CONFIG          0x0001020du
++#define AFE_MODULE_CLOCK        0x0001028fu
++#define AFE_CLOCK               0x00010290u
++#define ADM_ROUTE               0x00010325u
++#define ADM_OPEN                0x00010326u
++#define ADM_CLOSE               0x00010327u
++#define ADM_OPENED              0x00010329u
++#define ASM_MAP                 0x00010d92u
++#define ASM_MAPPED              0x00010d93u
++#define ASM_UNMAP               0x00010d94u
++#define ASM_FORMAT              0x00010d98u
++#define ASM_WRITTEN             0x00010d99u
++#define ASM_RUN                 0x00010daau
++#define ASM_WRITE               0x00010dabu
++#define ASM_OPEN_WRITE          0x00010db3u
++#define ASM_CLOSE               0x00010bcdu
++#define ASM_UNDERFLOW           0x00010c17u
++#define NO_ADM_PROCESSING       0x00010312u
++#define NO_ASM_PROCESSING       0x00010c68u
++#define PCM_FORMAT              0x00010da5u
++#define SESSION                 1u
++#define STREAM_PORT             (SESSION << 8 | 1u)
++#define WRITE_TOKEN             0x80000000u     /* | the period */
++#define RATE                    48000u
++#define PLAY_MS                 3000u
++#define SLIMBUS_0_RX            0x4000u
++#define PRIMARY_MI2S_RX         0x1000u
++
++static struct {
++	uint32_t returned;                      /* periods the DSP is done with, a bit each */
++	uint32_t done, refused, dry;
++} stream;
++
++static bool
++stream_event(uint32_t opcode, uint32_t token, const uint8_t *data, uint32_t size)
++{
++	uint32_t word[4] = { 0 };
++
++	memcpy(word, data, MIN(size, sizeof(word)));
++	if (opcode == ASM_UNDERFLOW) {
++		stream.dry++;
++		return true;
++	}
++	if (!(token & WRITE_TOKEN) || (opcode != ASM_WRITTEN && opcode != APR_RESULT)) {
++		return false;
++	}
++	uint32_t status = opcode == ASM_WRITTEN ? word[3] : word[1];
++	if (opcode == APR_RESULT && status == 0) {
++		return true;                    /* taken, not yet played */
++	}
++	if (status != 0 && stream.refused++ == 0) {
++		printf("SWEET ADSP: a write failed: %#x %#x %#x %#x\n", word[0], word[1], word[2], word[3]);
++	}
++	stream.done++;
++	stream.returned |= 1u << (token % PERIODS);
++	return true;
++}
++
++/* wanted: the answer that carries something, in answer.words; 0: the plain one. */
++static bool
++command(const char *what, uint32_t service, uint32_t port, uint32_t opcode, const void *payload, uint32_t size, uint32_t wanted)
++{
++	bool there = apr_command(service, port, opcode, payload, size, 3000), good;
++
++	good = there && (wanted != 0 ? answer.opcode == wanted :
++	    answer.opcode == APR_RESULT && answer.words[0] == opcode && answer.words[1] == 0);
++	printf("SWEET ADSP: %s: %s (%#x: %#x %#x)\n", what, good ? "done" : there ? "REFUSED" : "NO ANSWER", there ? answer.opcode : 0,
++	    there ? answer.words[0] : 0, there ? answer.words[1] : 0);
++	return good;
++}
++
++/* A parameter in the packet itself. port 0: for all of AFE. */
++static bool
++afe_set(const char *what, uint32_t port, uint32_t module, uint32_t parameter, const void *data, uint32_t size)
++{
++	uint32_t packet[7 + 8] = { 0 }, whole = 12 + size;
++
++	packet[0] = port != 0 ? port | whole << 16 : whole;     /* then where it is in shared memory: nowhere */
++	packet[4] = module;
++	packet[5] = parameter;
++	packet[6] = size;
++	memcpy(packet + 7, data, size);
++	return command(what, APR_AFE, 0, port != 0 ? AFE_PORT_SET : AFE_SET, packet, 16 + whole, 0);
++}
++
++static bool
++i2s_clock(uint32_t on)
++{
++	/* version, primary MI2S's internal bit clock, Hz, not coupled, on */
++	const uint32_t clock[5] = { 1, 0x100, 2 * 16 * RATE, 1, on };
++
++	return afe_set(on ? "the MI2S clock, on" : "the MI2S clock, off", 0, AFE_MODULE_CLOCK, AFE_CLOCK, clock, sizeof(clock));
++}
++
++static bool
++port_start(uint32_t port)
++{
++	/* version; device 0, 16 bits; plain samples, 2 channels; the codec's channels 144 and 145; rate */
++	const uint32_t slimbus[6] = { 1, 16u << 16, 2u << 16, 145u << 8 | 144u, 0, RATE };
++	/* version; 16 bits, data line 0; stereo, we make the frame clock; rate; plain samples */
++	const uint32_t i2s[5] = { 1, 1u << 16 | 16, 1u << 16 | 1, RATE, 0 };
++
++	return (port == SLIMBUS_0_RX ?
++	       afe_set("the SLIMbus port, set up", port, AFE_MODULE_PORT, AFE_SLIMBUS_CONFIG, slimbus, sizeof(slimbus)) :
++	       i2s_clock(1) && afe_set("the MI2S port, set up", port, AFE_MODULE_PORT, AFE_I2S_CONFIG, i2s, sizeof(i2s))) &&
++	       command("the port, started", APR_AFE, 0, AFE_PORT_START, &port, 4, 0);
++}
++
++static bool
++write_period(uint32_t period, uint32_t handle)
++{
++	uint64_t at = gate.address + 4096 * period;
++	const uint32_t write[8] = { (uint32_t)at, (uint32_t)(at >> 32), handle, PERIOD_BYTES, period };
++
++	return apr_send(APR_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_WRITE, write, sizeof(write));
++}
++
++/* The periods go round for PLAY_MS; true if they come back at the pace of 48 kHz. */
++static bool
++play(uint32_t handle)
++{
++	uint64_t began = now_ms();
++	uint32_t sent = 0, in_time;
++	bool alive = true;
++
++	bzero(&stream, sizeof(stream));
++	stream.returned = (1u << PERIODS) - 1;
++	while (alive && now_ms() - began < PLAY_MS && stream.refused == 0 && !(adsp.state & DSP_FATAL)) {
++		for (uint32_t p = 0; p < PERIODS && alive; p++) {
++			if (stream.returned & 1u << p) {
++				stream.returned &= ~(1u << p);
++				alive = write_period(p, handle);
++				sent += alive;
++			}
++		}
++		if (stream.done == 0 && now_ms() - began > 1000) {
++			break;
++		}
++		listen();
++		sleep_ms(1);
++	}
++	uint32_t took = (uint32_t)(now_ms() - began);
++	in_time = stream.done;
++	for (uint32_t ms = 0; ms < 1000 && stream.done < sent && !(adsp.state & DSP_FATAL); ms++) {
++		listen();
++		sleep_ms(1);
++	}
++	uint32_t due = took / 20;
++	bool good = took >= PLAY_MS && stream.refused == 0 && in_time + due / 10 >= due && in_time <= due + due / 10 + PERIODS;
++	printf("SWEET ADSP: [SPK2] %u periods of 20 ms sent, %u back after %u ms (%u due), %u in the end; %u refused, %u times dry: %s\n",
++	    sent, in_time, took, due, stream.done, stream.refused, stream.dry, good ? "THE PACE IS RIGHT" : "NOT RIGHT");
++	return good;
++}
++
++/* Whatever was started is stopped, in the other order. *clean: all of it did stop. */
++static bool
++stream_to(uint32_t port, uint32_t handle, bool (*carry)(uint32_t handle), bool *clean)
++{
++	/* flags 0, playback; the port, no second one; no processing; 2 channels, 16 bits; rate; left and right */
++	const uint32_t open[7] = { 1u << 16, 0xffffu << 16 | port, NO_ADM_PROCESSING, 16u << 16 | 2, RATE, 2u << 8 | 1, 0 };
++	/* flags; to the matrix, 16 bits; no processing; linear samples */
++	const uint32_t write[4] = { 0, 16u << 16, NO_ASM_PROCESSING, PCM_FORMAT };
++	/* bytes that follow; 2 channels, 16 bits; rate; signed; left and right */
++	const uint32_t format[6] = { 20, 16u << 16 | 2, RATE, 1, 2u << 8 | 1, 0 };
++	const uint32_t run[3] = { 0 };
++	uint32_t copp = 0;
++	bool good = false, path = false, opened = false;
++
++	bool started = port_start(port);
++	if (started) {
++		path = command("a path to the port", APR_ADM, port, ADM_OPEN, open, sizeof(open), ADM_OPENED) && answer.words[0] == 0;
++		copp = answer.words[1] & 0xffff;
++	}
++	if (path) {
++		opened = command("a stream", APR_ASM, STREAM_PORT, ASM_OPEN_WRITE, write, sizeof(write), 0);
++	}
++	if (opened) {
++		const uint32_t route[4] = { 0, 1, 1u << 16 | SESSION, copp };
++		good = command("the stream, routed to the path", APR_ADM, 0, ADM_ROUTE, route, sizeof(route), 0) &&
++		    command("its format", APR_ASM, STREAM_PORT, ASM_FORMAT, format, sizeof(format), 0) &&
++		    command("the stream, run", APR_ASM, STREAM_PORT, ASM_RUN, run, sizeof(run), 0) && carry(handle);
++		*clean &= command("the stream, closed", APR_ASM, STREAM_PORT, ASM_CLOSE, NULL, 0, 0);
++	}
++	if (path) {
++		*clean &= command("the path, closed", APR_ADM, copp, ADM_CLOSE, NULL, 0, 0);
++	}
++	/* also after a start without an answer: it may still have happened */
++	bool stopped = command("the port, stopped", APR_AFE, 0, AFE_PORT_STOP, &port, 4, 0);
++	*clean &= stopped || !started;
++	if (port == PRIMARY_MI2S_RX) {
++		(void)i2s_clock(0);
++	}
++	return good;
++}
++
++/* The samples are the DSP's to read while use() runs. */
++static bool
++samples_out(bool (*use)(uint32_t handle, bool *clean))
++{
++	bool clean = true, good = false;
++
++	if (gate_open()) {
++		/* pool 3 (pages of 4K), 1 region; no properties; where, how much */
++		const uint32_t map[5] = { 1u << 16 | 3, 0, (uint32_t)gate.address, (uint32_t)(gate.address >> 32), SAMPLES_SIZE };
++
++		announce("the samples, mapped by the DSP");
++		if (command("the samples, mapped", APR_ASM, 0, ASM_MAP, map, sizeof(map), ASM_MAPPED)) {
++			uint32_t handle = answer.words[0];
++			good = use(handle, &clean);
++			clean &= command("the samples, unmapped", APR_ASM, 0, ASM_UNMAP, &handle, 4, 0);
++		} else {
++			clean = answer.there;
++		}
++	}
++	if (clean) {
++		gate_close();
++	} else {
++		printf("SWEET ADSP: not everything stopped: the SMMU stays as it is\n");
++		gate_faults();
++	}
++	return good;
++}
++
++static bool silence_i2s, silence_slimbus;
++
++static bool
++silence_streams(uint32_t handle, bool *clean)
++{
++	announce("silence to the MI2S port");
++	silence_i2s = stream_to(PRIMARY_MI2S_RX, handle, play, clean);
++	gate_faults();
++	if (*clean && !(adsp.state & DSP_FATAL)) {
++		announce("silence to the SLIMbus port");
++		silence_slimbus = stream_to(SLIMBUS_0_RX, handle, play, clean);
++	}
++	return silence_slimbus;
++}
++
++static void
++send_silence(void)
++{
++	printf("SWEET ADSP: [SPK2] start: silence, for %u ms\n", PLAY_MS);
++	(void)samples_out(silence_streams);
++	printf("SWEET ADSP: [SPK2] step 2 %s\n", silence_slimbus ? "PASSED, on the SLIMbus port" :
++	    silence_i2s ? "PASSED IN PART: silence runs to the MI2S port, not to SLIMbus" : "FAILED");
++}
++
++/* ---- step 3: SLIMbus, whose master is the DSP, and the codec on it ---- */
++
++#define PINS_PA                 0x03540000u     /* TLMM, west: from GPIO 64 on, 0x1000 each */
++#define PINS_SIZE               0x9000u
++#define PIN(n)                  (0x1000u * ((n) - 64))
++#define CODEC_RESET             64u             /* low: held in reset */
++#define BUS_PA                  0x171c0000u     /* slim@171c0000, qcom,slim-ngd; ours is device 1 */
++#define BUS_SIZE                0x4000u
++#define BUS_CONFIG              0x1000u
++#define BUS_STATUS              0x1004u
++#define BUS_QUEUE_CONFIG        0x1008u
++#define BUS_EVENTS_ON           0x1010u
++#define BUS_EVENTS              0x1014u
++#define BUS_EVENTS_CLEAR        0x1018u
++#define BUS_SEND                0x1030u
++#define BUS_RECEIVED            0x1070u
++#define EVENT_ERRORS            0x2e000000u     /* refused, buffer in use, not valid, device */
++#define EVENT_RECEIVED          (1u << 30)
++#define EVENT_SENT              (1u << 31)
++#define BUS_MESSAGE             40u             /* bytes, at most */
++#define BUS_MASTER              0xffu
++#define TO_USER                 2u              /* kinds of message */
++#define FROM_USER               6u
++#define M_CAPABILITY            0x00u           /* the master is there ... */
++#define M_SATELLITE             0x01u           /* ... and so are we */
++#define M_ADDRESS_QUERY         0x0du
++#define M_ADDRESS_REPLY         0x0eu
++#define M_ACK                   0x25u
++#define M_REQUEST_VALUE         0x60u
++#define M_REPLY_VALUE           0x64u
++#define CODEC_REGISTERS         0x800u          /* where the codec's registers begin on the bus */
++
++static struct {
++	vm_offset_t base, pins;
++	uint32_t old_config, old_level;
++	bool selected, on, joined, master, sent, answered;
++	uint32_t error, lines;
++	uint8_t token, wanted;                  /* of the question; the kind of its answer */
++	uint8_t answer[BUS_MESSAGE];
++	uint32_t answer_size;
++} bus;
++
++static bool
++dsp_alive(void)
++{
++	if (adsp.started) {
++		smp2p_look();
++	}
++	return adsp.started && !(adsp.state & DSP_FATAL);
++}
++
++/* A question to the DSP's SLIMbus service. Its answer carries a result and an error, 16 bits each. */
++static bool
++bus_service(const char *what, uint16_t message, const uint8_t *more, uint16_t more_size)
++{
++	uint8_t packet[32 + 7 + 17] = { 0 }, *body = packet + 32;
++	uint32_t size = 7u + more_size, head[8] = { 1, 1, 1, ROUTER_PORT, 0, size, bus_node, bus_port };
++
++	if (size > sizeof(packet) - 32) {
++		return false;
++	}
++	qmi.there = false;
++	qmi.message = message;
++	qmi.token++;
++	memcpy(packet, head, sizeof(head));
++	memcpy(body + 1, &qmi.token, 2);
++	memcpy(body + 3, &message, 2);
++	memcpy(body + 5, &more_size, 2);
++	memcpy(body + 7, more, more_size);
++	if (channel_send(&channels[IPCRTR], packet, (32 + size + 3) & ~3u)) {
++		for (uint32_t ms = 0; ms < 2000 && !qmi.there && dsp_alive(); ms++) {
++			listen();
++			sleep_ms(1);
++		}
++	}
++	qmi.message = 0;
++	router_resume();
++	bool good = qmi.there && qmi.result == 0;
++	printf("SWEET ADSP: %s: %s (%#x, %#x)\n", what, good ? "done" : qmi.there ? "REFUSED" : "NO ANSWER", qmi.result, qmi.error);
++	return good;
++}
++
++static bool
++bus_power(bool on)
++{
++	const uint8_t request[7] = { 0x01, 4, 0, on ? 2 : 1 };
++
++	return bus_service(on ? "SLIMbus, on" : "SLIMbus, off", 0x21, request, sizeof(request));
++}
++
++/* What the bus has for us. Its registers may only be touched while the service keeps it on. */
++static void
++bus_hear(void)
++{
++	uint32_t events = rd32(bus.base, BUS_EVENTS), word[BUS_MESSAGE / 4] = { 0 };
++	uint8_t message[BUS_MESSAGE];
++
++	if (events == 0) {
++		return;
++	}
++	if (events & EVENT_RECEIVED) {
++		word[0] = rd32(bus.base, BUS_RECEIVED);
++		uint32_t size = word[0] & 0x1f;
++		for (uint32_t i = 1; i < (size + 3) / 4; i++) {
++			word[i] = rd32(bus.base, BUS_RECEIVED + 4 * i);
++		}
++		memcpy(message, word, sizeof(message));
++		if (bus.lines++ < 40) {
++			printf("SWEET ADSP: from the bus: %u bytes: %#x %#x %#x\n", size, word[0], word[1], word[2]);
++		}
++		if (word[0] >> 5 == 0x7ffffff) {        /* nothing answers there */
++			bus.error = events;
++		} else if (message[1] == M_CAPABILITY && message[0] >> 5 == FROM_USER) {
++			bus.master = true;
++		} else if (size >= 4 && bus.wanted != 0 && message[1] == bus.wanted && message[3] == bus.token &&
++		    message[0] >> 5 == (bus.wanted == M_REPLY_VALUE ? 0 : FROM_USER)) {
++			memcpy(bus.answer, message, sizeof(message));
++			bus.answer_size = size;
++			bus.answered = true;
++		}
++	}
++	if (events & EVENT_ERRORS) {
++		bus.error = events;
++	} else if (events & EVENT_SENT) {
++		bus.sent = true;
++	}
++	wr32(bus.base, BUS_EVENTS_CLEAR, events);
++}
++
++static bool amps_powered;               /* step 4: a loudspeaker may sound, so nothing is waited for long */
++static bool tone_feed(void);
++
++static bool
++bus_wait(const bool *what, uint32_t ms)
++{
++	if (amps_powered) {
++		ms = MIN(ms, 200);
++	}
++	for (uint32_t waited = 0; waited < ms && !*what && bus.error == 0 && dsp_alive(); waited++) {
++		bus_hear();
++		if (!*what) {
++			listen();
++			if (!tone_feed()) {
++				break;
++			}
++			sleep_ms(1);
++		}
++	}
++	return *what && bus.error == 0;
++}
++
++/* One message by the registers; its length counts its first three bytes too. */
++static bool
++bus_say(uint32_t kind, uint32_t message, uint32_t to, const uint8_t *more, uint32_t more_size)
++{
++	uint32_t word[4] = { 0 }, size = 3 + more_size;
++
++	if (size > sizeof(word) || !dsp_alive()) {
++		return false;
++	}
++	word[0] = size | kind << 5 | message << 8 | to << 16;
++	memcpy((uint8_t *)word + 3, more, more_size);
++	bus.sent = false;
++	bus.error = 0;
++	for (uint32_t i = 0; i < (size + 3) / 4; i++) {
++		wr32(bus.base, BUS_SEND + 4 * i, word[i]);
++	}
++	if (bus_wait(&bus.sent, 1000)) {
++		return true;
++	}
++	printf("SWEET ADSP: message %#x to %#x %s: events %#x, status %#x\n", message, to, bus.error ? "was REFUSED" : "is NOT SENT",
++	    bus.error, dsp_alive() ? rd32(bus.base, BUS_STATUS) : 0);
++	return false;
++}
++
++/* The master greets whenever its bus has started, also in between: it waits for our own greeting. */
++static bool
++bus_greet(void)
++{
++	static const uint8_t greeting[4] = { 0xd9, 0xc5, 1, 1 };
++
++	for (unsigned tries = 0; tries < 4; tries++) {
++		if (bus_say(FROM_USER, M_SATELLITE, BUS_MASTER, greeting, sizeof(greeting))) {
++			bus.master = false;
++			return true;
++		}
++		sleep_ms(10);
++	}
++	return false;
++}
++
++static bool
++bus_ask(uint32_t kind, uint32_t message, uint32_t to, uint8_t wanted, uint8_t *more, uint32_t more_size)
++{
++	if (bus.master && !bus_greet()) {
++		return false;
++	}
++	more[0] = ++bus.token;
++	bus.answered = false;
++	bus.wanted = wanted;
++	bool good = bus_say(kind, message, to, more, more_size) && bus_wait(&bus.answered, 1000);
++	bus.wanted = 0;
++	return good;
++}
++
++/* Which address the master gave a device. The codec may still be waking up. */
++static bool
++bus_find(const char *what, uint8_t part, uint8_t *address)
++{
++	uint8_t query[7] = { 0, 0x00, part, 0xa0, 0x01, 0x17, 0x02 };   /* the device tree's order */
++	static const uint8_t nobody[6];
++	uint64_t began = now_ms();
++	unsigned asked = 0;
++
++	do {
++		asked++;
++		if (bus_ask(TO_USER, M_ADDRESS_QUERY, BUS_MASTER, M_ADDRESS_REPLY, query, sizeof(query)) && bus.answer_size >= 11 &&
++		    memcmp(bus.answer + 4, nobody, sizeof(nobody)) != 0 && bus.answer[10] != 0xff) {
++			*address = bus.answer[10];
++			printf("SWEET ADSP: %s has address %#x (asked %u times)\n", what, *address, asked);
++			return true;
++		}
++		sleep_ms(20);
++	} while (now_ms() - began < 2000 && dsp_alive());
++	printf("SWEET ADSP: %s is NOT on the bus (asked %u times)\n", what, asked);
++	return false;
++}
++
++static bool
++bus_get(uint8_t device, uint32_t reg, void *data, uint32_t size)
++{
++	uint32_t what = (CODEC_REGISTERS + reg) << 4 | 1u << 3 | (size - 1);    /* 1 to 4 bytes */
++
++	for (unsigned tries = 0; tries < 3 && dsp_alive(); tries++) {
++		uint8_t request[3] = { 0, (uint8_t)what, (uint8_t)(what >> 8) };
++		if (bus_ask(0, M_REQUEST_VALUE, device, M_REPLY_VALUE, request, sizeof(request)) && bus.answer_size >= 4 + size) {
++			memcpy(data, bus.answer + 4, size);
++			return true;
++		}
++		sleep_ms(5);
++	}
++	printf("SWEET ADSP: register %#x of device %#x cannot be read\n", reg, device);
++	return false;
++}
++
++/* Its 1.8 V is a rail the phone runs on (PM8998 S4): on already. */
++static bool
++codec_wake(void)
++{
++	bus.pins = ml_io_map_unmappable(PINS_PA, PINS_SIZE, MAP_DEVICE);
++	if (bus.pins == 0) {
++		return false;
++	}
++	uint32_t config = rd32(bus.pins, PIN(CODEC_RESET)), level = rd32(bus.pins, PIN(CODEC_RESET) + 4);
++	printf("SWEET ADSP: the codec's reset pin: %#x, %#x; SLIMbus's pins: %#x %#x %#x\n", config, level, rd32(bus.pins, PIN(70)),
++	    rd32(bus.pins, PIN(71)), rd32(bus.pins, PIN(72)));
++	bus.old_config = config;
++	bus.old_level = level;
++	config = (config & ~0x3ffu) | 1u << 9 | 7u << 6;                /* a plain output, 16 mA */
++	wr32(bus.pins, PIN(CODEC_RESET) + 4, level & ~2u);
++	wr32(bus.pins, PIN(CODEC_RESET), config);
++	sleep_ms(20);
++	wr32(bus.pins, PIN(CODEC_RESET) + 4, level | 2u);
++	wr32(bus.pins, PIN(CODEC_RESET), config | 1);
++	sleep_ms(20);
++	level = rd32(bus.pins, PIN(CODEC_RESET) + 4);
++	printf("SWEET ADSP: the codec is %s (%#x, %#x)\n", (level & 1) ? "out of reset" : "STILL IN RESET",
++	    rd32(bus.pins, PIN(CODEC_RESET)), level);
++	return (level & 1) != 0;
++}
++
++static bool
++bus_open(void)
++{
++	/* the first bus, and there the DSP is master */
++	static const uint8_t select[14] = { 0x01, 4, 0, 0, 0, 0, 0, 0x10, 4, 0, 2, 0, 0, 0 };
++
++	for (uint32_t ms = 0; ms < 5000 && bus_port == 0 && dsp_alive(); ms++) {
++		listen();
++		router_hello();
++		sleep_ms(1);
++	}
++	if (bus_port == 0) {
++		printf("SWEET ADSP: the DSP has no SLIMbus service\n");
++		return false;
++	}
++	bus.selected = bus_service("the SLIMbus, chosen", 0x20, select, sizeof(select));
++	if (!bus.selected) {
++		return false;
++	}
++	for (unsigned tries = 0; tries < 4 && !bus.on; tries++) {
++		bus.on = bus_power(true);
++		if (!bus.on && !bus_power(false)) {
++			break;
++		}
++	}
++	if (!bus.on) {
++		return false;
++	}
++	announce("SLIMbus's registers");
++	bus.base = ml_io_map_unmappable(BUS_PA, BUS_SIZE, MAP_DEVICE);
++	if (bus.base == 0 || !dsp_alive()) {
++		return false;
++	}
++	uint32_t version = rd32(bus.base, 0) >> 16;
++	printf("SWEET ADSP: SLIMbus version %#x: config %#x, status %#x, queues %#x, events %#x of %#x\n", version,
++	    rd32(bus.base, BUS_CONFIG), rd32(bus.base, BUS_STATUS), rd32(bus.base, BUS_QUEUE_CONFIG), rd32(bus.base, BUS_EVENTS),
++	    rd32(bus.base, BUS_EVENTS_ON));
++	if (version == 0 || version == 0xffff) {                        /* version 1 has them elsewhere */
++		printf("SWEET ADSP: ... which is not the SLIMbus this is written for\n");
++		return false;
++	}
++	announce("our place on the bus");
++	bus.joined = true;
++	wr32(bus.base, BUS_EVENTS_CLEAR, 0xff000000u);
++	wr32(bus.base, BUS_EVENTS_ON, EVENT_ERRORS | EVENT_RECEIVED | EVENT_SENT);      /* no interrupt of ours: they are looked at */
++	for (unsigned tries = 0; tries < 4 && dsp_alive(); tries++) {
++		bus.error = 0;
++		wr32(bus.base, BUS_CONFIG, 1);                          /* by the registers, without its queues in memory */
++		bool heard = bus_wait(&bus.master, 1000);
++		if (!dsp_alive()) {
++			break;
++		}
++		uint32_t status = rd32(bus.base, BUS_STATUS);
++		printf("SWEET ADSP: the bus's master %s: config %#x, status %#x, events %#x\n", heard ? "greets" : "is silent",
++		    rd32(bus.base, BUS_CONFIG), status, bus.error);
++		if (heard) {
++			return bus_greet();
++		}
++		if (status & 2) {                                       /* we have an address: greeted before */
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++bus_close(void)
++{
++	if (bus.on && dsp_alive()) {
++		if (bus.joined) {
++			wr32(bus.base, BUS_EVENTS_ON, 0);
++			wr32(bus.base, BUS_CONFIG, 0);
++		}
++		bus.on = !bus_power(false);
++	}
++	if (bus.pins != 0) {
++		wr32(bus.pins, PIN(CODEC_RESET) + 4, bus.old_level);
++		wr32(bus.pins, PIN(CODEC_RESET), bus.old_config);
++		printf("SWEET ADSP: the codec's reset pin is given back\n");
++	}
++}
++
++/* Nothing is written to the codec, and no channel of sound is opened. */
++static void
++find_codec(void)
++{
++	static const uint8_t registers[5] = { 0x21, 0x22, 0x23, 0x24, 0x29 };
++	uint8_t codec = 0, interface = 0, value[5] = { 0 };
++	bool good = false;
++
++	printf("SWEET ADSP: [SPK3] start: SLIMbus and the codec's name\n");
++	announce("the codec, out of reset");
++	if (codec_wake() && bus_open()) {
++		good = bus_find("the codec", 1, &codec);
++		(void)bus_find("its interface", 0, &interface);
++		for (unsigned i = 0; i < sizeof(registers) && good; i++) {
++			good = bus_get(codec, registers[i], &value[i], 1);
++		}
++	}
++	bus_close();
++	uint32_t minor = value[0] | (uint32_t)value[1] << 8, major = value[2] | (uint32_t)value[3] << 8;
++	if (good) {
++		printf("SWEET ADSP: [SPK3] the codec says %#x, %#x, fuse %#x: %s\n", major, minor, value[4],
++		    major == 0x107 && minor == 1 ? "a WCD9335 v2.0, AS ON ANDROID" : "NOT the WCD9335 v2.0 Android found");
++	}
++	printf("SWEET ADSP: [SPK3] step 3 %s\n", good && major == 0x107 ? "PASSED" : codec != 0 ?
++	    "PASSED IN PART: the codec is on the bus" : "FAILED");
++}
++
++/* ---- step 4: short tones from both speakers, each louder than the last, and everything off again ---- */
++
++/*
++ * Nothing protects the speakers here; on Android the DSP does. So the level is held in two places:
++ * the samples (-20, -14, -8 and -2 dB, one after the other) and the amplifiers' gain (13.5 dB; Android's
++ * compander goes up to about 14.5). The codec's volume is 0 dB. The gain and the volume are read back
++ * before an amplifier may start, and the gain again after its last step.
++ * The amplifiers' shutdown pins are ours: whatever fails, they go low first, and that needs nobody.
++ */
++#define TONE_PERIODS            25u             /* 0.5 s for each speaker; 1 kHz, 20 cycles a period */
++#define TONE_LEVELS             4u              /* each twice the one before, +6 dB */
++#define PERIOD_FRAMES           (PERIOD_BYTES / 4)
++#define QUEUED_MS               (PERIODS * 20u)
++#define AMPS_MS                 9000u           /* they are never on for longer */
++#define AMP_PIN(n)              PIN(65u + (n))  /* high: on. Left, right */
++#define VOLUME                  0u              /* in dB */
++#define AMP_GAIN(step)          ((step) << 4 | 9u) /* 1.5 dB a step, 0: 18 dB, 12: 0 dB; bit 3: by this register */
++#define GAIN_FIRST              6u              /* 9 dB, before an amplifier is on */
++#define GAIN_LAST               3u              /* 13.5 dB */
++#define AMP_OFF                 0x7cu           /* its default 0x74, and what wsa881x_init() adds */
++#define AMP_ON                  0xfcu
++#define DIV_CLK1                0xbu            /* the RPM's number for the codec's 9.6 MHz */
++#define FIRST_PORT              16u             /* of the codec's ports, where those for playing begin */
++#define FIRST_CHANNEL           144u            /* as in port_start() */
++#define M_DEFINE_ACTIVATE       0x21u
++#define M_CHANNEL_CONTROL       0x23u
++#define M_RECONFIGURE           0x24u
++#define M_ACCEPTED              0x20u           /* in the master's answer M_ACK */
++#define M_CONNECT_SINK          0x2du
++#define M_DISCONNECT            0x2eu
++#define M_CHANGE_VALUE          0x68u
++
++/* the codec's registers; those for the right speaker follow at a fixed distance */
++#define C_SWR_CLOCK             0x0d43u
++#define C_SWR_DELAY             0x803bu
++#define C_SWR_WRITE_DATA        0x0c29u         /* the way to the registers of its SoundWire master */
++#define C_SWR_WRITE_AT          0x0c2du
++#define C_SWR_READ_AT           0x0c31u
++#define C_SWR_READ_DATA         0x0c35u
++#define C_BIAS                  0x0601u
++#define C_CLOCK_TOP             0x0602u
++#define C_REGULATOR             0x064au
++#define C_RX_SUPPLIES           0x0608u
++#define C_PATH(n)               (0x0bcdu + 0x14u * (n))
++#define C_PATH_CONFIG1(n)       (0x0bcfu + 0x14u * (n))
++#define C_VOLUME(n)             (0x0bd1u + 0x14u * (n))
++#define C_BOOST_PATH(n)         (0x0c19u + 8u * (n))
++#define C_INPUT(n)              (0x0d0fu + 2u * (n))
++
++/* the SoundWire master's */
++#define S_ENABLE                0x0004u
++#define S_RESET                 0x0008u
++#define S_EVENTS                0x0200u
++#define S_EVENTS_MASK           0x0204u
++#define S_EVENTS_CLEAR          0x0208u
++#define S_WRITE                 0x0300u
++#define S_READ                  0x0304u
++#define S_FIFO_CONFIG           0x0314u
++#define S_READ_FIFO             0x0318u
++#define S_ENUMERATE             0x0500u
++#define S_DEVICE(n)             (0x0530u + 8u * (n))
++#define S_FRAME(bank)           (0x101cu + 0x40u * (bank))
++#define S_CONFIG                0x1048u
++#define S_STATUS                0x104cu
++#define S_ATTACHED              0x1090u
++#define S_PORT(n, bank)         (0x1124u + 0x300u * (n) + 0x40u * (bank))       /* its ports 1 and 4 */
++#define SWR_ERRORS              0x3f8u          /* clash, queues over or empty, command, collision, mismatch */
++#define SWR_ALL                 0xfu            /* every device */
++
++/* an amplifier's (WSA881x) */
++#define A_ANALOG_CLOCK          0x3007u
++#define A_DIGITAL_CLOCK         0x3008u
++#define A_BANDGAP               0x3103u
++#define A_ENABLE                0x311au         /* always written whole: a bad read must not switch it on */
++#define A_GAIN                  0x311bu
++#define A_DAC                   0x311cu
++#define A_OVERCURRENT           0x311fu
++#define A_MISC1                 0x3122u
++#define A_STATUS                0x3128u
++#define A_BOOST                 0x312au
++
++struct setting {
++	uint16_t reg;
++	uint8_t mask, value;
++};
++
++static struct {
++	uint8_t codec, interface;
++	uint32_t page;                          /* the codec's current one */
++	bool clock, awake, supplies, defined, connected[2], path[2];
++} sound;
++
++static struct {
++	uint32_t old_config[2], old_level[2];
++	uint8_t device[2], write_id, read_id;
++	bool held, high, master, streaming;
++	uint64_t on_at;
++	uint32_t on_ms;                         /* how long they were on */
++} amps;
++
++static struct {
++	bool on;                                /* the periods are being refilled */
++	uint32_t handle, sent;
++	uint32_t side, level, period, left;            /* what is played now; left: periods still to come */
++} tone;
++
++/* A period: silence, or the tone on one side, the first period fading in and the last one out. */
++static void
++tone_fill(uint32_t p)
++{
++	static const int16_t quarter[13] = { 0, 428, 848, 1254, 1639, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277 };
++	int16_t *frame = (int16_t *)(void *)(samples + 4096 * p);
++
++	bzero(frame, PERIOD_BYTES);
++	for (uint32_t i = 0; i < PERIOD_FRAMES && tone.left != 0; i++) {
++		uint32_t at = i % 48, half = at % 24;
++		int32_t value = quarter[half <= 12 ? half : 24 - half] * (at < 24 ? 1 : -1);
++		value *= 1 << (tone.level < TONE_LEVELS ? tone.level : 0);
++		if (tone.period == 0) {
++			value = value * (int32_t)i / (int32_t)PERIOD_FRAMES;
++		} else if (tone.left == 1) {
++			value = value * (int32_t)(PERIOD_FRAMES - i) / (int32_t)PERIOD_FRAMES;
++		}
++		frame[2 * i + tone.side] = (int16_t)value;
++	}
++	if (tone.left != 0) {
++		tone.left--;
++		tone.period++;
++	}
++	(void)to_memory(frame, PERIOD_BYTES);
++}
++
++/* ---- step 5: what iOS plays, from /dev/poplar-audio to the speakers ---- */
++
++#define RING_FRAMES             32768u          /* 0.68 s; a power of two */
++#define RING_START              2048u           /* so much waits before it is played: a write is 1024 frames, a period 960 */
++#define RING_MOST               6144u           /* more than that only makes the sound late */
++#define MUSIC_QUEUED            5u              /* periods with the DSP, 100 ms */
++#define MUSIC_SILENT            8               /* samples no larger are silence */
++#define PORT_REFUSALS           5u
++#define MUSIC_REST_MS           5000u           /* so long after the last sound the amplifiers go off */
++#define MUSIC_LATE_MS           2000u           /* so long a sound may stay late by what the amplifiers took to wake */
++#define GUARD_ONE               (1ull << 30)
++#define GUARD_PEAK              30935u          /* 0.5 dB under full scale, as Android's compander has it (Stage 10C.30; -1.9 dB before) */
++#define GUARD_LOUDEST           (120u * 8)      /* eighths of a dB */
++
++/* One writer (the device, under its lock) and one reader (this driver's thread): neither waits for the other. */
++static struct {
++	int16_t frames[2 * RING_FRAMES];
++	uint32_t head, tail;                    /* frames written and taken; they run on and wrap */
++	uint64_t written, sounded;              /* when something came, and when it was not silence; ms, 0: never */
++	uint32_t volume;                        /* a factor in Q30 */
++	bool flowing;
++	uint32_t gaps, skipped, lost;
++} queue = { .volume = GUARD_ONE };
++
++static struct {
++	bool on;                                /* the stream is ours */
++	bool ready;                             /* the way is open: nothing is announced any more */
++	bool open;                              /* the amplifiers are on: what the ring has goes out */
++	bool waking;                            /* they are on the way: what the ring has is kept for them */
++	uint64_t late;                          /* since when they play what was kept; 0: in time */
++	bool fault;                             /* an amplifier's: no more sound until the phone starts again */
++	bool refused;                           /* the codec took no samples: from its reset on once more */
++	uint32_t refusals;                      /* so many times; after PORT_REFUSALS it goes on without them */
++	uint32_t starts, unclean;
++	uint64_t looked, told;
++} music;
++
++/* Stage 10C.35: with the screen off the stream is closed and the codec without clock, to see what they cost. */
++static uint32_t music_rest_wanted;
++static bool music_rests;
++
++void
++poplar_audio_rest(bool rest)
++{
++	__atomic_store_n(&music_rest_wanted, rest, __ATOMIC_RELAXED);
++}
++
++/*
++ * In place of the speaker protection that Android has in the DSP; after HakiOS's drivers/board/guard.c.
++ * Full scale here is about 1 dB below Android's (GAIN_LAST), so the limits below are that much stricter than HakiOS's.
++ */
++static struct {
++	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
++	uint64_t average[3][2];                 /* of the samples' squares, in 1/65536 */
++	uint64_t gain;                          /* at the end of the last period, Q30, the volume in it */
++	uint64_t envelope;                      /* 1/65536 of a sample */
++	uint32_t peak_in, peak_out, limited, held;
++	uint64_t least;
++} guard;
++
++static void
++queue_put(const int16_t *frames, uint32_t count)
++{
++	uint32_t head = queue.head, room = RING_FRAMES - (head - __atomic_load_n(&queue.tail, __ATOMIC_ACQUIRE));
++	uint32_t taken = MIN(count, room);
++	uint64_t now = now_ms();
++	bool sound = false;
++
++	for (uint32_t i = 0; i < 2 * taken; i++) {
++		queue.frames[(2 * head + i) % (2 * RING_FRAMES)] = frames[i];
++		sound |= frames[i] > MUSIC_SILENT || frames[i] < -MUSIC_SILENT;
++	}
++	queue.lost += count - taken;
++	__atomic_store_n(&queue.head, head + taken, __ATOMIC_RELEASE);
++	__atomic_store_n(&queue.written, now, __ATOMIC_RELAXED);
++	if (sound) {
++		__atomic_store_n(&queue.sounded, now, __ATOMIC_RELAXED);
++	}
++}
++
++static bool
++queue_silent(uint32_t tail, uint32_t count)
++{
++	for (uint32_t i = 0; i < 2 * count; i++) {
++		int16_t s = queue.frames[(2 * tail + i) % (2 * RING_FRAMES)];
++		if (s > MUSIC_SILENT || s < -MUSIC_SILENT) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/*
++ * `count' frames; silence for what is not there. Sound that waited for the amplifiers (Stage 10C.30; it was dropped
++ * before, and a short one with it) is late by as long: silence is left out until it no longer is.
++ */
++static void
++queue_take(int16_t *frames, uint32_t count, bool late)
++{
++	uint32_t tail = queue.tail, there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - tail;
++	bool writes = now_ms() - __atomic_load_n(&queue.written, __ATOMIC_RELAXED) <= 100;
++
++	while (late && there >= RING_START + 2 * count && queue_silent(tail, count)) {
++		tail += count;
++		there -= count;
++	}
++	if (there > RING_MOST && !late) {
++		queue.skipped += there - RING_START;
++		tail += there - RING_START;
++		there = RING_START;
++	}
++	if (there >= RING_START || (there != 0 && !writes)) {
++		queue.flowing = true;
++	}
++	uint32_t taken = queue.flowing ? MIN(there, count) : 0;
++	for (uint32_t i = 0; i < 2 * taken; i++) {
++		frames[i] = queue.frames[(2 * tail + i) % (2 * RING_FRAMES)];
++	}
++	bzero(frames + 2 * taken, 4 * (count - taken));
++	if (taken < count) {
++		queue.gaps += queue.flowing && writes;
++		queue.flowing = false;
++	}
++	__atomic_store_n(&queue.tail, tail + taken, __ATOMIC_RELEASE);
++}
++
++/* `below': eighths of a dB under the loudest */
++static void
++queue_volume(uint32_t below, bool muted)
++{
++	uint64_t factor = muted ? 0 : GUARD_ONE;
++
++	for (uint32_t i = 0; i < MIN(below, GUARD_LOUDEST) && factor != 0; i++) {
++		factor = factor * 1058400094u >> 30;    /* 10^(-1/160) */
++	}
++	__atomic_store_n(&queue.volume, (uint32_t)factor, __ATOMIC_RELAXED);
++}
++
++static uint64_t
++square_root(uint64_t value)
++{
++	uint64_t root = 0;
++
++	for (uint64_t bit = 1ull << 62; bit != 0; bit >>= 2) {
++		if (value >= root + bit) {
++			value -= root + bit;
++			root = (root >> 1) + bit;
++		} else {
++			root >>= 1;
++		}
++	}
++	return root;
++}
++
++/*
++ * One period, in place. A high-pass at 200 Hz: below that a small speaker only moves and heats. Then the power,
++ * averaged over 0.2, 3 and 60 s, held to 3, 6 and 9 dB under a full-scale sine's. Then no sample over GUARD_PEAK.
++ */
++static void
++guard_run(int16_t *frame, bool fade)
++{
++	static const uint32_t over[3] = { 9600 / PERIOD_FRAMES, 144000 / PERIOD_FRAMES, 2880000 / PERIOD_FRAMES };
++	static int32_t work[2 * PERIOD_FRAMES];
++	uint64_t sum[2] = { 0 }, volume = __atomic_load_n(&queue.volume, __ATOMIC_RELAXED), hold = GUARD_ONE, start = guard.gain;
++
++	for (uint32_t i = 0; i < 2 * PERIOD_FRAMES; i++) {
++		uint32_t c = i & 1;
++		int64_t x = (int64_t)frame[i] * 256;
++		int64_t y = (1054047540 * x - 2108095079 * guard.x1[c] + 1054047540 * guard.x2[c] + 2107733822 * guard.y1[c] -
++		    1034714513 * guard.y2[c]) >> 30;
++		guard.x2[c] = guard.x1[c];
++		guard.x1[c] = x;
++		guard.y2[c] = guard.y1[c];
++		guard.y1[c] = y;
++		work[i] = (int32_t)((y + 128) >> 8);
++		sum[c] += (uint64_t)((int64_t)work[i] * work[i]);
++		guard.peak_in = MAX(guard.peak_in, (uint32_t)(frame[i] < 0 ? -frame[i] : frame[i]));
++	}
++	for (uint32_t c = 0; c < 2; c++) {
++		/* as the volume leaves it; at most 4 * 2^30, since the filter may overshoot */
++		uint64_t power = ((sum[c] / PERIOD_FRAMES) * (volume * volume >> 30) >> 30) << 16;
++		for (uint32_t k = 0; k < 3; k++) {
++			uint64_t limit = 1ull << (28 - k + 16);
++			guard.average[k][c] += (uint64_t)(((int64_t)power - (int64_t)guard.average[k][c]) / (int64_t)over[k]);
++			if (guard.average[k][c] > limit) {
++				hold = MIN(hold, square_root(((limit << 18) / (guard.average[k][c] >> 12)) << 30));
++			}
++		}
++	}
++	uint64_t gain = fade ? 0 : volume * hold >> 30;
++	guard.held += hold < GUARD_ONE;
++	guard.least = MIN(guard.least, hold);
++	for (uint32_t f = 0; f < PERIOD_FRAMES; f++) {
++		/* the gain moves over the period, so a change makes no click */
++		int64_t now = (int64_t)start + ((int64_t)gain - (int64_t)start) * (f + 1) / (int64_t)PERIOD_FRAMES;
++		int64_t y[2] = { work[2 * f] * now >> 30, work[2 * f + 1] * now >> 30 };
++		uint64_t level = (uint64_t)MAX(y[0] < 0 ? -y[0] : y[0], y[1] < 0 ? -y[1] : y[1]), peak = 65536;
++
++		guard.envelope -= guard.envelope >> 11;         /* it lets go in 43 ms */
++		guard.envelope = MAX(guard.envelope, level << 16);
++		if (guard.envelope > (uint64_t)GUARD_PEAK << 16) {
++			peak = ((uint64_t)GUARD_PEAK << 32) / guard.envelope;
++			guard.limited++;
++		}
++		for (uint32_t c = 0; c < 2; c++) {
++			int64_t out = y[c] * (int64_t)peak / 65536;
++			out = MIN(MAX(out, -(int64_t)GUARD_PEAK), (int64_t)GUARD_PEAK);
++			frame[2 * f + c] = (int16_t)out;
++			guard.peak_out = MAX(guard.peak_out, (uint32_t)(out < 0 ? -out : out));
++		}
++	}
++	guard.gain = gain;
++}
++
++/* A period for the DSP. With the amplifiers off it is silence, and what iOS wrote is dropped. */
++static void
++music_fill(uint32_t p)
++{
++	int16_t *frame = (int16_t *)(void *)(samples + 4096 * p);
++	bool fade = false;
++
++	if (music.late != 0) {
++		uint32_t there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - queue.tail;
++		bool over = now_ms() - music.late >= MUSIC_LATE_MS;
++
++		/* a sound without a pause: down to nothing in this period, and up again where it should be */
++		fade = over && there > RING_MOST;
++		if (over || there <= RING_START + 2 * PERIOD_FRAMES) {
++			music.late = 0;
++		}
++	}
++	if (music.waking) {
++		bzero(frame, PERIOD_BYTES);
++	} else {
++		queue_take(frame, PERIOD_FRAMES, music.late != 0 || fade);
++	}
++	if (!music.open) {
++		bzero(frame, PERIOD_BYTES);
++	}
++	guard_run(frame, fade);
++	if (!music.open) {
++		bzero(frame, PERIOD_BYTES);     /* (the filter rings on for a moment) */
++	}
++	(void)to_memory(frame, PERIOD_BYTES);
++}
++
++/* ---- step 4 again ---- */
++
++/* Called wherever this step waits, so that the stream does not run dry; false: the amplifiers' time is over. */
++static bool
++tone_feed(void)
++{
++	for (uint32_t p = 0; p < PERIODS && tone.on; p++) {
++		if (music.on && tone.sent - stream.done >= MUSIC_QUEUED) {
++			break;
++		}
++		if (stream.returned & 1u << p) {
++			stream.returned &= ~(1u << p);
++			if (music.on) {
++				music_fill(p);
++			} else {
++				tone_fill(p);
++			}
++			tone.on = write_period(p, tone.handle);
++			tone.sent += tone.on;
++		}
++	}
++	return !amps_powered || music.on || now_ms() - amps.on_at <= AMPS_MS;
++}
++
++/* Waits with the stream running; false: something is wrong, stop. */
++static bool
++tone_rest(uint32_t ms)
++{
++	uint64_t began = now_ms();
++
++	do {
++		if (!tone_feed() || !tone.on || stream.refused != 0 || !dsp_alive()) {
++			return false;
++		}
++		listen();
++		sleep_ms(1);
++	} while (now_ms() - began < ms);
++	return true;
++}
++
++/* announce(), with the stream going on: the line has to get out before the phone may reset. */
++static bool
++tone_announce(const char *what)
++{
++	if (music.ready) {
++		return tone_feed();
++	}
++	printf("SWEET ADSP: next: %s\n", what);
++	return tone_rest(walked ? 20 : 2200);
++}
++
++/* ... the codec ... */
++
++static bool
++bus_put(uint8_t device, uint32_t reg, const void *data, uint32_t size)
++{
++	uint32_t what = (CODEC_REGISTERS + reg) << 4 | 1u << 3 | (size - 1);
++	uint8_t more[2 + 4] = { (uint8_t)what, (uint8_t)(what >> 8) };
++
++	if (size > 4 || (bus.master && !bus_greet())) {
++		return false;
++	}
++	memcpy(more + 2, data, size);
++	return bus_say(0, M_CHANGE_VALUE, device, more, 2 + size);
++}
++
++/* Its registers are 256 at a time; register 0 of each page chooses the page. */
++static bool
++codec_page(uint32_t reg)
++{
++	uint8_t page = (uint8_t)(reg >> 8);
++
++	if (sound.page != page) {
++		sound.page = ~0u;
++		if (!bus_put(sound.codec, 0, &page, 1)) {
++			return false;
++		}
++		sound.page = page;
++	}
++	return true;
++}
++
++static bool
++codec_put(uint32_t reg, const void *data, uint32_t size)
++{
++	return codec_page(reg) && bus_put(sound.codec, reg & 0xff, data, size);
++}
++
++static bool
++codec_get(uint32_t reg, void *data, uint32_t size)
++{
++	return codec_page(reg) && bus_get(sound.codec, reg & 0xff, data, size);
++}
++
++static bool
++codec_set(uint32_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t now = 0;
++
++	if (mask != 0xff && !codec_get(reg, &now, 1)) {
++		return false;
++	}
++	now = (uint8_t)((now & ~mask) | value);
++	return codec_put(reg, &now, 1);
++}
++
++static bool
++codec_settings(const struct setting *s, unsigned count)
++{
++	for (unsigned i = 0; i < count; i++) {
++		if (!codec_set(s[i].reg, s[i].mask, s[i].value)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* An order to the bus's master, who answers whether it did it. more[at] is the token's place. */
++static bool
++bus_order(const char *what, uint32_t message, uint8_t *more, uint32_t more_size, uint32_t at)
++{
++	bool good = !bus.master || bus_greet();
++
++	if (good) {
++		more[at] = ++bus.token;
++		bus.answered = false;
++		bus.wanted = M_ACK;
++		good = bus_say(TO_USER, message, BUS_MASTER, more, more_size) && bus_wait(&bus.answered, 1000) &&
++		    bus.answer_size >= 5 && (bus.answer[4] & M_ACCEPTED);
++		bus.wanted = 0;
++	}
++	printf("SWEET ADSP: %s: %s\n", what, good ? "done" : bus.answered ? "REFUSED" : "NO ANSWER");
++	return good;
++}
++
++static bool
++bus_reconfigure(void)
++{
++	uint8_t now[2] = { 0, sound.codec };
++
++	return bus_order("the bus, arranged anew", M_RECONFIGURE, now, sizeof(now), 0);
++}
++
++/* 9.6 MHz by the RPM, let out by a pin of the PM8998. */
++static bool
++codec_clock(bool on)
++{
++	bool good;
++
++	if (on) {
++		sound.clock = true;                     /* also if only half of it works */
++		good = poplar_rpm_clka(DIV_CLK1, 1) && sweet_spmi_codec_clock(true) == 0;
++	} else {
++		good = sweet_spmi_codec_clock(false) == 0;
++		good &= poplar_rpm_clka(DIV_CLK1, 0);
++		sound.clock = false;
++	}
++	printf("SWEET ADSP: the codec's 9.6 MHz, %s: %s\n", on ? "on" : "off", good ? "done" : "FAILED");
++	return good;
++}
++
++/* wcd9335_bringup() and what tasha_codec_probe() does for the speakers' part of a v2.0 */
++static bool
++codec_start(void)
++{
++	static const struct setting power[] = {
++		{ 0x0009, 0xff, 0x01 }, { 0x0655, 0xff, 0x00 }, { 0x0648, 0xff, 0x6f }, { 0x0629, 0xff, 0x65 },
++		{ 0x0011, 0xff, 0x05 }, { 0x0011, 0xff, 0x07 }, { 0x0011, 0xff, 0x03 }, { 0x0009, 0xff, 0x03 },
++		{ 0x0002, 0x03, 0x00 }, { 0x0003, 0x03, 0x01 }, { 0x0003, 0x04, 0x04 },         /* 9.6 MHz */
++		{ C_REGULATOR, 0xff, 0x6e },
++	}, bias[] = {
++		{ C_BIAS, 0x80, 0x80 }, { C_BIAS, 0x40, 0x40 },
++	}, clocks[] = {
++		{ C_BIAS, 0x40, 0x00 }, { C_BIAS, 0x20, 0x00 },
++		{ C_CLOCK_TOP, 0x80, 0x80 }, { C_CLOCK_TOP, 0x08, 0x00 }, { C_CLOCK_TOP, 0x04, 0x04 },
++		{ 0x0d42, 0x01, 0x01 }, { 0x0d41, 0x01, 0x01 },
++		{ 0x0025, 0x01, 0x01 },                 /* the fuses are read with that clock */
++	}, rest[] = {
++		{ 0x0603, 0x80, 0x80 }, { 0x0606, 0x02, 0x02 }, { 0x0606, 0x04, 0x04 },         /* its own regulator */
++		{ 0x0c1a, 0x7c, 0x58 }, { 0x0c22, 0x7c, 0x58 }, { 0x0c1b, 0x3f, 0x12 }, { 0x0c23, 0x3f, 0x12 },
++		{ 0x0c1c, 0x1c, 0x08 }, { 0x0c24, 0x1c, 0x08 }, { 0x0bcf, 0x08, 0x08 }, { 0x0be3, 0x08, 0x08 },
++		{ 0x0bce, 0x01, 0x01 }, { 0x0be2, 0x01, 0x01 }, { 0x0bd3, 0x01, 0x01 }, { 0x0be7, 0x01, 0x01 },
++		{ 0x0d82, 0x03, 0x03 }, { 0x06c8, 0xf0, 0x10 }, { 0x06b1, 0x20, 0x20 },
++	};
++	uint8_t id[4] = { 0 }, fuses = 0;
++
++	if (!codec_get(0x0021, id, 4) || id[0] != 1 || id[2] != 7 || id[3] != 1) {
++		printf("SWEET ADSP: the codec is not the WCD9335 v2.0 this is written for (%#x %#x %#x)\n", id[0], id[2], id[3]);
++		return false;
++	}
++	announce("the codec's power and clock");
++	sound.awake = true;
++	if (!codec_settings(power, sizeof(power) / sizeof(power[0])) || !codec_clock(true) ||
++	    !codec_settings(bias, sizeof(bias) / sizeof(bias[0]))) {
++		return false;
++	}
++	sleep_ms(1);
++	if (!codec_settings(clocks, sizeof(clocks) / sizeof(clocks[0]))) {
++		return false;
++	}
++	sleep_ms(5);
++	bool runs = codec_get(0x0039, &fuses, 1) && (fuses & 1);
++	printf("SWEET ADSP: [SPK4] the codec %s (%#x)\n", runs ? "RUNS on its clock" : "HAS NO CLOCK", fuses);
++	return runs && codec_settings(rest, sizeof(rest) / sizeof(rest[0]));
++}
++
++static void
++codec_stop(void)
++{
++	static const struct setting off[] = {
++		{ C_SWR_CLOCK, 0x01, 0x00 }, { C_SWR_DELAY, 0x10, 0x10 }, { C_CLOCK_TOP, 0x04, 0x00 }, { C_CLOCK_TOP, 0x80, 0x00 },
++		{ C_BIAS, 0x80, 0x00 },
++	};
++
++	if (sound.awake && !codec_settings(off, sizeof(off) / sizeof(off[0]))) {
++		printf("SWEET ADSP: the codec does not take its orders any more: its reset has to do\n");
++	}
++	if (sound.clock) {
++		(void)codec_clock(false);
++	}
++	if (sound.awake && dsp_alive()) {
++		(void)codec_set(C_REGULATOR, 0xff, 0x02);
++	}
++	sound.awake = false;
++}
++
++/* ... the amplifiers, on the codec's SoundWire ... */
++
++static void
++amps_pins(bool high)
++{
++	for (uint32_t n = 0; n < 2 && amps.held; n++) {
++		uint32_t level = rd32(bus.pins, AMP_PIN(n) + 4);
++		wr32(bus.pins, AMP_PIN(n) + 4, high ? level | 2u : level & ~2u);
++	}
++	if (!high && amps_powered) {
++		amps.on_ms = (uint32_t)(now_ms() - amps.on_at);
++		amps_powered = false;
++	}
++	amps.high = high && amps.held;
++}
++
++/* From here on the pins are low by our own hand, not only by a pull. */
++static bool
++amps_hold(void)
++{
++	for (uint32_t n = 0; n < 2; n++) {
++		amps.old_config[n] = rd32(bus.pins, AMP_PIN(n));
++		amps.old_level[n] = rd32(bus.pins, AMP_PIN(n) + 4);
++	}
++	printf("SWEET ADSP: the amplifiers' pins: %#x %#x, %#x %#x\n", amps.old_config[0], amps.old_level[0], amps.old_config[1],
++	    amps.old_level[1]);
++	amps.held = true;
++	amps_pins(false);
++	for (uint32_t n = 0; n < 2; n++) {
++		wr32(bus.pins, AMP_PIN(n), (amps.old_config[n] & ~0x3ffu) | 1u << 9 | 7u << 6);         /* an output, 16 mA */
++	}
++	sleep_ms(1);
++	return !(rd32(bus.pins, AMP_PIN(0) + 4) & 1) && !(rd32(bus.pins, AMP_PIN(1) + 4) & 1);
++}
++
++static void
++amps_release(void)
++{
++	amps_pins(false);
++	for (uint32_t n = 0; n < 2 && amps.held; n++) {
++		if ((amps.old_config[n] & 1u << 9) && (amps.old_level[n] & 2)) {
++			printf("SWEET ADSP: amplifier %u's pin was high before: it stays low\n", n);
++			continue;
++		}
++		wr32(bus.pins, AMP_PIN(n) + 4, amps.old_level[n]);
++		wr32(bus.pins, AMP_PIN(n), amps.old_config[n]);
++	}
++	amps.held = false;
++}
++
++static bool
++swr_put(uint32_t reg, uint32_t value)
++{
++	bool good = codec_put(C_SWR_WRITE_DATA, &value, 4) && codec_put(C_SWR_WRITE_AT, &reg, 4);
++
++	pause_us(100);
++	return good;
++}
++
++static bool
++swr_get(uint32_t reg, uint32_t *value)
++{
++	if (!codec_put(C_SWR_READ_AT, &reg, 4)) {
++		return false;
++	}
++	pause_us(100);
++	return codec_get(C_SWR_READ_DATA, value, 4);
++}
++
++static bool
++swr_clean(const char *when)
++{
++	uint32_t events = 0;
++
++	if (!swr_get(S_EVENTS, &events)) {
++		return false;
++	}
++	if (events & SWR_ERRORS) {
++		printf("SWEET ADSP: SoundWire, %s: ERRORS %#x\n", when, events);
++	}
++	return swr_put(S_EVENTS_CLEAR, events) && !(events & SWR_ERRORS);
++}
++
++static bool
++amp_put(uint32_t device, uint32_t reg, uint8_t value)
++{
++	amps.write_id = amps.write_id < 14 ? amps.write_id + 1 : 0;
++	return swr_put(S_WRITE, reg | (uint32_t)amps.write_id << 16 | device << 20 | (uint32_t)value << 24);
++}
++
++static bool
++amp_get(uint32_t device, uint32_t reg, uint8_t *value)
++{
++	uint32_t word = 0;
++
++	amps.read_id = amps.read_id < 14 ? amps.read_id + 1 : 0;
++	if (!swr_put(S_READ, reg | (uint32_t)amps.read_id << 16 | device << 20 | 1u << 24) || !swr_get(S_READ_FIFO, &word)) {
++		return false;
++	}
++	*value = (uint8_t)word;
++	return true;
++}
++
++static bool
++amp_set(uint32_t device, uint32_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t now = 0;
++
++	return (mask == 0xff || amp_get(device, reg, &now)) && amp_put(device, reg, (uint8_t)((now & ~mask) | value));
++}
++
++/* Which place the bus gave each amplifier: they answer to 0x1021170213 (left) and ...14 (right). */
++static bool
++amps_look(void)
++{
++	uint32_t attached = 0;
++
++	amps.device[0] = amps.device[1] = 0;
++	if (!swr_get(S_ATTACHED, &attached)) {
++		return false;
++	}
++	for (uint32_t i = 1; i <= 4; i++) {
++		uint32_t low = 0, high = 0;
++		if ((attached >> (2 * i) & 3) != 1) {
++			continue;
++		}
++		if (!swr_get(S_DEVICE(i), &low) || !swr_get(S_DEVICE(i) + 4, &high)) {
++			return false;
++		}
++		printf("SWEET ADSP: SoundWire device %u: %#x%08x\n", i, high, low);
++		if ((high & 0xffff) == 0x10 && (low == 0x21170213u || low == 0x21170214u)) {
++			amps.device[low - 0x21170213u] = (uint8_t)i;
++		}
++	}
++	return amps.device[0] != 0 && amps.device[1] != 0;
++}
++
++/* wsa881x_init(): settings only, no power stage */
++static bool
++amps_set_up(void)
++{
++	static const struct setting init[] = {
++		/* out of reset first: until then the analog registers (0x31xx) take nothing */
++		{ 0x300b, 0x07, 0x07 }, { 0x3005, 0x02, 0x02 }, { 0x3005, 0x01, 0x01 }, { 0x3009, 0x10, 0x10 },
++		{ A_GAIN, 0xff, AMP_GAIN(GAIN_FIRST) }, { A_ENABLE, 0xff, AMP_OFF },
++		{ A_OVERCURRENT, 0x02, 0x02 }, { A_MISC1, 0xc0, 0x80 }, { A_MISC1, 0x06, 0x06 }, { 0x3124, 0xff, 0x00 },
++		{ 0x3125, 0xf0, 0x40 }, { 0x3125, 0x0e, 0x0e }, { 0x3133, 0x03, 0x03 }, { 0x3137, 0xff, 0x14 },
++		{ 0x3135, 0x80, 0x80 }, { 0x3135, 0x03, 0x00 }, { 0x3131, 0x0c, 0x04 }, { 0x3131, 0x03, 0x00 },
++		{ 0x312e, 0xf0, 0x30 }, { 0x312b, 0x0f, 0x08 }, { A_OVERCURRENT, 0x30, 0x30 },
++		{ A_OVERCURRENT, 0x0c, 0x00 }, { 0x309c, 0x3f, 0x3a }, { 0x3142, 0xff, 0xb2 }, { 0x3143, 0xff, 0x05 },
++	};
++
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t device = amps.device[n];
++		uint8_t id[4] = { 0 }, fuse = 0, enable = 0xff;
++		for (uint32_t i = 0; i < 4; i++) {
++			if (!amp_get(device, 0x3000 + i, &id[i])) {
++				return false;
++			}
++		}
++		for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]); i++) {
++			if (!amp_set(device, init[i].reg, init[i].mask, init[i].value)) {
++				return false;
++			}
++		}
++		if (!amp_get(device, 0x3080, &fuse) || (fuse != 0 && !amp_put(device, 0x312d, 0x7f)) ||
++		    !amp_get(device, A_ENABLE, &enable)) {
++			return false;
++		}
++		bool takes = enable == AMP_OFF;
++		printf("SWEET ADSP: [SPK4] amplifier %u: device %u, chip %#x %#x %#x %#x, %s (%#x)\n", n, device, id[0], id[1], id[2], id[3],
++		    takes ? "TAKES ITS SETTINGS" : "DOES NOT TAKE ITS SETTINGS", enable);
++		for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]) && !takes; i++) {
++			uint8_t now = 0;
++			if (amp_get(device, init[i].reg, &now) && (now & init[i].mask) != init[i].value) {
++				printf("SWEET ADSP: [10C.14] amplifier %u: %#x is %#x, not %#x of %#x\n", n, init[i].reg, now, init[i].value,
++				    init[i].mask);
++			}
++		}
++		if (!takes) {
++			return false;
++		}
++	}
++	return swr_clean("with the amplifiers set up");
++}
++
++static bool
++amps_find(void)
++{
++	static const struct { uint32_t reg, value; } init[] = {
++		{ S_RESET, 1 }, { S_RESET, 1 },
++		{ S_FRAME(0), 1u << 16 }, { S_ENUMERATE, 1 }, { S_EVENTS_MASK, 0x1fffd }, { S_CONFIG, 0x1fu << 17 },
++		{ S_FIFO_CONFIG, 3 }, { S_ENABLE, 2 }, { S_ENABLE, 3 }, { S_EVENTS_CLEAR, 8 },
++	};
++	uint32_t version = 0, config = 0;
++	bool there = false;
++
++	announce("the codec's SoundWire, and the amplifiers awake but not playing");
++	if (!codec_set(C_SWR_DELAY, 0x10, 0x00) || !codec_set(C_SWR_CLOCK, 0x01, 0x01) || !swr_get(0, &version)) {
++		return false;
++	}
++	printf("SWEET ADSP: SoundWire version %#x\n", version);
++	if (version >> 24 != 1) {
++		printf("SWEET ADSP: ... which is not the SoundWire this is written for\n");
++		return false;
++	}
++	amps_pins(true);
++	sleep_ms(5);
++	amps.master = true;
++	for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]); i++) {
++		uint32_t value = init[i].value;
++		if (init[i].reg == S_CONFIG) {
++			if (!swr_get(S_CONFIG, &config)) {
++				return false;
++			}
++			value |= config & ~0x3e0000u;
++		}
++		if (!swr_put(init[i].reg, value)) {
++			return false;
++		}
++	}
++	for (unsigned tries = 0; tries < 20 && !there && dsp_alive(); tries++) {
++		sleep_ms(10);
++		there = amps_look();
++	}
++	printf("SWEET ADSP: [SPK4] SoundWire: the amplifiers are %s (left %u, right %u)\n", there ? "THERE" : "NOT THERE", amps.device[0],
++	    amps.device[1]);
++	(void)swr_clean("while they came");                             /* the bus's start may count as a clash */
++	return there && amps_set_up();
++}
++
++/* Both amplifiers' places in one bank: every 8th column, from the 1st and the 6th. */
++static bool
++swr_ports(uint32_t bank, bool on)
++{
++	static const uint8_t offset[2] = { 1, 6 };
++
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t device = amps.device[n], at = 0x10 * bank;
++		if (!swr_put(S_PORT(n, bank), (uint32_t)on << 24 | (uint32_t)offset[n] << 8 | 7) || !amp_put(device, 0x120 + at, on) ||
++		    (on && (!amp_put(device, 0x122 + at, 7) || !amp_put(device, 0x124 + at, offset[n])))) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* The bank not in use is prepared, all change over at once, then the other bank gets the same. */
++static bool
++swr_streaming(bool on)
++{
++	uint32_t status = 0, frame = 0, columns = on ? 7 : 0;
++
++	amps.streaming = true;
++	if (!swr_get(S_STATUS, &status)) {
++		return false;
++	}
++	uint32_t bank = ~status & 1;
++	if (!swr_ports(bank, on) || !swr_get(S_FRAME(bank), &frame) || !swr_put(S_FRAME(bank), (frame & ~0xff00ffu) | columns) ||
++	    !amp_put(SWR_ALL, 0xe0 + 0x10 * bank, 1) ||
++	    !swr_put(S_WRITE, (0x60 + 0x10 * bank) | 0xfu << 16 | SWR_ALL << 20 | columns << 24) || !tone_rest(12) ||
++	    !swr_get(S_STATUS, &status)) {
++		return false;
++	}
++	if ((status & 1) != bank) {
++		printf("SWEET ADSP: SoundWire DOES NOT CHANGE OVER to bank %u (%#x)\n", bank, status);
++		return false;
++	}
++	amps.streaming = on;
++	return swr_ports(!bank, on);
++}
++
++/* The amplifiers are on: up to the last step, 1 ms each, as wsa881x_ramp_pa_gain() has it. */
++static bool
++amps_louder(void)
++{
++	for (uint32_t step = GAIN_FIRST; step-- > GAIN_LAST;) {
++		if (!tone_rest(1) || !amp_put(amps.device[0], A_GAIN, AMP_GAIN(step)) || !amp_put(amps.device[1], A_GAIN, AMP_GAIN(step))) {
++			return false;
++		}
++	}
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t gain = 0;
++		if (!amp_get(amps.device[n], A_GAIN, &gain)) {
++			return false;
++		}
++		if ((gain & 0xf8) != (AMP_GAIN(GAIN_LAST) & 0xf8)) {
++			printf("SWEET ADSP: [10C.21] amplifier %u: THE GAIN DID NOT FOLLOW: %#x\n", n, gain);
++			return false;
++		}
++	}
++	return tone_rest(1);
++}
++
++/* The order of wsa881x_rdac_event() and wsa881x_spkr_pa_event(). */
++static bool
++amps_on(void)
++{
++	if (!tone_announce("the amplifiers, on at a gain of 9 dB, then 13.5")) {
++		return false;
++	}
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t device = amps.device[n];
++		uint8_t gain = 0;
++		if (!amp_put(device, A_DIGITAL_CLOCK, 1) || !amp_put(device, A_ANALOG_CLOCK, 1) || !amp_set(device, A_BANDGAP, 0x08, 0x08)) {
++			return false;
++		}
++		pause_us(400);
++		if (!amp_set(device, A_BANDGAP, 0x04, 0x04) || !amp_set(device, A_BOOST, 0x80, 0x80) || !tone_rest(2) ||
++		    !amp_set(device, A_DAC, 0x80, 0x80) || !amp_set(device, A_OVERCURRENT, 0xc0, 0x80) ||
++		    !amp_put(device, A_GAIN, AMP_GAIN(GAIN_FIRST)) || !amp_put(device, A_MISC1, 0x87) || !amp_get(device, A_GAIN, &gain)) {
++			return false;
++		}
++		if (!music.ready) {
++			printf("SWEET ADSP: amplifier %u: gain register %#x\n", n, gain);
++		}
++		if ((gain & 0xf8) != (AMP_GAIN(GAIN_FIRST) & 0xf8)) {
++			printf("SWEET ADSP: [SPK4] THE GAIN IS NOT OURS: the amplifiers stay off\n");
++			return false;
++		}
++	}
++	if (!swr_streaming(true) || !swr_clean("with sound on it")) {
++		return false;
++	}
++	amps.on_at = now_ms();
++	amps_powered = true;
++	for (uint32_t n = 0; n < 2; n++) {
++		if (!amp_put(amps.device[n], A_ENABLE, AMP_ON)) {
++			return false;
++		}
++	}
++	return amps_louder();
++}
++
++static bool
++amps_say_status(void)
++{
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t s[5] = { 0 };
++		if (!amp_get(amps.device[n], A_STATUS, &s[0]) || !amp_get(amps.device[n], A_STATUS + 1, &s[1]) ||
++		    !amp_get(amps.device[n], 0x3145, &s[2]) || !amp_get(amps.device[n], 0x3022, &s[3]) ||
++		    !amp_get(amps.device[n], A_ENABLE, &s[4])) {
++			return false;
++		}
++		printf("SWEET ADSP: [SPK4] amplifier %u: status %#x %#x %#x, events %#x, enable %#x\n", n, s[0], s[1], s[2], s[3], s[4]);
++	}
++	return true;
++}
++
++/* Register by register, against a click. */
++static bool
++amps_quiet(void)
++{
++	static const struct setting stop[] = {
++		{ A_ENABLE, 0xff, AMP_OFF }, { A_OVERCURRENT, 0xc0, 0xc0 }, { A_DAC, 0x80, 0x00 },
++	}, down[] = {
++		{ A_BOOST, 0x80, 0x00 }, { A_BANDGAP, 0x04, 0x00 }, { A_BANDGAP, 0x08, 0x00 }, { A_DIGITAL_CLOCK, 0xff, 0x00 },
++		{ A_ANALOG_CLOCK, 0xff, 0x00 },
++	};
++
++	bool orderly = true;
++
++	for (unsigned i = 0; i < 2 * sizeof(stop) / sizeof(stop[0]) && orderly; i++) {
++		const struct setting *s = &stop[i / 2];
++		orderly = amp_set(amps.device[i % 2], s->reg, s->mask, s->value);
++	}
++	orderly = orderly && swr_streaming(false);
++	for (unsigned i = 0; i < 2 * sizeof(down) / sizeof(down[0]) && orderly; i++) {
++		const struct setting *s = &down[i / 2];
++		orderly = amp_set(amps.device[i % 2], s->reg, s->mask, s->value);
++	}
++	return orderly;
++}
++
++/* orderly: as above; else, and if that fails, by the pins at once. */
++static void
++amps_off(bool orderly)
++{
++	if (!orderly) {
++		amps_pins(false);
++	}
++	orderly = orderly && amps_quiet();
++	amps_pins(false);
++	printf("SWEET ADSP: [SPK4] the amplifiers are OFF%s; they were on for %u ms\n", orderly ? "" : ", by their pins alone", amps.on_ms);
++}
++
++/* Off, but awake on the SoundWire: amps_on() is enough to have them again. */
++static bool
++amps_rest(void)
++{
++	if (!amps_quiet()) {
++		return false;
++	}
++	amps.on_ms = (uint32_t)(now_ms() - amps.on_at);
++	amps_powered = false;
++	return true;
++}
++
++static void
++swr_stop(void)
++{
++	uint32_t config = 0;
++
++	if (amps.master && dsp_alive() && swr_get(S_CONFIG, &config)) {
++		(void)(swr_put(S_CONFIG, config | 2) && swr_put(S_EVENTS_MASK, 0x1fdfd) && swr_put(S_ENABLE, 0));
++	}
++	amps.master = false;
++}
++
++/* ... and the way from the bus's channels through the codec to its SoundWire ... */
++
++/* A port's faults stay until they are cleared, so clear first and look later: then they are from now. */
++static bool
++ports_clear(void)
++{
++	const uint8_t both = 3;
++
++	return bus_put(sound.interface, 0x38, &both, 1);
++}
++
++static bool
++ports_say(const char *when)
++{
++	uint8_t p[3] = { 0 };
++
++	if (!bus_get(sound.interface, 0x34, &p[0], 1) || !bus_get(sound.interface, 0x60, &p[1], 1) ||
++	    !bus_get(sound.interface, 0x61, &p[2], 1)) {
++		return false;
++	}
++	printf("SWEET ADSP: [10C.18] the codec's ports, %s: %#x, faults %#x %#x\n", when, p[0], p[1], p[2]);
++	return true;
++}
++
++/*
++ * Two channels of the bus end at the codec's first two ports, each port with its own channel: with both,
++ * as Sony has it, the ports always overflowed and nothing was heard (Stages 10C.17 and 10C.20).
++ */
++static bool
++channels_open(void)
++{
++	/* the codec as client; 16 bits, 3 * 2^2 samples of each a superframe; steady; 48 kHz; token; the channels */
++	uint8_t define[7] = { sound.codec & 0x1f, 4 | 1u << 5, 2u << 4, 0x83, 0, FIRST_CHANNEL, FIRST_CHANNEL + 1 };
++
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t payload = (uint8_t)(1u << n), enable = 2u << 1 | 1, connect[4] = { sound.codec, (uint8_t)(FIRST_PORT + n), (uint8_t)(FIRST_CHANNEL + n), 0 };
++		if (!bus_put(sound.interface, 0x180 + 4 * n, &payload, 1) || !bus_put(sound.interface, 0x40 + n, &enable, 1)) {
++			return false;
++		}
++		sound.connected[n] = true;
++		if (!bus_order("a port of the codec, connected", M_CONNECT_SINK, connect, sizeof(connect), 3)) {
++			return false;
++		}
++	}
++	sound.defined = true;
++	return bus_order("two channels, opened", M_DEFINE_ACTIVATE, define, sizeof(define), 4) && bus_reconfigure();
++}
++
++static bool
++channels_close(void)
++{
++	bool good = true;
++
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t port[3] = { sound.codec, (uint8_t)(FIRST_PORT + n), 0 };
++		if (sound.connected[n]) {
++			good &= bus_order("a port of the codec, disconnected", M_DISCONNECT, port, sizeof(port), 2);
++			sound.connected[n] = false;
++		}
++	}
++	if (sound.defined) {
++		uint8_t remove[4] = { (uint8_t)(2u << 6 | (sound.codec & 0x1f)), 0, FIRST_CHANNEL, FIRST_CHANNEL + 1 };
++		good &= bus_order("the channels, removed", M_CHANNEL_CONTROL, remove, sizeof(remove), 1) && bus_reconfigure();
++		sound.defined = false;
++	}
++	return good;
++}
++
++/* The ports' faults from the next `ms' alone: bit 0 the left one's, bit 1 the right one's. */
++static bool
++ports_look(uint32_t ms, uint8_t *faults)
++{
++	return ports_clear() && tone_rest(ms) && bus_get(sound.interface, 0x34, faults, 1);
++}
++
++/* What decides whether the codec takes samples from its ports: resets, clocks, and where the ports lead. */
++static bool
++codec_say(void)
++{
++	static const uint16_t at[] = {
++		0x0002, 0x0003, 0x0009, 0x0011, 0x0039, 0x0051, 0x0054, 0x0055, C_BIAS, C_CLOCK_TOP, C_RX_SUPPLIES, 0x0bce, 0x0bd2, 0x0be6,
++		0x0d10, 0x0d12, 0x0d41, 0x0d42, C_SWR_CLOCK, 0x0d82,
++	};
++
++	for (uint32_t i = 0; i < sizeof(at) / sizeof(at[0]); i += 5) {
++		uint8_t v[5] = { 0 };
++		for (uint32_t k = 0; k < 5; k++) {
++			if (!codec_get(at[i + k], &v[k], 1) || !tone_feed()) {
++				return false;
++			}
++		}
++		printf("SWEET ADSP: [10C.17] the codec: %#x: %#x, %#x: %#x, %#x: %#x, %#x: %#x, %#x: %#x\n", at[i], v[0], at[i + 1], v[1],
++		    at[i + 2], v[2], at[i + 3], v[3], at[i + 4], v[4]);
++	}
++	return true;
++}
++
++/*
++ * A port that was flooded before the codec's paths ran stops for good, and opening it again works only
++ * sometimes, for each port by itself (Stage 10C.20: the top speaker was silent). So again until both take
++ * the samples, and in the last quarter of the tries until one does. The amplifiers are off meanwhile.
++ *
++ * Whether opening again can work at all is settled when the codec starts: within 2 tries, or never in 24
++ * (Stage 10C.25: two boots without sound, then one with). A start that was good only at the 2nd try
++ * had no faults and still no sound (Stage 10C.30, seen once). So what iOS plays gives up after 1, and the
++ * codec starts over from its reset (play_music()); only after PORT_REFUSALS of those is less enough.
++ */
++static bool
++ports_well(uint32_t most)
++{
++	const uint8_t shut = 0;
++	uint8_t faults = 0;
++	uint32_t tries = 0;
++	bool strict = music.on && music.refusals < PORT_REFUSALS;
++
++	if (strict) {
++		most = 1;
++	}
++	if (!ports_look(20, &faults)) {
++		return false;
++	}
++	while (faults != 0 && tries < most && (strict || !(faults != 3 && tries >= most - most / 4))) {
++		uint32_t rest = tries++ % 2 != 0 ? 10 : 100;
++		if (!channels_close() || !bus_put(sound.interface, 0x40, &shut, 1) || !bus_put(sound.interface, 0x41, &shut, 1) ||
++		    !ports_clear() || !tone_rest(rest) || !channels_open() || !tone_rest(20) || !ports_look(20, &faults) ||
++		    (faults == 0 && !ports_look(100, &faults))) {
++			return false;
++		}
++		printf("SWEET ADSP: [10C.21] the codec's ports, try %u, shut for %u ms: faults %#x\n", tries, rest, faults);
++	}
++	if (tries != 0 || !music.ready) {
++		printf("SWEET ADSP: [10C.21] the codec TAKES %s after %u tries\n", faults == 0 ? "BOTH CHANNELS" :
++		    faults == 1 ? "ONLY THE RIGHT CHANNEL" : faults == 2 ? "ONLY THE LEFT CHANNEL" : "NO CHANNEL", tries);
++	}
++	if (strict && faults != 0) {
++		music.refused = walked = true;
++		music.refusals++;
++		printf("SWEET ADSP: [10C.26] the codec starts over from its reset (%u of %u)\n", music.refusals, PORT_REFUSALS);
++		return false;
++	}
++	return true;
++}
++
++static bool
++path_open(void)
++{
++	static const struct setting supplies[] = {
++		{ 0x06d3, 0xc0, 0x00 }, { 0x06d6, 0xc0, 0x00 }, { 0x06c7, 0xff, 0x00 }, { C_RX_SUPPLIES, 0x01, 0x01 },
++	};
++
++	if (!tone_announce("the sound's channels on the bus, to the codec") || !channels_open()) {
++		return false;
++	}
++	sound.supplies = true;
++	if (!codec_settings(supplies, sizeof(supplies) / sizeof(supplies[0]))) {
++		return false;
++	}
++	for (uint32_t n = 0; n < 2; n++) {
++		const struct setting prepare[] = {
++			{ (uint16_t)C_INPUT(n), 0xff, (uint8_t)(5 + n) },               /* from port n, nothing mixed in */
++			{ (uint16_t)C_PATH(n), 0x10, 0x10 }, { (uint16_t)C_PATH(n), 0x0f, 0x04 }, { (uint16_t)C_PATH(n), 0x20, 0x20 },
++			{ (uint16_t)C_VOLUME(n), 0xff, VOLUME },
++		}, open[] = {
++			{ (uint16_t)C_BOOST_PATH(n), 0x10, 0x10 }, { (uint16_t)C_PATH_CONFIG1(n), 0x01, 0x01 }, { (uint16_t)C_PATH(n), 0x10, 0x00 },
++		};
++		uint8_t volume = 0;
++		sound.path[n] = true;
++		if (!codec_settings(prepare, sizeof(prepare) / sizeof(prepare[0])) || !codec_get(C_VOLUME(n), &volume, 1)) {
++			return false;
++		}
++		if (volume != VOLUME) {
++			printf("SWEET ADSP: [SPK4] THE VOLUME IS NOT OURS (%#x): the amplifiers stay off\n", volume);
++			return false;
++		}
++		if (!codec_settings(open, sizeof(open) / sizeof(open[0]))) {
++			return false;
++		}
++	}
++	return codec_say() && ports_well(16);
++}
++
++static void
++path_close(void)
++{
++	bool good = true;
++
++	for (uint32_t n = 0; n < 2; n++) {
++		const struct setting close[] = {
++			{ (uint16_t)C_PATH(n), 0x10, 0x10 }, { (uint16_t)C_PATH_CONFIG1(n), 0x01, 0x00 }, { (uint16_t)C_BOOST_PATH(n), 0x10, 0x00 },
++			{ (uint16_t)C_PATH(n), 0x20, 0x00 }, { (uint16_t)C_PATH(n), 0x40, 0x40 }, { (uint16_t)C_PATH(n), 0x40, 0x00 },
++			{ (uint16_t)C_INPUT(n), 0xff, 0x00 },
++		};
++		if (sound.path[n]) {
++			good &= codec_settings(close, sizeof(close) / sizeof(close[0]));
++			sound.path[n] = false;
++		}
++	}
++	if (sound.supplies) {
++		good &= codec_set(C_RX_SUPPLIES, 0x01, 0x00);
++		sound.supplies = false;
++	}
++	good &= channels_close();
++	if (!good) {
++		printf("SWEET ADSP: the way through the codec did not close in order\n");
++	}
++}
++
++static bool
++tone_say(uint32_t side)
++{
++	printf("SWEET ADSP: [SPK4] now: 1 kHz, %u ms, loudness %u of %u, %s speaker\n", TONE_PERIODS * 20, tone.level + 1, TONE_LEVELS,
++	    side == 0 ? "LEFT" : "RIGHT");
++	tone.side = side;
++	tone.period = 0;
++	tone.left = TONE_PERIODS;
++	return tone_rest(TONE_PERIODS * 20 + QUEUED_MS + 200) && tone.left == 0;
++}
++
++/* The way as the chips say it is while a tone plays; a port's fault: 1 too much came, 2 too little, 4 it is closed. */
++static bool
++path_say(void)
++{
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t c[5] = { 0 }, port[3] = { 0 }, a[4] = { 0 };
++		if (!codec_get(C_INPUT(n), &c[0], 1) || !codec_get(C_PATH(n), &c[1], 1) || !codec_get(C_PATH_CONFIG1(n), &c[2], 1) ||
++		    !codec_get(C_VOLUME(n), &c[3], 1) || !codec_get(C_BOOST_PATH(n), &c[4], 1) ||
++		    !bus_get(sound.interface, 0x40 + n, &port[0], 1) || !bus_get(sound.interface, 0x34, &port[1], 1) ||
++		    !bus_get(sound.interface, 0x60 + n, &port[2], 1) || !amp_get(amps.device[n], A_DAC, &a[0]) ||
++		    !amp_get(amps.device[n], A_BOOST, &a[1]) || !amp_get(amps.device[n], A_GAIN, &a[2]) ||
++		    !amp_get(amps.device[n], A_MISC1, &a[3])) {
++			return false;
++		}
++		printf("SWEET ADSP: [10C.15] way %u: codec input %#x path %#x %#x volume %#x boost %#x, port %#x faults %#x %#x, "
++		    "amplifier dac %#x boost %#x gain %#x misc %#x\n", n, c[0], c[1], c[2], c[3], c[4], port[0], port[1], port[2],
++		    a[0], a[1], a[2], a[3]);
++	}
++	return tone_feed();
++}
++
++/* The SoundWire's places as both ends have them, in both banks: they have to agree in the one in use. */
++static bool
++wires_say(void)
++{
++	uint32_t status = 0;
++
++	if (!swr_get(S_STATUS, &status)) {
++		return false;
++	}
++	for (uint32_t n = 0; n < 2; n++) {
++		uint32_t master[2] = { 0 };
++		uint8_t a[2][3] = { { 0 } }, port = 0;
++		for (uint32_t bank = 0; bank < 2; bank++) {
++			if (!swr_get(S_PORT(n, bank), &master[bank]) || !amp_get(amps.device[n], 0x120 + 0x10 * bank, &a[bank][0]) ||
++			    !amp_get(amps.device[n], 0x122 + 0x10 * bank, &a[bank][1]) ||
++			    !amp_get(amps.device[n], 0x124 + 0x10 * bank, &a[bank][2]) || !tone_feed()) {
++				return false;
++			}
++		}
++		if (!amp_get(amps.device[n], 0x100, &port)) {
++			return false;
++		}
++		printf("SWEET ADSP: [10C.16] wire %u: bank %u in use; master %#x %#x; amplifier %u/%u/%u %u/%u/%u, port %#x\n", n, status & 1,
++		    master[0], master[1], a[0][0], a[0][1], a[0][2], a[1][0], a[1][1], a[1][2], port);
++	}
++	return tone_feed();
++}
++
++/* What the stream carries: silence, the way opens, the amplifiers go on, the tones, and all of it back. */
++static bool
++tone_play(uint32_t handle)
++{
++	bzero(&stream, sizeof(stream));
++	stream.returned = (1u << PERIODS) - 1;
++	bzero(&tone, sizeof(tone));
++	tone.handle = handle;
++	tone.on = true;
++
++	bool good = tone_rest(300) && stream.done != 0;
++	printf("SWEET ADSP: the stream %s: %u periods back\n", good ? "runs" : "DOES NOT RUN", stream.done);
++	good = good && path_open() && tone_rest(50) && amps_on();
++	if (good) {
++		good = amps_say_status() && path_say() && wires_say();
++		for (tone.level = 0; tone.level < TONE_LEVELS && good; tone.level++) {
++			good = ports_clear() && tone_say(0) && tone_say(1) && ports_say("since this loudness began");
++		}
++		good = good && amps_say_status() && swr_clean("after the tones");
++	}
++	tone.left = 0;
++	amps_off(good);
++	path_close();
++	tone.on = false;
++	for (uint32_t ms = 0; ms < 1000 && stream.done < tone.sent && dsp_alive(); ms++) {
++		listen();
++		sleep_ms(1);
++	}
++	bzero(samples, sizeof(samples));
++	(void)to_memory(samples, SAMPLES_SIZE);
++	printf("SWEET ADSP: [SPK4] %u periods sent, %u back; %u refused, %u times dry\n", tone.sent, stream.done, stream.refused, stream.dry);
++	return good;
++}
++
++static bool
++tone_stream(uint32_t handle, bool *clean)
++{
++	return stream_to(SLIMBUS_0_RX, handle, tone_play, clean);
++}
++
++/* The codec and the amplifiers awake while the DSP carries sound to them, and all of it back. */
++static bool
++with_speakers(bool (*use)(uint32_t handle, bool *clean))
++{
++	bool good = false;
++
++	bzero(&sound, sizeof(sound));
++	bzero(&amps, sizeof(amps));
++	amps_powered = false;
++	sound.page = ~0u;
++	announce("the codec, out of reset, and the amplifiers' pins, low");
++	if (codec_wake() && amps_hold() && bus_open() && bus_find("the codec", 1, &sound.codec) &&
++	    bus_find("its interface", 0, &sound.interface) && codec_start() && amps_find()) {
++		good = samples_out(use);
++	}
++	amps_pins(false);
++	swr_stop();
++	codec_stop();
++	bus_close();
++	amps_release();
++	return good;
++}
++
++static void
++play_tone(void)
++{
++	printf("SWEET ADSP: [SPK4] start: a tone, left, then right, four times, each louder than the last\n");
++	bool good = with_speakers(tone_stream);
++	printf("SWEET ADSP: [SPK4] step 4 %s\n", good ? "PASSED if both tones were heard" : "FAILED");
++}
++
++static void
++music_say(const char *when)
++{
++	printf("SWEET ADSP: [SPK5] %s: peak in %u, out %u; held down in %u periods (to %u/1000), peaks limited in %u frames; "
++	    "%u gaps, %u frames skipped, %u lost; %u times dry\n", when, guard.peak_in, guard.peak_out, guard.held,
++	    (uint32_t)(guard.least * 1000 >> 30), guard.limited, queue.gaps, queue.skipped, queue.lost, stream.dry);
++	guard.peak_in = guard.peak_out = guard.held = guard.limited = 0;
++	guard.least = GUARD_ONE;
++	queue.gaps = queue.skipped = queue.lost = 0;
++	music.told = now_ms();
++}
++
++/* Asked every second: too much current or heat (events 2 and 3), or an amplifier that is not as we set it. */
++static bool
++music_well(void)
++{
++	uint32_t events = 0;
++
++	for (uint32_t n = 0; n < 2; n++) {
++		uint8_t event = 0, enable = 0;
++		for (uint32_t tries = 0; tries < 2; tries++) {
++			if (!amp_get(amps.device[n], 0x3022, &event) || !amp_get(amps.device[n], A_ENABLE, &enable)) {
++				return false;
++			}
++			if (!(event & 0x0c) && enable == AMP_ON) {
++				break;
++			}
++		}
++		if ((event & 0x0c) || enable != AMP_ON) {
++			amps_pins(false);
++			music.fault = true;
++			printf("SWEET ADSP: [SPK5] AMPLIFIER %u HAS A FAULT: events %#x, enable %#x: no more sound until the next start\n",
++			    n, event, enable);
++			return false;
++		}
++	}
++	if (!swr_get(S_EVENTS, &events) || !swr_put(S_EVENTS_CLEAR, events)) {
++		return false;
++	}
++	music.unclean = events & SWR_ERRORS ? music.unclean + 1 : 0;
++	if (music.unclean != 0) {
++		printf("SWEET ADSP: [SPK5] SoundWire: errors %#x, %u times in a row\n", events, music.unclean);
++	}
++	music.looked = now_ms();
++	return music.unclean < 3;
++}
++
++/* The stream never ends by itself; the amplifiers are only on while there is something to hear. */
++static bool
++music_play(uint32_t handle)
++{
++	bzero(&stream, sizeof(stream));
++	stream.returned = (1u << PERIODS) - 1;
++	bzero(&tone, sizeof(tone));
++	bzero(&guard, sizeof(guard));
++	guard.least = GUARD_ONE;
++	tone.handle = handle;
++	tone.on = music.on = true;
++
++	bool good = tone_rest(300) && stream.done != 0 && path_open();
++	music.ready = good;
++	printf("SWEET ADSP: [SPK5] step 5 %s\n", good ? "READY: what iOS plays goes to the speakers" : "FAILED");
++	while (good) {
++		uint64_t sounded = __atomic_load_n(&queue.sounded, __ATOMIC_RELAXED), now = now_ms();
++		bool wanted = sounded != 0 && now - MIN(sounded, now) < MUSIC_REST_MS && __atomic_load_n(&queue.volume, __ATOMIC_RELAXED) != 0;
++
++		if (wanted && !amps_powered) {
++			music.waking = true;
++			good = ports_well(8) && amps_on();
++			music.waking = false;
++			if (good) {
++				guard.gain = 0;
++				music.late = now_ms();
++				music.looked = music.told = now_ms();
++				music.open = true;
++				if (++music.starts <= 20 || music.starts % 50 == 0) {
++					printf("SWEET ADSP: [SPK5] sound: the amplifiers are on, for the %u. time, after %u ms\n", music.starts,
++					    (uint32_t)(now_ms() - now));
++				}
++			}
++		} else if (!wanted && amps_powered) {
++			music.open = false;
++			good = tone_rest(200) && amps_rest();
++			music_say("silence, the amplifiers are off");
++		} else if (amps_powered && now - music.looked >= 1000) {
++			good = music_well();
++			if (now - music.told >= 30000) {
++				music_say("playing");
++			}
++		}
++		good = good && tone_feed() && tone.on && stream.refused == 0 && dsp_alive();
++		if (good && !wanted && !amps_powered && __atomic_load_n(&music_rest_wanted, __ATOMIC_RELAXED)) {
++			music_rests = true;
++			break;
++		}
++		if (good) {
++			listen();
++			router_hello();
++			sleep_ms(amps_powered ? 3 : 10);
++		}
++	}
++	music.open = false;
++	amps_off(false);                        /* only a fault leads here: at once, by the pins */
++	music.ready = false;
++	path_close();
++	tone.on = music.on = false;
++	for (uint32_t ms = 0; ms < 1000 && stream.done < tone.sent && dsp_alive(); ms++) {
++		listen();
++		sleep_ms(1);
++	}
++	bzero(samples, sizeof(samples));
++	(void)to_memory(samples, SAMPLES_SIZE);
++	music_say("the sound has STOPPED");
++	printf("SWEET ADSP: [SPK5] %u periods sent, %u back; %u refused\n", tone.sent, stream.done, stream.refused);
++	return false;
++}
++
++static bool
++music_stream(uint32_t handle, bool *clean)
++{
++	return stream_to(SLIMBUS_0_RX, handle, music_play, clean);
++}
++
++static void
++play_music(void)
++{
++	/* what fails for another reason than an amplifier's fault is tried again, from the codec's reset on */
++	for (uint32_t tries = 1, failed = 0; failed < 3 && !music.fault && !gate.on && dsp_alive(); tries++) {
++		printf("SWEET ADSP: [SPK5] start %u: what iOS plays, to the speakers\n", tries);
++		music.refused = false;
++		(void)with_speakers(music_stream);
++		if (music_rests) {
++			printf("SWEET ADSP: [10C.35] the sound rests: the stream is closed, the codec off\n");
++			while (__atomic_load_n(&music_rest_wanted, __ATOMIC_RELAXED) && dsp_alive()) {
++				listen();
++				router_hello();
++				sleep_ms(20);
++			}
++			music_rests = false;
++			continue;
++		}
++		failed += !music.refused;
++		sleep_ms(music.refused ? 200 : 2000);
++	}
++	printf("SWEET ADSP: [SPK5] NO SOUND from now on\n");
++}
++
++#ifndef ADSP_TEST
++static LCK_GRP_DECLARE(audio_group, "poplar_audio");
++static LCK_MTX_DECLARE(audio_lock, &audio_group);
++
++static int
++audio_open(__unused dev_t device, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++/* The writer is the audio server's thread, which keeps the time itself: it is never made to wait. */
++static int
++audio_write(__unused dev_t device, struct uio *uio, __unused int flags)
++{
++	static int16_t part[2 * 1024];
++	int error = 0;
++
++	if (uio_resid(uio) % 4 != 0) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&audio_lock);
++	while (uio_resid(uio) > 0 && error == 0) {
++		uint32_t size = (uint32_t)MIN((uint64_t)uio_resid(uio), sizeof(part));
++		error = uiomove((caddr_t)part, (int)size, uio);
++		if (error == 0) {
++			queue_put(part, size / 4);
++		}
++	}
++	lck_mtx_unlock(&audio_lock);
++	return error;
++}
++
++static int
++audio_ioctl(__unused dev_t device, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
++{
++	static uint32_t last = ~0u, told;
++	uint32_t to[2];                         /* struct poplar_audio_volume: eighths of a dB below the loudest; muted */
++
++	if (command != _IOW('r', 1, uint32_t[2])) {
++		return ENOTTY;
++	}
++	memcpy(to, data, sizeof(to));
++	queue_volume(to[0], to[1] != 0);
++	if ((to[0] << 1 | (to[1] != 0)) != last && told++ < 64) {
++		printf("SWEET ADSP: [SPK5] volume: %u/8 dB below the loudest%s\n", to[0], to[1] != 0 ? ", muted" : "");
++	}
++	last = to[0] << 1 | (to[1] != 0);
++	return 0;
++}
++
++static const struct cdevsw audio_switch = {
++	.d_open = audio_open, .d_close = audio_open, .d_read = eno_rdwrt, .d_write = audio_write, .d_ioctl = audio_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select, .d_mmap = eno_mmap,
++	.d_strategy = eno_strat, .d_type = 0,
++};
++
++/* At boot, long before the DSP is up: the audio server opens it once, when it starts. */
++static void
++audio_device(void)
++{
++	int major = cdevsw_add(-1, &audio_switch);
++	bool there = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "poplar-audio") != NULL;
++
++	printf("SWEET ADSP: [SPK5] /dev/poplar-audio is %s\n", there ? "there" : "NOT there");
++}
++#endif
++
++/* ---- the steps ---- */
++
++static bool
++bring_up(void)
++{
++	adsp.lock = ml_io_map_unmappable(HWLOCK_PA, 0x1000, MAP_DEVICE);
++	adsp.ipc = ml_io_map_unmappable(IPC_PA, 0x1000, MAP_DEVICE);
++	if (adsp.lock == 0 || adsp.ipc == 0 || !find_partition()) {
++		printf("SWEET ADSP: no shared memory with the audio DSP\n");
++		return false;
++	}
++	uint32_t size = 0;
++	if (item_find(ITEM_SMP2P_THEIRS, &size) != 0) {
++		printf("SWEET ADSP: it has run since the phone was reset: left alone\n");
++		return false;
++	}
++	if (!check_image()) {
++		return false;
++	}
++	announce("our items in shared memory");
++	if (!make_items() || !start_dsp()) {
++		return false;
++	}
++	(void)glink_say(G_VERSION, 1, 1, NULL, 0);
++	uint64_t began = now_ms();
++	while (now_ms() - began < 10000 && !channels[APR].open && !glink_broken && !(adsp.state & DSP_FATAL)) {
++		listen();
++		router_hello();
++		sleep_ms(1);
++	}
++	printf("SWEET ADSP: [SPK1] GLINK %s, IPCRTR %s, apr_audio_svc %s after %llu ms (marks %u %u %u %u)\n",
++	    glink_agreed ? "agreed" : "NOT agreed", channels[IPCRTR].open ? "open" : "closed", channels[APR].open ? "OPEN" : "CLOSED",
++	    now_ms() - began, part_rd(adsp.marks), part_rd(adsp.marks + 4), part_rd(adsp.marks + 8), part_rd(adsp.marks + 12));
++	return channels[APR].open && ask_services();
++}
++
++#ifndef ADSP_TEST
++static void
++adsp_thread(void *parameter, __unused wait_result_t result)
++{
++	uint32_t wait = 40, wanted = (uint32_t)(uintptr_t)parameter;
++
++	(void)PE_parse_boot_argn("adsp_delay", &wait, sizeof(wait));
++	sleep_ms(MIN(wait, 600) * 1000);
++	printf("SWEET ADSP: [SPK1] start\n");
++	bool good = bring_up();
++	printf("SWEET ADSP: [SPK1] step 1 %s\n", good ? "PASSED" : "FAILED");
++	if (good && wanted == 2) {
++		send_silence();
++	} else if (good && wanted == 3) {
++		find_codec();
++	} else if (good && wanted == 4) {
++		play_tone();
++	} else if (good && wanted == 5) {
++		play_music();
++	}
++	while (adsp.started && !(adsp.state & DSP_FATAL)) {
++		listen();
++		router_hello();
++		sleep_ms(20);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++sweet_poplar_adsp_init(void)
++{
++	uint32_t wanted = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("adsp", &wanted, sizeof(wanted)) || wanted < 1 || wanted > 5) {
++		return;
++	}
++	if (wanted == 5) {
++		audio_device();
++	}
++	if (kernel_thread_start(adsp_thread, (void *)(uintptr_t)wanted, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "poplar-adsp");
++		thread_deallocate(thread);
++	}
++}
++#endif

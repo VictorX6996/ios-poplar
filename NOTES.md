@@ -65,17 +65,17 @@ All hardware addresses, IRQs, clocks, and memory carve-outs below were extracted
 - **32 MiB L2 Block Offset for Early Framebuffer (`0x9d400000`)**:
   - XNU's early bootstrap console maps a single 32 MiB L2 block (`ARM_TT_L2_SIZE = 0x02000000`).
   - `0x9d400000 & ~0x01ffffff = 0x9c000000`, so `cont_splash_mem` sits at offset **`+0x01400000` (20 MiB)** inside the `0x9c000000..0x9e000000` 32 MiB block.
-  - [`0084-poplar-early-fb-watchdog-keys-scale.patch`](file:///d:/ios-port/xnu/patches/0084-poplar-early-fb-watchdog-keys-scale.patch) sets `SWEET_EARLY_FB_PA = 0x9d400000` and `SWEET_EARLY_FB_BLOCK_PA = 0x9c000000`, and relocates `early_fb` to `SWEET_EARLY_FB_VA + 0x01400000` when `TTBR0` is torn down in `arm_vm_init()`.
+  - [`0084-poplar-board.patch`](file:///d:/ios-port/xnu/patches/0084-poplar-board.patch) sets `SWEET_EARLY_FB_PA = 0x9d400000` and `SWEET_EARLY_FB_BLOCK_PA = 0x9c000000`, and relocates `early_fb` to `SWEET_EARLY_FB_VA + 0x01400000` when `TTBR0` is torn down in `arm_vm_init()`.
 - **Full-Screen Scaling (`1125x2436 -> 1080x1920`)**:
   - iPhone X (`D22AP`) userland expects a `1125x2436` (`375x812 @3x`) screen; reporting `1080x1920` directly causes UIKit to assert (`"No status bar visual provider for screen"`).
   - Center-cropping `1125x2436` onto `1080x1920` would clip 258 pixels off both top and bottom.
-  - [`0084-poplar-early-fb-watchdog-keys-scale.patch`](file:///d:/ios-port/xnu/patches/0084-poplar-early-fb-watchdog-keys-scale.patch) adds nearest-neighbor scaling in `AppleCLCD::present()` (enabled by default on `fHeight <= 1920`, configurable via `sweetfb_scale=0`) and matches the normalized touch coordinates in `SweetHID.cpp`.
+  - [`0089-poplar-display.patch`](file:///d:/ios-port/xnu/patches/0089-poplar-display.patch) adds nearest-neighbor scaling in `AppleCLCD::present()` (enabled by default on `fHeight <= 1920`, configurable via `sweetfb_scale=0`) and matches the normalized touch coordinates in `SweetHID.cpp`.
 
 ---
 
 ## 4. Touchscreen (Step 7 — Complete / Verified on Hardware)
 
-Implemented in [`0085-poplar-touch-synaptics-rmi4-qup.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-synaptics-rmi4-qup.patch) (`bsd/dev/sweet_poplar_touch.c`, generated via [`tools/update_0085.py`](file:///d:/ios-port/tools/update_0085.py)):
+Implemented in [`0085-poplar-touch-keys.patch`](file:///d:/ios-port/xnu/patches/0085-poplar-touch-keys.patch) (`bsd/dev/sweet_poplar_touch.c`; `tools/update_0085.py` and `tools/gen_0086.py` wrote patches that were merged on 2026-12-26 and are not used any more):
 - **Controller & PDT (`0x2c`)**: Synaptics ClearPad `S332U` (`F34 @0xe9`, `F01 @0xe3`, `F12 @0xdd`, `1080x1920`, `10` fingers, `8` bytes/object).
 - **Rails & Clocks**:
   - `PM8998 L28` (`3.0 V` AVDD) + `L14` (`1.8 V`) voted over RPM GLINK (`0x00778000`, doorbell `0x17911008`).
@@ -95,7 +95,7 @@ Implemented in [`0085-poplar-touch-synaptics-rmi4-qup.patch`](file:///d:/ios-por
 
 ## 5. Step 8 — Wi-Fi, USB, Battery/USB-PD & CPU Frequency (Complete / Verified on Hardware)
 
-- **Wi-Fi (`0086-poplar-wifi-probe.patch` + `0087-stage-ath10k.sh`, WCN3990 / `en0`)**:
+- **Wi-Fi (`0087-poplar-wifi.patch` + `0087-stage-ath10k.sh`, WCN3990 / `en0`)**:
   - Boots MPSS (`modem` FAT16 + `TA`/`modemst1`/`modemst2` RMTFS + `MEMSHARE`/`MSA`), loads `bdwlan.bin` from `vendor` ext4 (`fem5g=1/1/1`), brings up WCN3990 over QRTR (`wlan_qrtr_resume_endpoint` defaults to `0` control-port `RESUME_TX`), and attaches `ath10k` SNOC (`en0`) to `HakiosWLANController` (`poplar_apple80211.c`, 2.4/5 GHz, auto-join on boot with **0 Wi-Fi boot-args**).
   - Optional boot-args: `wifi_verbose=1` (verbose probe/driver log), `wifiprobe=0` (disable Wi-Fi bring-up).
 - **USB CDC-NCM & Live Console (`0088-poplar-usb-dwc3.patch`, `bsd/dev/sweet_usb.c`, `ue0`)**:

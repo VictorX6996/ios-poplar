@@ -79,7 +79,7 @@ Sony bootloader (unlocked)
 | Path | What |
 | --- | --- |
 | `shim/` | Bare-metal boot shim: screen, log, Gold hand-off, GIC setup, payload loader |
-| `xnu/patches/` | XNU patch series, applied in order by CI: sweet's `0001`–`0079`, topaz's `0080`–`0083`, poplar's `0084` and up |
+| `xnu/patches/` | XNU patch series, applied in order by CI: sweet's `0001`–`0079`, topaz's `0080`–`0083`, poplar's `0084`–`0094`, one for each area |
 | `userland/gpu/` | OpenGL ES layer for CoreAnimation, Metal driver, injected fixes, GPU tests |
 | `userland/mesa/` | Mesa patches, the libdrm stand-in and the AIR (Metal shader) compiler |
 | `userland/audio/` | CoreAudio plug-in that plays through `/dev/poplar-audio` |

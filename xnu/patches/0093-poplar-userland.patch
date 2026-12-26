@@ -1,0 +1,2505 @@
+What iOS needs from the kernel: the boot image's files put in place, code signing, tweaks, helper programs, crash reports, a root volume that grows.
+
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..dba3148 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -164,14 +164,43 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+  */
+ static char sweet_null_names[128];
+ static int sweet_null_parsed;
++static uint32_t sweet_null_lines;
++static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines, sweet_webgpu_lines, sweet_webcontent_lines;
++uint32_t poplar_video_seen;
++static uint32_t sweet_null_max = 600;
++static uint32_t sweet_kept_lines;
++
++/* Stage 10C.27: lines that have a count of their own, so that what was said before cannot use it up. */
++static bool
++sweet_null_kept(struct uio *uio)
++{
++	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-gl: [10C.29]", "poplar-gl: [10C.30]", "poplar-tweaks:" };
++	char start[20] = "";
++	user_size_t length = uio_curriovlen(uio);
++
++	if (!uio_isuserspace(uio) || length < sizeof(start) ||
++	    __atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u ||
++	    copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(begins) / sizeof(begins[0]); i++) {
++		if (strncmp(start, begins[i], strlen(begins[i])) == 0) {
++			return __atomic_fetch_add(&sweet_kept_lines, 1u, __ATOMIC_RELAXED) < 2400u;
++		}
++	}
++	return false;
++}
+ 
+ static bool
+ sweet_null_tee(char *name, size_t len)
+ {
+ 	if (!sweet_null_parsed) {
+ 		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++			strlcpy(sweet_null_names,
++			    "backboardd,PosterBoard,mediaserverd,MediaRemoteUI,containermanager,containermanagerd,gl_test",
++			    sizeof(sweet_null_names));
+ 		}
++		(void)PE_parse_boot_argn("sweetnull_max", &sweet_null_max, sizeof(sweet_null_max));
+ 		sweet_null_parsed = 1;
+ 	}
+ 	proc_selfname(name, (int)len);
+@@ -180,7 +209,19 @@ sweet_null_tee(char *name, size_t len)
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);
+ 		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
+-			return true;
++			uint32_t *lines = strcmp(name, "mediaserverd") == 0 ? &sweet_media_lines :
++			    strcmp(name, "MediaRemoteUI") == 0 ? &sweet_remote_lines :
++			    strcmp(name, "com.apple.WebKit.GPU") == 0 ? &sweet_webgpu_lines :
++			    strcmp(name, "com.apple.WebKit.WebContent") == 0 ? &sweet_webcontent_lines :
++			    (strcmp(name, "backboardd") == 0 && __atomic_load_n(&poplar_video_seen, __ATOMIC_RELAXED)) ?
++			    &sweet_video_lines : &sweet_null_lines;
++			if (sweet_null_max == 0) {
++				return true;
++			}
++			if (__atomic_load_n(lines, __ATOMIC_RELAXED) >= sweet_null_max) {
++				return false;
++			}
++			return __atomic_fetch_add(lines, 1u, __ATOMIC_RELAXED) < sweet_null_max;
+ 		}
+ 		if (!end) {
+ 			break;
+@@ -257,7 +298,11 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			{
+ 				char name[32];
+-				if (sweet_null_tee(name, sizeof(name))) {
++				bool kept = sweet_null_kept(uio);
++				if (kept) {
++					proc_selfname(name, (int)sizeof(name));
++				}
++				if (kept || sweet_null_tee(name, sizeof(name))) {
+ 					char buf[256];
+ 					c = MIN(uio_curriovlen(uio), sizeof(buf));
+ 					error = uiomove(buf, (int)c, uio);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..cb38d9c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1002,6 +1002,13 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern void sweet_stage_unpack(void);
++		sweet_stage_unpack();
++	}
++#endif
++
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+ 	if (bsdmgroot_bootable()) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 68612db..ccb64ff 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -667,12 +667,43 @@ exec_shell_imgact(struct image_params *imgp)
+ 	}
+ 	*interp = '\0';
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * poplar, Stage 10C.32: the scripts of Procursus' packages ask for /bin/sh and /usr/bin/env, which iOS has not.
++	 * If /var/jb has the one that is missing, it is that one.
++	 */
++	static const char elsewhere[] = "/var/jb";
++	const size_t more = sizeof(elsewhere) - 1;
++	size_t moved = 0;
++	const size_t named = strlen(imgp->ip_interp_buffer);
++	vnode_t there = NULLVP;
++
++	if (imgp->ip_interp_buffer[0] == '/' && strncmp(imgp->ip_interp_buffer, elsewhere, more) != 0 &&
++	    (size_t)(line_endp - line_startp) + more + 1 < sizeof(imgp->ip_interp_buffer)) {
++		if (vnode_lookup(imgp->ip_interp_buffer, 0, &there, imgp->ip_vfs_context) == 0) {
++			vnode_put(there);
++		} else {
++			memmove(imgp->ip_interp_buffer + more, imgp->ip_interp_buffer, named + 1);
++			memcpy(imgp->ip_interp_buffer, elsewhere, more);
++			if (vnode_lookup(imgp->ip_interp_buffer, 0, &there, imgp->ip_vfs_context) == 0) {
++				vnode_put(there);
++				moved = more;
++			} else {
++				memmove(imgp->ip_interp_buffer, imgp->ip_interp_buffer + more, named + 1);
++			}
++		}
++	}
++#endif
++
+ 	exec_reset_save_path(imgp);
+ 	exec_save_path(imgp, CAST_USER_ADDR_T(imgp->ip_interp_buffer),
+ 	    UIO_SYSSPACE, NULL);
+ 
+ 	/* Copy the entire interpreter + args for later processing into argv[] */
+ 	interp = imgp->ip_interp_buffer;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	interp += moved;
++#endif
+ 	for (ihp = line_startp; (ihp < line_endp); ihp++) {
+ 		*interp++ = *ihp;
+ 	}
+@@ -2622,6 +2653,53 @@ done:
+ 	return ret;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * poplar: optional daemon stdout/stderr and os_log redirection to /dev/console.
++ * Boot-arg applog=1 redirects /dev/null fd 1/2 to /dev/console; applog_name=NAME[,NAME]
++ * (or applog=2) sets OS_ACTIVITY_DT_MODE=YES so os_log writes to stderr.
++ */
++static TUNABLE(uint32_t, exec_applog, "applog", 0);
++static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++
++static bool
++exec_applog_oslog(struct image_params *imgp)
++{
++	const char *name, *p = exec_applog_name;
++
++	if (exec_applog >= 2) {
++		return true;
++	}
++	if (*p == 0 || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	while (*p != 0) {
++		const char *word = p;
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if (p != word && (size_t)(p - word) <= imgp->ip_ndp->ni_cnd.cn_namelen &&
++		    strncmp(word, name, (size_t)(p - word)) == 0) {
++			return true;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
++static const char *
++exec_applog_path(int fd, const char *path)
++{
++	if (exec_applog && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
++		return "/dev/console";
++	}
++	return path;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ /*
+  * exec_handle_file_actions
+  *
+@@ -2690,9 +2768,15 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+ 
+ 			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
++			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
++			    imgp->ip_vfs_context);
++#else
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
+ 			    CAST_USER_ADDR_T(psfa->psfaa_openargs.psfao_path),
+ 			    imgp->ip_vfs_context);
++#endif
+ 
+ 			error = open1(imgp->ip_vfs_context, ndp,
+ 			    psfa->psfaa_openargs.psfao_oflag,
+@@ -3344,6 +3428,60 @@ spawn_posix_cred_adopt(proc_t p,
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern volatile uint32_t sweet_screen_off;      /* bsd/dev/sweet_cpufreq.c */
++
++/*
++ * poplar, Stage 10C.32: these have no hardware to work with, end at once and are started again without end (lskdd
++ * every second or two). With the screen off that keeps the processors awake, so launchd's helper waits here before
++ * it becomes one of them: until the screen is on, but no longer than half a minute, for others may wait for them.
++ * Stage 10C.33: with the screen on too, once one of them has been started SWEET_HOLD_FREE times: a minute each time.
++ */
++#define SWEET_HOLD_SECONDS      30
++#define SWEET_HOLD_FREE         4
++#define SWEET_HOLD_OFTEN        60
++
++static void
++sweet_hold_start(proc_t p, user_addr_t path)
++{
++	static const char *const held[] = {
++		"/usr/libexec/lskdd", "/usr/sbin/fairplayd.H2", "/usr/sbin/bluetoothd", "/usr/libexec/driverkitd"
++	};
++	static uint32_t holds, starts[sizeof(held) / sizeof(held[0])];
++	char name[32];
++	size_t length = 0;
++	int seconds = 0;
++
++	if (strcmp(p->p_comm, "xpcproxy") != 0 ||
++	    copyinstr(path, name, sizeof(name), &length) != 0) {
++		return;
++	}
++	for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
++		if (strcmp(name, held[i]) != 0) {
++			continue;
++		}
++		bool often = os_atomic_inc(&starts[i], relaxed) > SWEET_HOLD_FREE;
++
++		if (!often && sweet_screen_off == 0) {
++			return;
++		}
++		while (often ? seconds < SWEET_HOLD_OFTEN : sweet_screen_off != 0 && seconds < SWEET_HOLD_SECONDS) {
++			int error = tsleep(&holds, PWAIT | PCATCH, "sweethold", hz);
++
++			if (error != 0 && error != EWOULDBLOCK) {
++				break;          /* it is to end */
++			}
++			seconds++;
++		}
++		uint32_t n = os_atomic_inc(&holds, relaxed);
++		if (n <= 8 || n % 50 == 0) {
++			printf("SWEET: [10C.32] %s held back for %d s, the %u. time\n", name, seconds, n);
++		}
++		return;
++	}
++}
++#endif
++
+ /*
+  * posix_spawn
+  *
+@@ -3416,6 +3554,10 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 		struct vnode_attr origva;
+ 	} *__spawn_data;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_hold_start(p, uap->path);
++#endif
++
+ 	/*
+ 	 * Allocate a big chunk for locals instead of using stack since these
+ 	 * structures are pretty big.
+@@ -5568,10 +5710,129 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * poplar: kern.exec_inject holds "LIBRARY NAME NAME ..." (groups separated by
++ * ";"); matching executables start with DYLD_INSERT_LIBRARIES=LIBRARY (multiple
++ * matches joined with ":"). Initialized from boot-arg poplar_inject (or
++ * topaz_inject), with commas translated to spaces. NAME "*app" matches every
++ * executable whose path contains ".app/".
++ */
++static char exec_inject_conf[512];
++static int exec_inject_loaded;
++static int poplar_settings_epoch;
++SYSCTL_INT(_kern, OID_AUTO, poplar_settings_epoch, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &poplar_settings_epoch, 0, "Preferences launch counter for layer tracing");
++
++/* Which of the buffers the GPU shrinks the picture into (SweetFramebuffer.cpp) are off the screen, a bit each. */
++extern unsigned sweet_fb_panels_free(void);
++static int
++poplar_panels_free SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	return sysctl_io_number(req, sweet_fb_panels_free(), sizeof(unsigned), NULL, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, poplar_panels_free, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, poplar_panels_free, "IU", "Panel buffers that are off the screen");
++SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
++    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++
++static bool
++exec_inject_env(struct image_params *imgp, char *env, size_t size)
++{
++	const char *name, *p;
++	size_t namelen, used;
++	bool any = false;
++
++	if (!exec_inject_loaded) {
++		char arg[sizeof(exec_inject_conf)];
++		if (exec_inject_conf[0] == 0 &&
++		    (PE_parse_boot_argn("poplar_inject", arg, sizeof(arg)) ||
++		    PE_parse_boot_argn("topaz_inject", arg, sizeof(arg)))) {
++			for (char *c = arg; *c != 0; c++) {
++				if (*c == ',') {
++					*c = ' ';
++				}
++			}
++			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
++			/* no room for these in the 599-byte boot line */
++			strlcat(exec_inject_conf, " locationd dasd vmd accessoryupdaterd SpringBoard"
++			    "; /poplar/lib/libpoplar-tweaks.dylib *app", sizeof(exec_inject_conf));
++		}
++		exec_inject_loaded = 1;
++	}
++	p = exec_inject_conf;
++	if (*p == 0 || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
++	while (*p != 0) {
++		const char *library;
++		size_t liblen;
++		bool matched = false;
++
++		while (*p == ' ' || *p == ';') {
++			p++;
++		}
++		library = p;
++		while (*p != 0 && *p != ' ' && *p != ';') {
++			p++;
++		}
++		liblen = (size_t)(p - library);
++		while (*p == ' ') {
++			const char *word = ++p;
++			while (*p != 0 && *p != ' ' && *p != ';') {
++				p++;
++			}
++			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
++			    strncmp(word, name, namelen) == 0) {
++				matched = true;
++			}
++			if (!matched && (size_t)(p - word) == 4 && strncmp(word, "*app", 4) == 0 && liblen != 0 &&
++			    imgp->ip_strings != NULL && strnstr(imgp->ip_strings, ".app/", MAXPATHLEN) != NULL) {
++				matched = true;
++			}
++		}
++		if (matched && liblen != 0 && used + 1 + liblen < size) {
++			char libpath[MAXPATHLEN];
++			vnode_t lvp = NULLVP;
++			if (liblen >= sizeof(libpath)) {
++				continue;
++			}
++			memcpy(libpath, library, liblen);
++			libpath[liblen] = 0;
++			if (vnode_lookup(libpath, 0, &lvp, vfs_context_kernel()) != 0) {
++				static int missing_logged;
++				if (missing_logged < 8) {
++					missing_logged++;
++					printf("SWEET EXEC: inject library %s missing; starting %.*s without it\n",
++					    libpath, (int)namelen, name);
++				}
++				continue;
++			}
++			vnode_put(lvp);
++			if (any) {
++				env[used++] = ':';
++			}
++			memcpy(env + used, library, liblen);
++			used += liblen;
++			env[used] = 0;
++			any = true;
++		}
++	}
++	return any;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	char inject_env[512];
++#endif
+ 	int error = 0;
+ 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
+ 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
+@@ -5741,6 +6002,33 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++	if (exec_applog_oslog(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("OS_ACTIVITY_DT_MODE=YES"), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -6265,6 +6553,24 @@ exec_check_permissions(struct image_params *imgp)
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * poplar, Stage 10C.31: the installer of the package manager is started by backboardd, which is not root
++	 * (user 501), and has to be root. It takes no arguments from others and does one fixed thing.
++	 */
++	if (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_namelen == 9 &&
++	    strncmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "poplar-jb", 9) == 0 && (p->p_lflag & P_LTRACED) == 0) {
++		char path[64];
++		int length = sizeof(path);
++
++		if (vn_getpath(vp, path, &length) == 0 && strcmp(path, "/poplar/bin/poplar-jb") == 0) {
++			vap->va_mode |= VSUID | VSGID;
++			vap->va_uid = 0;
++			vap->va_gid = 0;
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Disable _POSIX_SPAWN_ALLOW_DATA_EXEC and _POSIX_SPAWN_DISABLE_ASLR
+ 	 * flags for setuid/setgid binaries.
+@@ -7414,6 +7720,24 @@ process_signature(proc_t p, struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			/* SWEET runs every iOS binary this way: one short line per exec. */
+ 			printf("exec %s\n", p->p_name);
++			if (strnstr(p->p_name, "Poster", sizeof(p->p_name)) != NULL) {
++				uint64_t up = 0;        /* (how long the wallpaper takes) */
++
++				absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++				printf("SWEET: [10C.22] %s starts %llu ms after boot\n", p->p_name, up / NSEC_PER_MSEC);
++			}
++			if (strcmp(p->p_name, "Preferences") == 0) {
++				__atomic_fetch_add(&poplar_settings_epoch, 1, __ATOMIC_RELAXED);
++			}
++			if (strcmp(p->p_name, "backboardd") == 0 && imgp->ip_endargv != NULL && imgp->ip_endenvv != NULL) {
++				const char *e = imgp->ip_endargv, *end = imgp->ip_endenvv;
++				bool found = false;
++				while (e < end && !found) {
++					found = strncmp(e, "DYLD_INSERT_LIBRARIES=", 22) == 0;
++					e += strnlen(e, (size_t)(end - e)) + 1;
++				}
++				printf("SWEET EXEC: backboardd starts %s DYLD_INSERT_LIBRARIES\n", found ? "WITH" : "without");
++			}
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index fde499c..b861766 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1895,8 +1895,25 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
+ 				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+ 				    desc != NULL ? desc : "(none)");
++				/* killed for being late: had it the processor in that time, or did it wait? */
++				struct timeval user, system;
++				uint64_t age = 0;
++				calcru(p, &user, &system, NULL);
++				absolutetime_to_nanoseconds(mach_absolute_time() - p->p_stats->ps_start, &age);
++				printf("CRASH %s [10C.5] lived %llu ms, ran %lld ms user %lld ms system\n", p->p_comm,
++				    age / NSEC_PER_MSEC, (long long)user.tv_sec * 1000 + user.tv_usec / 1000,
++				    (long long)system.tv_sec * 1000 + system.tv_usec / 1000);
+ 			}
+ 		}
++		/*
++		 * An extension that launchd ended because it was not ready within 5 s ("extension check-in
++		 * timeout"): at boot a dozen are, for want of a processor. There is nothing in a report of that,
++		 * and ReportCrash takes up to half a processor to write them, just then.
++		 */
++		if (PROC_HAS_EXITREASON(p) && p->p_exit_reason->osr_namespace == OS_REASON_LIBXPC &&
++		    p->p_exit_reason->osr_code == 3) {
++			goto skipcheck;
++		}
+ #endif
+ 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
+ 		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {
+@@ -1981,6 +1998,12 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	}
+ 
+ skipcheck:
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern void sweet_cpulog_exit(proc_t);
++		sweet_cpulog_exit(p);
++	}
++#endif
+ 	if (task_is_driver(proc_task(p)) && PROC_HAS_EXITREASON(p)) {
+ 		IOUserServerRecordExitReason(proc_task(p), p->p_exit_reason);
+ 	}
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 1750d3a..473361a 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2358,6 +2358,33 @@ current_task_can_use_entitled_range()
+  *		non-0	Failure
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
++TUNABLE(uint32_t, sweet_memfloor_mb, "memfloor", 128);
++
++static void
++sweet_memfloor_apply(const char *name, int32_t *active, int32_t *inactive)
++{
++	if (sweet_memfloor_mb == 0 || name == NULL) {
++		return;
++	}
++	if (strcmp(name, "lsd") != 0 &&
++	    strcmp(name, "installd") != 0 &&
++	    strcmp(name, "pkd") != 0 &&
++	    strcmp(name, "fileproviderd") != 0 &&
++	    strcmp(name, "driverkitd") != 0 &&          /* killed 70-250 ms after each start */
++	    strncmp(name, "containermanager", 16) != 0) {
++		return;
++	}
++	int32_t floor_mb = (int32_t)sweet_memfloor_mb;
++	if (active != NULL && *active > 0 && *active < floor_mb) {
++		*active = floor_mb;
++	}
++	if (inactive != NULL && *inactive > 0 && *inactive < floor_mb) {
++		*inactive = floor_mb;
++	}
++}
++#endif
++
+ int
+ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_assertion, boolean_t effective, boolean_t update_memlimit,
+     int32_t memlimit_active, boolean_t memlimit_active_is_fatal,
+@@ -2366,6 +2393,21 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 	int ret;
+ 	boolean_t head_insert = false;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
++	/*
++	 * poplar: the window server with Mesa (GPU OpenGL ES) needs more than the
++	 * iPhone X's limit for backboardd; over it, jetsam kills it in a loop.
++	 */
++	if (update_memlimit) {
++		if (strcmp(p->p_name, "backboardd") == 0) {
++			memlimit_active = memlimit_inactive = -1;
++			memlimit_active_is_fatal = memlimit_inactive_is_fatal = FALSE;
++		} else {
++			sweet_memfloor_apply(p->p_name, &memlimit_active, &memlimit_inactive);
++		}
++	}
++#endif
++
+ 	memorystatus_log_info("memorystatus_update: changing (%s) pid %d: priority %d, user_data 0x%llx\n",
+ 	    (*p->p_name ? p->p_name : "unknown"), proc_getpid(p), priority, user_data);
+ 
+@@ -5564,6 +5606,18 @@ memorystatus_kill_proc(proc_t p, uint32_t cause, os_reason_t jetsam_reason, bool
+ 	retval = memorystatus_do_kill(p, cause, jetsam_reason, footprint_of_killed_proc);
+ 	*killed = retval;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
++	if (retval) {
++		static uint32_t sweet_jetsam_logged;
++		if (__atomic_fetch_add(&sweet_jetsam_logged, 1u, __ATOMIC_RELAXED) < 32u) {
++			printf("SWEET JETSAM: [d14f2] killed pid %d [%s] cause=%u(%s) prio=%u footprint=%lluKB avail_pages=%llu\n",
++			    aPid, ((p && *p->p_name) ? p->p_name : "unknown"),
++			    cause, memorystatus_kill_cause_name[cause], aPid_ep,
++			    (*footprint_of_killed_proc) >> 10, (uint64_t)MEMORYSTATUS_LOG_AVAILABLE_PAGES);
++		}
++	}
++#endif
++
+ 	memorystatus_log("%lu.%03d memorystatus: %s pid %d [%s] (%s %d) %lluKB - memorystatus_available_pages: %llu compressor_size:%u\n",
+ 	    (unsigned long)tv_sec, tv_msec, kill_reason_string,
+ 	    aPid, ((p && *p->p_name) ? p->p_name : "unknown"),
+@@ -7683,6 +7737,14 @@ memorystatus_cmd_convert_memlimit_mb(pid_t pid, int32_t limit, int32_t *retval)
+ static int
+ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_properties_t *p_entry)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
++	if (strcmp(p->p_name, "backboardd") == 0) {
++		p_entry->memlimit_active = p_entry->memlimit_inactive = -1;
++		p_entry->memlimit_active_attr = p_entry->memlimit_inactive_attr = 0;
++	} else {
++		sweet_memfloor_apply(p->p_name, &p_entry->memlimit_active, &p_entry->memlimit_inactive);
++	}
++#endif
+ 	int error = 0;
+ 
+ 	LCK_MTX_ASSERT(&proc_list_mlock, LCK_MTX_ASSERT_OWNED);
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index cb67b4d..3812bb5 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -24,18 +24,44 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
+ #include <kern/startup.h>
++#include <kern/task.h>
+ #include <libkern/amfi/amfi.h>
++#include <libkern/libkern.h>
+ #include <mach/kern_return.h>
++#include <mach/vm_param.h>
+ #include <sys/codesign.h>
++#include <sys/errno.h>
+ #include <sys/mount.h>
++#include <sys/param.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_map.h>
+ #include <security/mac_policy.h>
+ 
++extern vm_map_t get_task_map_reference(task_t);
++
++/*
++ * AMFI sysctl node (ios-topaz 0150): amfi_developer_mode_status() reads
++ * security.mac.amfi.developer_mode_status (8 bytes, 1 = on); ExtensionKit
++ * requires it when loading /System/Library/xpc/extensions.plist.
++ */
++SYSCTL_DECL(_security_mac);
++SYSCTL_NODE(_security_mac, OID_AUTO, amfi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AMFI");
++static uint64_t sweet_amfi_developer_mode = 1;
++static uint64_t sweet_amfi_qa_root_certs = 0;
++SYSCTL_QUAD(_security_mac_amfi, OID_AUTO, developer_mode_status, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sweet_amfi_developer_mode, "developer mode");
++SYSCTL_QUAD(_security_mac_amfi, OID_AUTO, qa_root_certs_allowed, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sweet_amfi_qa_root_certs, "");
++
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+ void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
+ void *sweet_entitlements_copy_dict(const void *ent);
+@@ -274,19 +300,327 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ }
+ 
+ /*
+- * Policy "Sandbox": libsystem_sandbox calls __mac_syscall("Sandbox", op,
+- * arg). Without a policy of that name every call fails with ENOPOLICY and
+- * launchd reports mach lookups as "error = 159: Sandbox restriction"
+- * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+- * "profile not found"). SWEET runs without a sandbox: operations succeed
+- * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
+- * use of each operation number is logged.
++ * Policy "Sandbox": libsystem_sandbox calls __mac_syscall("Sandbox", op, arg).
++ * Nothing is confined here, so checks allow and profile init succeeds, while
++ * ops 2 (sandboxed query), 4 (container path from CFFIXED_USER_HOME + .appex/
++ * fallback), 5 (extension issue), and 6 (extension consume) return real answers
++ * required by PlugInKit, ExtensionKit, PosterBoard, WidgetKit, and WebKit.
+  */
++#define SANDBOX_SYSCALL_CHECK               2
++#define SANDBOX_SYSCALL_CONTAINER_PATH      4
++#define SANDBOX_SYSCALL_EXTENSION_ISSUE     5
++#define SANDBOX_SYSCALL_EXTENSION_CONSUME   6
++#define SANDBOX_CHECK_BY_TOKEN              0x40000000ULL
++#define SANDBOX_CONTAINER_VARIABLE          "CFFIXED_USER_HOME="
++#define SANDBOX_EXECUTABLE_VARIABLE         "executable_path="
++#define SANDBOX_HOME_VARIABLE               "HOME="
++#define SANDBOX_HOME_DEFAULT                "/private/var/mobile"
++#define SANDBOX_EXTENSION_TOKEN_SIZE        0x3ff0
++
+ static uint64_t sweet_sandbox_seen;
++static uint64_t sweet_sandbox_extensions;
++static TUNABLE(uint32_t, sweet_sandbox_privs_en, "privs", 1);
++
++static bool
++sweet_entitlement_present_with_proc(proc_t proc, const char *name)
++{
++	void *obj = sweet_entitlements_copy_object(sweet_proc_entitlements(proc), name);
++	if (obj != NULL) {
++		osobject_release(obj);
++		return true;
++	}
++	return false;
++}
++
++static int
++sweet_sandbox_container_from_task(user_addr_t user_stack, size_t argslen, task_t task,
++    char *buf, size_t bufsize, bool appex_home)
++{
++	const size_t prefix_len = sizeof(SANDBOX_CONTAINER_VARIABLE) - 1;
++	vm_map_t map;
++	vm_map_copy_t copy = NULL;
++	vm_offset_t strings = 0;
++	vm_size_t strings_size;
++	size_t len, home_len = 0;
++	const char *s, *end, *home = NULL;
++	int error;
++	bool appex = false;
++
++	if (user_stack == 0 || argslen == 0 || task == TASK_NULL) {
++		return ENOENT;
++	}
++	map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return ESRCH;
++	}
++	strings_size = vm_map_round_page(argslen, vm_map_page_mask(map));
++	if (strings_size == 0 || strings_size > (256u * 1024u) || user_stack < strings_size) {
++		vm_map_deallocate(map);
++		return ENOENT;
++	}
++	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++		vm_map_deallocate(map);
++		return ENOMEM;
++	}
++	if (vm_map_copyin(map, (vm_map_address_t)(user_stack - strings_size), strings_size, FALSE, &copy) != KERN_SUCCESS) {
++		copy = NULL;
++	}
++	vm_map_deallocate(map);
++	if (copy == NULL || vm_map_copy_overwrite(kernel_map, strings, copy, strings_size, FALSE) != KERN_SUCCESS) {
++		if (copy != NULL) {
++			vm_map_copy_discard(copy);
++		}
++		kmem_free(kernel_map, strings, strings_size);
++		return ESRCH;
++	}
++
++	end = (const char *)(strings + strings_size);
++	error = ENOENT;
++	for (s = end - argslen; s < end; s += len + 1) {
++		len = strnlen(s, (size_t)(end - s));
++		if (len > prefix_len && s + len < end &&
++		    strncmp(s, SANDBOX_CONTAINER_VARIABLE, prefix_len) == 0) {
++			s += prefix_len;
++			len -= prefix_len;
++			if (len < bufsize) {
++				memcpy(buf, s, len);
++				buf[len] = '\0';
++				error = 0;
++			} else {
++				error = ENAMETOOLONG;
++			}
++			appex = false;
++			break;
++		}
++		if (s == end - argslen &&
++		    strncmp(s, SANDBOX_EXECUTABLE_VARIABLE, sizeof(SANDBOX_EXECUTABLE_VARIABLE) - 1) == 0) {
++			appex = appex_home && strnstr(s, ".appex/", len) != NULL;
++		} else if (home == NULL && len > sizeof(SANDBOX_HOME_VARIABLE) && s + len < end &&
++		    strncmp(s, SANDBOX_HOME_VARIABLE "/", sizeof(SANDBOX_HOME_VARIABLE)) == 0) {
++			home = s + sizeof(SANDBOX_HOME_VARIABLE) - 1;
++			home_len = len - (sizeof(SANDBOX_HOME_VARIABLE) - 1);
++		}
++	}
++	if (appex) {
++		if (home == NULL) {
++			home = SANDBOX_HOME_DEFAULT;
++			home_len = sizeof(SANDBOX_HOME_DEFAULT) - 1;
++		}
++		if (home_len < bufsize) {
++			memcpy(buf, home, home_len);
++			buf[home_len] = '\0';
++			error = 0;
++		} else {
++			error = ENAMETOOLONG;
++		}
++	}
++	kmem_free(kernel_map, strings, strings_size);
++	return error;
++}
++
++static int
++sweet_sandbox_container_path(user_addr_t arg)
++{
++	struct {
++		int64_t     pid;
++		uint64_t    pidversion;
++		user_addr_t buffer;
++		user_size_t size;
++		uint64_t    check_pidversion;
++	} args;
++	char *container;
++	proc_t p;
++	task_t task;
++	user_addr_t user_stack;
++	size_t argslen;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	p = proc_find((int)args.pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	if (args.check_pidversion && (uint64_t)proc_pidversion(p) != args.pidversion) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	user_stack = p->user_stack;
++	argslen = p->p_argslen;
++	task = proc_task(p);
++	if (user_stack == 0 || argslen == 0 || task == TASK_NULL) {
++		proc_rele(p);
++		return ENOENT;
++	}
++	task_reference(task);
++	proc_rele(p);
++
++	container = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (container == NULL) {
++		task_deallocate(task);
++		return ENOMEM;
++	}
++	error = sweet_sandbox_container_from_task(user_stack, argslen, task, container, MAXPATHLEN, true);
++	task_deallocate(task);
++	if (error == 0) {
++		size_t len = strlen(container);
++		error = len < args.size ? copyout(container, args.buffer, len + 1) : ENAMETOOLONG;
++	}
++	kfree_data(container, MAXPATHLEN);
++	return error;
++}
++
++static int
++sweet_sandbox_check(user_addr_t arg)
++{
++	struct {
++		user_addr_t result;
++		int64_t     pid;
++		user_addr_t operation;
++		uint64_t    filter_type;
++		uint64_t    filter;
++		uint64_t    flags;
++		uint64_t    pidversion;
++	} args;
++	static const char *const profiles[] = {
++		"seatbelt-profiles",
++		"com.apple.private.sandbox.profile",
++		"com.apple.private.sandbox.profile:embedded",
++	};
++	bool sandboxed = false;
++	bool check_container = false;
++	user_addr_t user_stack = 0;
++	size_t argslen = 0;
++	task_t task = TASK_NULL;
++	proc_t p;
++	int error;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error || args.operation != 0) {
++		return error;
++	}
++	p = proc_find((int)args.pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	if ((args.flags & SANDBOX_CHECK_BY_TOKEN) &&
++	    (uint32_t)proc_pidversion(p) != (uint32_t)args.pidversion) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	{
++		char name[2 * MAXCOMLEN + 1];
++		proc_name((int)args.pid, name, sizeof(name));
++		if (strnstr(name, "BlastDoor", sizeof(name)) != NULL) {
++			sandboxed = true;
++		}
++	}
++	for (unsigned i = 0; i < sizeof(profiles) / sizeof(profiles[0]) && !sandboxed; i++) {
++		sandboxed = sweet_entitlement_present_with_proc(p, profiles[i]);
++	}
++	if (!sandboxed &&
++	    sweet_amfi_query_boolean_with_proc(p, "com.apple.security.app-sandbox") == KERN_SUCCESS) {
++		user_stack = p->user_stack;
++		argslen = p->p_argslen;
++		task = proc_task(p);
++		if (user_stack != 0 && argslen != 0 && task != TASK_NULL) {
++			task_reference(task);
++			check_container = true;
++		}
++	}
++	proc_rele(p);
++
++	if (check_container) {
++		char *container = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++		if (container != NULL) {
++			sandboxed = (sweet_sandbox_container_from_task(user_stack, argslen,
++			    task, container, MAXPATHLEN, false) == 0);
++			kfree_data(container, MAXPATHLEN);
++		}
++		task_deallocate(task);
++	}
++	if (sandboxed && args.result != 0) {
++		const uint64_t one = 1;
++		return copyout(&one, args.result, sizeof(one));
++	}
++	return 0;
++}
++
++static int
++sweet_sandbox_extension_issue(user_addr_t arg)
++{
++	struct {
++		user_addr_t ext_class;
++		uint64_t    type;
++		user_addr_t path;
++		uint64_t    flags;
++		user_addr_t buffer;
++		int64_t     pid;
++		uint64_t    pidversion;
++	} args;
++	char *ext_class, *path, *token;
++	size_t len = 0;
++	int error, n;
++
++	error = copyin(arg, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (args.ext_class == 0 || args.buffer == 0) {
++		return EINVAL;
++	}
++	ext_class = kalloc_data(256, Z_WAITOK | Z_ZERO);
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	token = kalloc_data(SANDBOX_EXTENSION_TOKEN_SIZE, Z_WAITOK | Z_ZERO);
++	if (ext_class == NULL || path == NULL || token == NULL) {
++		if (token != NULL) kfree_data(token, SANDBOX_EXTENSION_TOKEN_SIZE);
++		if (path != NULL) kfree_data(path, MAXPATHLEN);
++		if (ext_class != NULL) kfree_data(ext_class, 256);
++		return ENOMEM;
++	}
++	error = copyinstr(args.ext_class, ext_class, 256, &len);
++	if (!error && args.path != 0) {
++		error = copyinstr(args.path, path, MAXPATHLEN, &len);
++	}
++	if (!error) {
++		n = snprintf(token, SANDBOX_EXTENSION_TOKEN_SIZE,
++		    "0000000000000000000000000000000000000000000000000000000000000000;"
++		    "00;00000000;00000000;00000000;%016lx;%s;01;00000000;0000000000000000;%02llx;%s",
++		    (unsigned long)strlen(ext_class), ext_class,
++		    (unsigned long long)(args.type & 0xff), path);
++		error = (n > 0 && n < SANDBOX_EXTENSION_TOKEN_SIZE) ?
++		    copyout(token, args.buffer, (size_t)n + 1) : ENAMETOOLONG;
++	}
++	kfree_data(token, SANDBOX_EXTENSION_TOKEN_SIZE);
++	kfree_data(path, MAXPATHLEN);
++	kfree_data(ext_class, 256);
++	return error;
++}
+ 
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_extension_consume(user_addr_t arg)
++{
++	struct {
++		user_addr_t token;
++		uint64_t    length;
++		user_addr_t handle;
++	} args;
++	char first;
++	int64_t handle;
++
++	if (copyin(arg, &args, sizeof(args)) != 0 || args.handle == 0 ||
++	    args.length < 2 || args.length > SANDBOX_EXTENSION_TOKEN_SIZE ||
++	    copyin(args.token, &first, 1) != 0) {
++		return 0;
++	}
++	handle = (int64_t)__atomic_add_fetch(&sweet_sandbox_extensions, 1ULL, __ATOMIC_RELAXED);
++	return copyout(&handle, args.handle, sizeof(handle));
++}
++
++static int
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -295,9 +629,14 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
++	case SANDBOX_SYSCALL_CHECK:
++		return sweet_sandbox_check(arg);
++	case SANDBOX_SYSCALL_CONTAINER_PATH:
++		return sweet_sandbox_container_path(arg);
++	case SANDBOX_SYSCALL_EXTENSION_ISSUE:
++		return sweet_sandbox_extension_issue(arg);
++	case SANDBOX_SYSCALL_EXTENSION_CONSUME:
++		return sweet_sandbox_extension_consume(arg);
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+@@ -305,17 +644,127 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	}
+ }
+ 
++/*
++ * dyld and libamfi ask the policy named "AMFI" (__mac_syscall) for:
++ *   0x5a  check dyld policy -> 0x1ff (allow DYLD_*, inserted libs, dev vars)
++ *   0x60  query boot-arg state -> 0x86 (non-enforcing; ExtensionKit accepts extensions.plist)
++ *   0x66  launch constraint match -> 0 (matched; libxpc peer requirements)
++ */
++#define SWEET_AMFI_CHECK_DYLD_POLICY        0x5a
++#define SWEET_AMFI_QUERY_BOOTARG_STATE      0x60
++#define SWEET_AMFI_CONSTRAINT_MATCH         0x66
++#define SWEET_AMFI_DYLD_ALLOW_ALL           0x1ffULL
++#define SWEET_AMFI_BOOTARG_NOT_ENFORCING    0x86ULL
++
++static int
++sweet_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t in_out[2] = { 0, 0 };
++	uint64_t allow = SWEET_AMFI_DYLD_ALLOW_ALL;
++	uint64_t state = SWEET_AMFI_BOOTARG_NOT_ENFORCING;
++	int error;
++
++	if (call == SWEET_AMFI_QUERY_BOOTARG_STATE) {
++		return copyout(&state, arg, sizeof(state));
++	}
++	if (call == SWEET_AMFI_CONSTRAINT_MATCH) {
++		struct {
++			uint8_t     token[32];
++			user_addr_t constraint;
++			uint32_t    constraint_size;
++			uint32_t    pad;
++			user_addr_t result;
++			uint32_t    result_size;
++		} match;
++		uint32_t matched = 0;
++
++		error = copyin(arg, &match, sizeof(match));
++		if (error == 0 && match.result != 0 && match.result_size >= sizeof(matched)) {
++			error = copyout(&matched, match.result, sizeof(matched));
++		}
++		return error;
++	}
++	if (call != SWEET_AMFI_CHECK_DYLD_POLICY) {
++		static uint64_t seen;
++		if (call >= 0 && call < 64 && !(seen & (1ULL << call))) {
++			seen |= 1ULL << call;
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			printf("SWEET AMFI: syscall %d from %s\n", call, name);
++		}
++		return 0;
++	}
++	error = copyin(arg, in_out, sizeof(in_out));
++	if (error == 0) {
++		error = copyout(&allow, (user_addr_t)in_out[1], sizeof(allow));
++	}
++	return error;
++}
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
++	.mpo_policy_syscall = sweet_amfi_syscall,
+ };
+ 
+ /*
+  * Privileges for non-root processes come from MAC policies (priv_check_cred
+- * -> mac_priv_grant); on iOS Sandbox/AMFI grant them. Without a grant UIKit
+- * apps die in CoreAnimation setup: work_interval_create(CA_CLIENT) needs
+- * PRIV_WORK_INTERVAL ("Failed to create work interval", SpringBoard).
+- * Grant that one; log the first denial of each other privilege per process.
++ * -> mac_priv_grant). Grant PRIV_WORK_INTERVAL unconditionally (CoreAnimation)
++ * and grant xnu-8796 privileges backed by the process's parsed XML entitlements.
+  */
++static const struct {
++	int priv;
++	const char *entitlement;
++} sweet_sandbox_privileges[] = {
++	{ PRIV_ADJTIME, "com.apple.private.settime" },
++	{ PRIV_PROC_UUID_POLICY, "com.apple.private.kernel.uuid-policy" },
++	{ PRIV_GLOBAL_PROC_INFO, "com.apple.private.kernel.global-proc-info" },
++	{ PRIV_SYSTEM_OVERRIDE, "com.apple.private.kernel.system-override" },
++	{ PRIV_HW_DEBUG_DATA, "com.apple.private.kernel.hw-debug-data" },
++	{ PRIV_SELECTIVE_FORCED_IDLE, "com.apple.private.kernel.selective-forced-idle" },
++	{ PRIV_DARKBOOT, "com.apple.private.kernel.darkboot" },
++	{ PRIV_AUDIO_LATENCY, "com.apple.private.kernel.audio_latency" },
++	{ PRIV_KTRACE_BACKGROUND, "com.apple.private.kernel.ktrace-background" },
++	{ PRIV_SETPRIORITY_DARWIN_ROLE, "com.apple.private.kernel.setpriority-darwin-role" },
++	{ PRIV_PACKAGE_EXTENSIONS, "com.apple.private.kernel.set-package-extensions" },
++	{ PRIV_TRIM_ACTIVE_FILE, "com.apple.private.apfs.trim-active-file" },
++	{ PRIV_PROC_CPUMON_OVERRIDE, "com.apple.private.kernel.override-cpumon" },
++	{ PRIV_VM_PRESSURE, "vm-pressure-level" },
++	{ PRIV_VM_JETSAM, "com.apple.private.kernel.jetsam" },
++	{ PRIV_VM_FOOTPRINT_LIMIT, "com.apple.private.memorystatus" },
++	{ PRIV_NET_PRIVILEGED_TRAFFIC_CLASS, "com.apple.private.network.privileged-traffic-class" },
++	{ PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
++	{ PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control" },
++	{ PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics" },
++	{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
++	{ PRIV_NET_RESTRICTED_AWDL, "com.apple.private.network.awdl.restricted" },
++	{ PRIV_NET_PRIVILEGED_NECP_MATCH, "com.apple.private.necp.match" },
++	{ PRIV_NET_QOSMARKING_POLICY_OVERRIDE, "com.apple.private.network.qos-marking-policy-override" },
++	{ PRIV_NET_RESTRICTED_INTCOPROC, "com.apple.private.network.intcoproc.restricted" },
++	{ PRIV_NET_RESTRICTED_MULTIPATH_EXTENDED, "com.apple.developer.networking.multipath_extended" },
++	{ PRIV_NET_RESTRICTED_ROUTE_NC_READ, "com.apple.developer.networking.route_nc_read" },
++	{ PRIV_NET_PRIVILEGED_CLIENT_ACCESS, "com.apple.private.network.client-access" },
++	{ PRIV_NET_PRIVILEGED_SERVER_ACCESS, "com.apple.private.network.server-access" },
++	{ PRIV_NET_VALIDATED_RESOLVER, "com.apple.private.validated-resolver" },
++	{ PRIV_NET_CUSTOM_PROTOCOL, "com.apple.developer.networking.custom-protocol" },
++	{ PRIV_NET_PRIVILEGED_NECP_DROP_ALL_BYPASS, "com.apple.private.necp.drop_all_bypass" },
++	{ PRIV_NET_PRIVILEGED_IPSEC_WAKE_PACKET, "com.apple.private.network.ipsec-wake-packet" },
++	{ PRIV_NET_RESTRICTED_MANAGEMENT_DATA, "com.apple.private.network.management-data" },
++	{ PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port" },
++	{ PRIV_NETINET_TCP_KA_OFFLOAD, "com.apple.developer.networking.tcp_ka_offload" },
++	{ PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe" },
++	{ PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe" },
++	{ PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if" },
++	{ PRIV_SKYWALK_REGISTER_FLOW_SWITCH, "com.apple.private.skywalk.register-flow-switch" },
++	{ PRIV_SKYWALK_LOW_LATENCY_CHANNEL, "com.apple.private.skywalk.low-latency-channel" },
++	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
++	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++	{ PRIV_VFS_OPEN_BY_ID, "com.apple.private.vfs.open-by-id" },
++	{ PRIV_VFS_MOVE_DATA_EXTENTS, "com.apple.private.vfs.move-data-extents" },
++	{ PRIV_VFS_SNAPSHOT, "com.apple.private.vfs.snapshot" },
++	{ PRIV_VFS_DATALESS_RESOLVER, "com.apple.private.vfs.dataless-resolver" },
++	{ PRIV_VFS_SETSIZE, "com.apple.private.vfs.setsize" },
++};
++
+ #define SWEET_PRIV_LOG_MAX      64
+ static struct {
+ 	int  priv;
+@@ -324,11 +773,23 @@ static struct {
+ static int sweet_priv_logged_count;
+ 
+ static int
+-sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++sweet_sandbox_priv_grant(kauth_cred_t cred, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++	if (sweet_sandbox_privs_en && cred == kauth_cred_get()) {
++		proc_t proc = current_proc();
++		for (unsigned i = 0; i < sizeof(sweet_sandbox_privileges) / sizeof(sweet_sandbox_privileges[0]); i++) {
++			if (sweet_sandbox_privileges[i].priv == priv) {
++				if (sweet_amfi_query_boolean_with_proc(proc,
++				    sweet_sandbox_privileges[i].entitlement) == KERN_SUCCESS) {
++					return 0;
++				}
++				break;
++			}
++		}
++	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < sweet_priv_logged_count; i++) {
+@@ -360,7 +821,7 @@ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+ static mac_policy_handle_t sweet_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf sweet_amfi_mac_conf = {
+-	.mpc_name = "SWEET AMFI",
++	.mpc_name = "AMFI",                     /* the name dyld's __mac_syscall uses */
+ 	.mpc_fullname = "SWEET built-in Mobile File Integrity",
+ 	.mpc_ops = &sweet_amfi_mac_ops,
+ };
+diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
+new file mode 100644
+index 0000000..b7f8ec5
+--- /dev/null
++++ b/bsd/kern/sweet_stage.c
+@@ -0,0 +1,1130 @@
++/*
++ * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
++ *
++ * Unpacks an optional ustar archive passed via /chosen/memory-map/PoplarStage
++ * (packed by tools/mkpayload.py --stage poplar-stage9c.tar) onto the mounted
++ * R/W HFS+ root filesystem as soon as "/" becomes Read-Write (mount-phase-1),
++ * strictly before launchd spawns userland daemons.
++ * Skips files already on disk with identical size and FNV-1a 64-bit hash unless
++ * poplar_stage_force=1 is in boot-args; poplar_stage=0 disables staging.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/dirent.h>
++#include <sys/fcntl.h>
++#include <sys/ioccom.h>
++#include <sys/mount_internal.h>
++#include <sys/namei.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/uio_internal.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++extern int sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx);
++extern int sweet_kern_unlink(const char *path, vfs_context_t ctx);
++extern int sweet_ufs_rootdev(dev_t *dev);
++
++void sweet_stage_unpack(void);
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#define STAGE_MAX_BYTES         (64ULL << 20)
++#define STAGE_READ_CHUNK        (64u * 1024u)
++#define STAGE_WRITE_CHUNK       (1024u * 1024u)
++#define STAGE_TAR_BLOCK         512u
++#define STAGE_FNV_OFFSET        0xcbf29ce484222325ULL
++#define STAGE_FNV_PRIME         0x100000001b3ULL
++
++struct ustar_hdr {
++	char name[100];
++	char mode[8];
++	char uid[8];
++	char gid[8];
++	char size[12];
++	char mtime[12];
++	char chksum[8];
++	char typeflag;
++	char linkname[100];
++	char magic[6];
++	char version[2];
++	char uname[32];
++	char gname[32];
++	char devmajor[8];
++	char devminor[8];
++	char prefix[155];
++	char pad[12];
++};
++
++static uint64_t
++fnv1a_update(uint64_t h, const uint8_t *buf, size_t len)
++{
++	for (size_t i = 0; i < len; i++) {
++		h ^= (uint64_t)buf[i];
++		h *= STAGE_FNV_PRIME;
++	}
++	return h;
++}
++
++static bool
++tar_block_zero(const uint8_t *blk)
++{
++	for (size_t i = 0; i < STAGE_TAR_BLOCK; i++) {
++		if (blk[i] != 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++tar_parse_octal(const char *s, size_t n, uint64_t *out)
++{
++	uint64_t v = 0;
++	size_t i = 0;
++	bool any = false;
++
++	while (i < n && (s[i] == ' ' || s[i] == '\0')) {
++		i++;
++	}
++	while (i < n && s[i] != '\0' && s[i] != ' ') {
++		if (s[i] < '0' || s[i] > '7') {
++			return false;
++		}
++		v = (v << 3) | (uint64_t)(s[i] - '0');
++		any = true;
++		i++;
++	}
++	*out = v;
++	return any || n > 0;
++}
++
++static bool
++tar_verify_chksum(const uint8_t *blk, const struct ustar_hdr *h)
++{
++	uint64_t want = 0;
++	uint64_t sum = 0;
++
++	if (!tar_parse_octal(h->chksum, sizeof(h->chksum), &want)) {
++		return false;
++	}
++	for (size_t i = 0; i < STAGE_TAR_BLOCK; i++) {
++		if (i >= 148u && i < 156u) {
++			sum += (uint64_t)' ';
++		} else {
++			sum += (uint64_t)blk[i];
++		}
++	}
++	return sum == want;
++}
++
++static bool
++tar_build_poplar_path(const struct ustar_hdr *h, char *out, size_t out_sz)
++{
++	char raw[260];
++	size_t rlen = 0;
++	size_t plen = 0;
++	size_t nlen = 0;
++
++	while (plen < sizeof(h->prefix) && h->prefix[plen] != '\0') {
++		plen++;
++	}
++	while (nlen < sizeof(h->name) && h->name[nlen] != '\0') {
++		nlen++;
++	}
++	if (plen > 0) {
++		if (plen + 1u + nlen >= sizeof(raw)) {
++			return false;
++		}
++		memcpy(raw, h->prefix, plen);
++		raw[plen] = '/';
++		memcpy(raw + plen + 1u, h->name, nlen);
++		rlen = plen + 1u + nlen;
++	} else {
++		if (nlen == 0 || nlen >= sizeof(raw)) {
++			return false;
++		}
++		memcpy(raw, h->name, nlen);
++		rlen = nlen;
++	}
++	raw[rlen] = '\0';
++
++	const char *p = raw;
++	while (p[0] == '.' && p[1] == '/') {
++		p += 2;
++	}
++	while (*p == '/') {
++		return false;
++	}
++	size_t len = strlen(p);
++	while (len > 0 && p[len - 1] == '/') {
++		len--;
++	}
++	if (len == 0 || len + 2u >= out_sz) {
++		return false;
++	}
++	if (!(len == 6u && memcmp(p, "poplar", 6u) == 0) &&
++	    !(len > 7u && memcmp(p, "poplar/", 7u) == 0)) {
++		return false;
++	}
++
++	/* Reject any ".." or empty component. */
++	size_t i = 0;
++	while (i < len) {
++		size_t start = i;
++		while (i < len && p[i] != '/') {
++			i++;
++		}
++		size_t clen = i - start;
++		if (clen == 0 || (clen == 2u && p[start] == '.' && p[start + 1] == '.')) {
++			return false;
++		}
++		if (i < len && p[i] == '/') {
++			i++;
++		}
++	}
++
++	out[0] = '/';
++	memcpy(out + 1, p, len);
++	out[len + 1] = '\0';
++	return true;
++}
++
++static void
++stage_fix_dir_perms(vnode_t vp, vfs_context_t ctx)
++{
++	struct vnode_attr dva;
++	VATTR_INIT(&dva);
++	VATTR_SET(&dva, va_uid, 0);
++	VATTR_SET(&dva, va_gid, 0);
++	VATTR_SET(&dva, va_mode, 0755);
++	(void)vnode_setattr(vp, &dva, ctx);
++}
++
++static int
++stage_mkdir_one(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err == 0) {
++		bool isdir = vnode_isdir(vp);
++		if (isdir) {
++			stage_fix_dir_perms(vp, ctx);
++		}
++		vnode_put(vp);
++		return isdir ? 0 : ENOTDIR;
++	}
++	if (err != ENOENT) {
++		return err;
++	}
++
++	struct nameidata nd;
++	struct vnode_attr va;
++	bzero(&nd, sizeof(nd));
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, 0755);
++
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	err = namei(&nd);
++	if (err != 0) {
++		return err;
++	}
++	vnode_t dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++	if (vp != NULLVP) {
++		err = vnode_isdir(vp) ? 0 : EEXIST;
++	} else {
++		err = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++		if (err == 0 && vp != NULLVP) {
++			stage_fix_dir_perms(vp, ctx);
++		}
++	}
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	return err;
++}
++
++static int
++stage_mkdir_chown(const char *path, uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err == 0) {
++		bool isdir = vnode_isdir(vp);
++		if (isdir) {
++			struct vnode_attr dva;
++			VATTR_INIT(&dva);
++			VATTR_SET(&dva, va_uid, uid);
++			VATTR_SET(&dva, va_gid, gid);
++			VATTR_SET(&dva, va_mode, mode);
++			(void)vnode_setattr(vp, &dva, ctx);
++		}
++		vnode_put(vp);
++		return isdir ? 0 : ENOTDIR;
++	}
++	if (err != ENOENT) {
++		return err;
++	}
++
++	struct nameidata nd;
++	struct vnode_attr va;
++	bzero(&nd, sizeof(nd));
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, mode);
++
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	err = namei(&nd);
++	if (err != 0) {
++		return err;
++	}
++	vnode_t dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++	if (vp != NULLVP) {
++		err = vnode_isdir(vp) ? 0 : EEXIST;
++	} else {
++		err = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++		if (err == 0 && vp != NULLVP) {
++			struct vnode_attr dva;
++			VATTR_INIT(&dva);
++			VATTR_SET(&dva, va_uid, uid);
++			VATTR_SET(&dva, va_gid, gid);
++			VATTR_SET(&dva, va_mode, mode);
++			(void)vnode_setattr(vp, &dva, ctx);
++		}
++	}
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	return err;
++}
++
++static int
++stage_ensure_parents(const char *fullpath, vfs_context_t ctx)
++{
++	char tmp[256];
++	size_t len = strlcpy(tmp, fullpath, sizeof(tmp));
++	if (len >= sizeof(tmp)) {
++		return ENAMETOOLONG;
++	}
++	for (size_t i = 1; i < len; i++) {
++		if (tmp[i] == '/') {
++			tmp[i] = '\0';
++			int err = stage_mkdir_one(tmp, ctx);
++			tmp[i] = '/';
++			if (err != 0) {
++				return err;
++			}
++		}
++	}
++	return 0;
++}
++
++static bool
++stage_file_matches(const char *fullpath, uint64_t fsize, uint64_t want_hash, uint8_t *rbuf, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_open(fullpath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return false;
++	}
++	bool match = false;
++	off_t cur_sz = 0;
++	if (vnode_isreg(vp) && vnode_size(vp, &cur_sz, ctx) == 0 && (uint64_t)cur_sz == fsize) {
++		uint64_t h = STAGE_FNV_OFFSET;
++		uint64_t off = 0;
++		bool ok = true;
++		while (off < fsize) {
++			uint32_t chunk = (fsize - off) > STAGE_READ_CHUNK ? STAGE_READ_CHUNK : (uint32_t)(fsize - off);
++			int resid = 0;
++			int err = vn_rdwr(UIO_READ, vp, (caddr_t)rbuf, (int)chunk, (off_t)off,
++			    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (err != 0 || resid != 0) {
++				ok = false;
++				break;
++			}
++			h = fnv1a_update(h, rbuf, chunk);
++			off += chunk;
++		}
++		match = ok && (h == want_hash);
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return match;
++}
++
++static int
++stage_write_file(const char *fullpath, const uint8_t *data, uint64_t fsize, mode_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_open(fullpath, O_CREAT | FWRITE | O_NOFOLLOW, (int)mode, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	err = vnode_setsize(vp, (off_t)0, 0, ctx);
++	if (err == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		VATTR_SET(&va, va_mode, mode);
++		(void)vnode_setattr(vp, &va, ctx);
++
++		uint64_t off = 0;
++		while (off < fsize) {
++			uint32_t chunk = (fsize - off) > STAGE_WRITE_CHUNK ? STAGE_WRITE_CHUNK : (uint32_t)(fsize - off);
++			int resid = 0;
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)(data + off), (int)chunk, (off_t)off,
++			    UIO_SYSSPACE, IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (err != 0 || resid != 0) {
++				if (err == 0) {
++					err = EIO;
++				}
++				break;
++			}
++			off += chunk;
++		}
++	}
++	if (err == 0) {
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	(void)vnode_close(vp, FWRITE | FWASWRITTEN, ctx);
++	return err;
++}
++
++static int
++stage_copy_file_if_needed(const char *src, const char *dst, mode_t mode, uint8_t *rbuf, vfs_context_t ctx)
++{
++	vnode_t svp = NULLVP;
++	int err = vnode_open(src, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &svp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	off_t sz = 0;
++	if (!vnode_isreg(svp) || vnode_size(svp, &sz, ctx) != 0 || sz < 0 || sz > (2LL << 20)) {
++		(void)vnode_close(svp, FREAD, ctx);
++		return EINVAL;
++	}
++	size_t fsize = (size_t)sz;
++	uint8_t *buf = fsize > 0 ? (uint8_t *)kalloc_data(fsize, Z_WAITOK) : NULL;
++	if (fsize > 0 && buf == NULL) {
++		(void)vnode_close(svp, FREAD, ctx);
++		return ENOMEM;
++	}
++	size_t off = 0;
++	while (off < fsize) {
++		uint32_t chunk = (fsize - off) > STAGE_READ_CHUNK ? STAGE_READ_CHUNK : (uint32_t)(fsize - off);
++		int resid = 0;
++		err = vn_rdwr(UIO_READ, svp, (caddr_t)(buf + off), (int)chunk, (off_t)off,
++		    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err != 0 || resid != 0) {
++			if (err == 0) {
++				err = EIO;
++			}
++			break;
++		}
++		off += chunk;
++	}
++	(void)vnode_close(svp, FREAD, ctx);
++	if (err == 0) {
++		uint64_t want_hash = fnv1a_update(STAGE_FNV_OFFSET, buf, fsize);
++		if (!stage_file_matches(dst, (uint64_t)fsize, want_hash, rbuf, ctx)) {
++			err = stage_write_file(dst, buf, (uint64_t)fsize, mode, ctx);
++		}
++	}
++	if (buf != NULL) {
++		kfree_data(buf, fsize);
++	}
++	return err;
++}
++
++#define STAGE_LS_MARKER         "/poplar/.d14f2_ls_reset"
++#define STAGE_LS_OLD_MARKER     "/poplar/.d14f_ls_reset"
++#define STAGE_LS_OLD_MARKER2    "/poplar/.d14e_ls_reset"
++#define STAGE_LS_SUBSTR         "com.apple.LaunchServices"
++#define STAGE_DIR_BUF_BYTES     8192u
++#define STAGE_NAME_MAX          128u
++#define STAGE_LIST_MAX          128u
++
++static const char *const stage_stock_apps[] = {
++	"AppleTV.app",
++	"Books.app",
++	"Bridge.app",
++	"Calculator.app",
++	"Compass.app",
++	"Contacts.app",
++	"FaceTime.app",
++	"Files.app",
++	"FindMy.app",
++	"Fitness.app",
++	"Freeform.app",
++	"Health.app",
++	"Home.app",
++	"Magnifier.app",
++	"Maps.app",
++	"Measure.app",
++	"MobileCal.app",
++	"MobileMail.app",
++	"MobileNotes.app",
++	"MobileStore.app",
++	"MobileTimer.app",
++	"Music.app",
++	"News.app",
++	"Passbook.app",
++	"Podcasts.app",
++	"Reminders.app",
++	"SequoiaTranslator.app",
++	"Shortcuts.app",
++	"Stocks.app",
++	"Tips.app",
++	"VoiceMemos.app",
++	"Weather.app",
++};
++
++static bool
++stage_path_exists(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return true;
++	}
++	return false;
++}
++
++static uint32_t
++stage_collect_dir(const char *dirpath, const char *substr, bool dirs_only,
++    char (*names)[STAGE_NAME_MAX], uint32_t max_names, vfs_context_t ctx)
++{
++	vnode_t dvp = NULLVP;
++	if (vnode_open(dirpath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) != 0) {
++		return 0;
++	}
++	if (!vnode_isdir(dvp)) {
++		(void)vnode_close(dvp, FREAD, ctx);
++		return 0;
++	}
++
++	uint8_t *dbuf = (uint8_t *)kalloc_data(STAGE_DIR_BUF_BYTES, Z_WAITOK);
++	if (dbuf == NULL) {
++		(void)vnode_close(dvp, FREAD, ctx);
++		return 0;
++	}
++
++	size_t slen = substr != NULL ? strlen(substr) : 0;
++	uint32_t count = 0;
++	off_t off = 0;
++	int eofflag = 0;
++
++	for (uint32_t pass = 0; pass < 64u && !eofflag && count < max_names; pass++) {
++		uio_t auio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			break;
++		}
++		uio_addiov(auio, (user_addr_t)(uintptr_t)dbuf, STAGE_DIR_BUF_BYTES);
++		int numdirent = 0;
++		int err = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx);
++		off = uio_offset(auio);
++		size_t got = STAGE_DIR_BUF_BYTES - (size_t)uio_resid(auio);
++		uio_free(auio);
++		if (err != 0 || got == 0) {
++			break;
++		}
++
++		size_t pos = 0;
++		while (pos + offsetof(struct dirent, d_name) <= got && count < max_names) {
++			const struct dirent *dep = (const struct dirent *)(dbuf + pos);
++			if (dep->d_reclen < offsetof(struct dirent, d_name) + 1u ||
++			    pos + dep->d_reclen > got) {
++				break;
++			}
++			size_t nlen = dep->d_namlen;
++			if (nlen > 0 && nlen < STAGE_NAME_MAX &&
++			    offsetof(struct dirent, d_name) + nlen < dep->d_reclen) {
++				const char *nm = dep->d_name;
++				bool is_dot = (nlen == 1 && nm[0] == '.') ||
++				    (nlen == 2 && nm[0] == '.' && nm[1] == '.');
++				bool type_ok = dirs_only ?
++				    (dep->d_type == DT_DIR || dep->d_type == DT_UNKNOWN) :
++				    (dep->d_type != DT_DIR);
++				bool match_ok = (slen == 0) ||
++				    (nlen >= slen && strnstr(nm, substr, nlen) != NULL);
++				if (!is_dot && type_ok && match_ok) {
++					memcpy(names[count], nm, nlen);
++					names[count][nlen] = '\0';
++					count++;
++				}
++			}
++			pos += dep->d_reclen;
++		}
++	}
++
++	kfree_data(dbuf, STAGE_DIR_BUF_BYTES);
++	(void)vnode_close(dvp, FREAD, ctx);
++	return count;
++}
++
++static uint32_t
++stage_unlink_matching_in_dir(const char *dirpath, const char *substr,
++    char (*names)[STAGE_NAME_MAX], vfs_context_t ctx)
++{
++	uint32_t cleared = 0;
++	uint32_t n = stage_collect_dir(dirpath, substr, false, names, STAGE_LIST_MAX, ctx);
++	char full[384];
++
++	for (uint32_t i = 0; i < n; i++) {
++		int len = snprintf(full, sizeof(full), "%s/%s", dirpath, names[i]);
++		if (len > 0 && (size_t)len < sizeof(full)) {
++			if (sweet_kern_unlink(full, ctx) == 0) {
++				cleared++;
++			}
++		}
++	}
++	return cleared;
++}
++
++static uint32_t
++stage_scan_uuid_caches(const char *containers_root, const char *substr,
++    char (*uuids)[STAGE_NAME_MAX], char (*names)[STAGE_NAME_MAX], vfs_context_t ctx)
++{
++	uint32_t cleared = 0;
++	uint32_t nuuids = stage_collect_dir(containers_root, NULL, true, uuids, STAGE_LIST_MAX, ctx);
++	char cdir[384];
++
++	for (uint32_t i = 0; i < nuuids; i++) {
++		int len = snprintf(cdir, sizeof(cdir), "%s/%s/Library/Caches",
++		    containers_root, uuids[i]);
++		if (len > 0 && (size_t)len < sizeof(cdir)) {
++			cleared += stage_unlink_matching_in_dir(cdir, substr, names, ctx);
++		}
++	}
++	return cleared;
++}
++
++static void
++stage_unpack_tar(vfs_context_t ctx)
++{
++	uint32_t enable = 1u;
++	uint32_t force = 0u;
++	(void)PE_parse_boot_argn("poplar_stage", &enable, sizeof(enable));
++	(void)PE_parse_boot_argn("poplar_stage_force", &force, sizeof(force));
++	if (enable == 0u) {
++		return;
++	}
++
++	DTEntry mm = NULL;
++	const uint64_t *range = NULL;
++	unsigned int rsize = 0;
++	if (SecureDTLookupEntry(NULL, "chosen/memory-map", &mm) != kSuccess ||
++	    SecureDTGetProperty(mm, "PoplarStage", (void const **)&range, &rsize) != kSuccess ||
++	    range == NULL || rsize != 2u * sizeof(uint64_t)) {
++		return;
++	}
++
++	uint64_t paddr = range[0];
++	uint64_t total_len = range[1];
++	if (paddr == 0 || total_len < STAGE_TAR_BLOCK || total_len > STAGE_MAX_BYTES) {
++		printf("SWEET STAGE: [d14g14] invalid PoplarStage range pa=0x%llx len=%llu\n",
++		    (unsigned long long)paddr, (unsigned long long)total_len);
++		return;
++	}
++
++	const uint8_t *base = (const uint8_t *)ml_static_ptovirt((vm_offset_t)paddr);
++	if (base == NULL) {
++		printf("SWEET STAGE: [d14g14] ml_static_ptovirt(0x%llx) failed\n", (unsigned long long)paddr);
++		return;
++	}
++
++	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
++	if (rbuf == NULL) {
++		printf("SWEET STAGE: [d14g14] kalloc_data(%u) failed\n", STAGE_READ_CHUNK);
++		return;
++	}
++
++	uint32_t wrote = 0;
++	uint32_t skipped = 0;
++	uint32_t errors = 0;
++	uint64_t wrote_bytes = 0;
++	uint64_t pos = 0;
++	int zero_blocks = 0;
++
++	while (pos + STAGE_TAR_BLOCK <= total_len) {
++		const uint8_t *blk = base + pos;
++		if (tar_block_zero(blk)) {
++			zero_blocks++;
++			pos += STAGE_TAR_BLOCK;
++			if (zero_blocks >= 2) {
++				break;
++			}
++			continue;
++		}
++		zero_blocks = 0;
++
++		const struct ustar_hdr *h = (const struct ustar_hdr *)blk;
++		if (!tar_verify_chksum(blk, h)) {
++			printf("SWEET STAGE: [d14g14] bad tar checksum at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++
++		uint64_t fsize = 0;
++		uint64_t fmode = 0755u;
++		if (!tar_parse_octal(h->size, sizeof(h->size), &fsize)) {
++			printf("SWEET STAGE: [d14g14] bad tar size at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++		(void)tar_parse_octal(h->mode, sizeof(h->mode), &fmode);
++
++		uint64_t data_off = pos + STAGE_TAR_BLOCK;
++		uint64_t padded = (fsize + STAGE_TAR_BLOCK - 1u) & ~((uint64_t)STAGE_TAR_BLOCK - 1u);
++		if (data_off + padded > total_len) {
++			printf("SWEET STAGE: [d14g14] truncated tar entry at offset %llu\n", (unsigned long long)pos);
++			errors++;
++			break;
++		}
++		pos = data_off + padded;
++
++		/* Skip PAX extended headers safely if present. */
++		if (h->typeflag == 'x' || h->typeflag == 'g') {
++			continue;
++		}
++		if (h->typeflag != '5' && h->typeflag != '0' && h->typeflag != '\0') {
++			continue;
++		}
++
++		char fullpath[256];
++		if (!tar_build_poplar_path(h, fullpath, sizeof(fullpath))) {
++			printf("SWEET STAGE: [d14g14] rejected unsafe tar path\n");
++			errors++;
++			continue;
++		}
++
++		if (h->typeflag == '5') {
++			int derr = stage_ensure_parents(fullpath, ctx);
++			if (derr == 0) {
++				derr = stage_mkdir_one(fullpath, ctx);
++			}
++			if (derr != 0) {
++				printf("SWEET STAGE: [d14g14] mkdir %s failed (%d)\n", fullpath, derr);
++				errors++;
++			}
++			continue;
++		}
++
++		int perr = stage_ensure_parents(fullpath, ctx);
++		if (perr != 0) {
++			printf("SWEET STAGE: [d14g14] parent dirs for %s failed (%d)\n", fullpath, perr);
++			errors++;
++			continue;
++		}
++
++		const uint8_t *payload = base + data_off;
++		uint64_t want_hash = fnv1a_update(STAGE_FNV_OFFSET, payload, (size_t)fsize);
++		if (force == 0u && stage_file_matches(fullpath, fsize, want_hash, rbuf, ctx)) {
++			skipped++;
++			continue;
++		}
++
++		mode_t mode = (mode_t)((fmode & 0777u) != 0u ? (fmode & 0777u) : 0755u);
++		int werr = stage_write_file(fullpath, payload, fsize, mode, ctx);
++		if (werr != 0) {
++			printf("SWEET STAGE: [d14g14] write %s (%llu B) failed (%d)\n",
++			    fullpath, (unsigned long long)fsize, werr);
++			errors++;
++		} else {
++			wrote++;
++			wrote_bytes += fsize;
++		}
++	}
++
++	kfree_data(rbuf, STAGE_READ_CHUNK);
++	printf("SWEET STAGE: [d14g14] /poplar ready (wrote=%u skipped=%u errors=%u bytes=%llu)\n",
++	    wrote, skipped, errors, (unsigned long long)wrote_bytes);
++}
++
++static void
++stage_apps_and_ls(vfs_context_t ctx)
++{
++	uint32_t stage_apps = 1u;
++	uint32_t reset_ls = 0u;
++	uint32_t moved = 0;
++	uint32_t already = 0;
++	uint32_t app_errs = 0;
++	uint32_t ls_cleared = 0;
++	uint32_t sb_cleared = 0;
++	uint32_t chrono_cleared = 0;
++
++	(void)PE_parse_boot_argn("poplar_stage_apps", &stage_apps, sizeof(stage_apps));
++	(void)PE_parse_boot_argn("poplar_reset_ls", &reset_ls, sizeof(reset_ls));
++
++	if (stage_apps != 0u) {
++		char src[256];
++		char dst[256];
++		for (size_t i = 0; i < sizeof(stage_stock_apps) / sizeof(stage_stock_apps[0]); i++) {
++			snprintf(dst, sizeof(dst), "/Applications/%s", stage_stock_apps[i]);
++			if (stage_path_exists(dst, ctx)) {
++				already++;
++				continue;
++			}
++			snprintf(src, sizeof(src), "/private/var/staged_system_apps/%s", stage_stock_apps[i]);
++			if (!stage_path_exists(src, ctx)) {
++				continue;
++			}
++			int rerr = sweet_kern_rename(src, dst, ctx);
++			if (rerr == 0) {
++				moved++;
++			} else {
++				printf("SWEET STAGE: [d14g14] rename %s -> %s failed (%d)\n", src, dst, rerr);
++				app_errs++;
++			}
++		}
++	}
++
++	bool need_ls_reset = (reset_ls != 0u) || (moved > 0u) || !stage_path_exists(STAGE_LS_MARKER, ctx);
++	if (need_ls_reset) {
++		(void)sweet_kern_unlink(STAGE_LS_OLD_MARKER, ctx);
++		(void)sweet_kern_unlink(STAGE_LS_OLD_MARKER2, ctx);
++		size_t list_bytes = STAGE_LIST_MAX * STAGE_NAME_MAX;
++		char (*names)[STAGE_NAME_MAX] = (char (*)[STAGE_NAME_MAX])kalloc_data(list_bytes, Z_WAITOK);
++		char (*uuids)[STAGE_NAME_MAX] = (char (*)[STAGE_NAME_MAX])kalloc_data(list_bytes, Z_WAITOK);
++		if (names != NULL && uuids != NULL) {
++			ls_cleared += stage_unlink_matching_in_dir("/private/var/db/lsd", "", names, ctx);
++			ls_cleared += stage_unlink_matching_in_dir("/private/var/mobile/Library/Caches",
++			    STAGE_LS_SUBSTR, names, ctx);
++			ls_cleared += stage_scan_uuid_caches(
++			    "/private/var/mobile/Containers/Data/InternalDaemon",
++			    STAGE_LS_SUBSTR, uuids, names, ctx);
++			ls_cleared += stage_scan_uuid_caches(
++			    "/private/var/containers/Data/InternalDaemon",
++			    STAGE_LS_SUBSTR, uuids, names, ctx);
++			ls_cleared += stage_scan_uuid_caches(
++			    "/private/var/containers/Data/System",
++			    STAGE_LS_SUBSTR, uuids, names, ctx);
++
++			static const char *const sb_files[] = {
++				"/private/var/mobile/Library/SpringBoard/IconState.plist",
++				"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
++				"/private/var/mobile/Library/Caches/com.apple.mobile.installation.plist",
++			};
++			for (size_t i = 0; i < sizeof(sb_files) / sizeof(sb_files[0]); i++) {
++				if (sweet_kern_unlink(sb_files[i], ctx) == 0) {
++					sb_cleared++;
++				}
++			}
++
++			chrono_cleared += stage_unlink_matching_in_dir("/private/var/mobile/Library/chronod",
++			    "", names, ctx);
++			uint32_t csubs = stage_collect_dir("/private/var/mobile/Library/chronod",
++			    NULL, true, uuids, STAGE_LIST_MAX, ctx);
++			char sdir[384];
++			for (uint32_t i = 0; i < csubs; i++) {
++				int len = snprintf(sdir, sizeof(sdir),
++				    "/private/var/mobile/Library/chronod/%s", uuids[i]);
++				if (len > 0 && (size_t)len < sizeof(sdir)) {
++					chrono_cleared += stage_unlink_matching_in_dir(sdir, "", names, ctx);
++				}
++			}
++		}
++		if (uuids != NULL) {
++			kfree_data(uuids, list_bytes);
++		}
++		if (names != NULL) {
++			kfree_data(names, list_bytes);
++		}
++		if (stage_mkdir_one("/poplar", ctx) == 0) {
++			(void)stage_write_file(STAGE_LS_MARKER, (const uint8_t *)"ok\n", 3u, 0644, ctx);
++		}
++	}
++
++	printf("SWEET STAGE: [d14g14] stock apps moved=%u already=%u err=%u ls_cleared=%u sb_cleared=%u chrono_cleared=%u\n",
++	    moved, already, app_errs, ls_cleared, sb_cleared, chrono_cleared);
++}
++
++static void
++stage_fix_tmp_and_audio(vfs_context_t ctx)
++{
++	int mobile_tmp_ok = 0;
++	uint32_t hal_moved = 0;
++	int poplar_audio_ok = 0;
++	int virtual_audio_ok = 0;
++
++	(void)stage_mkdir_chown("/private/var/tmp", 0, 0, 01777, ctx);
++	if (stage_path_exists("/private/var/mobile", ctx)) {
++		if (stage_mkdir_chown("/private/var/mobile/tmp", 501, 501, 01777, ctx) == 0) {
++			mobile_tmp_ok = 1;
++		}
++	}
++
++	uint32_t stage_audio = 1u;
++	uint32_t want_va = 1u;  /* Darwin routes all sound, and a player's clock, through it */
++	uint32_t stage_posters = 1u;
++	int aegir_disabled = 0;
++	(void)PE_parse_boot_argn("poplar_stage_audio", &stage_audio, sizeof(stage_audio));
++	(void)PE_parse_boot_argn("poplar_virtual_audio", &want_va, sizeof(want_va));
++	(void)PE_parse_boot_argn("poplar_stage_posters", &stage_posters, sizeof(stage_posters));
++
++	size_t list_bytes = STAGE_LIST_MAX * STAGE_NAME_MAX;
++	char (*names)[STAGE_NAME_MAX] = (char (*)[STAGE_NAME_MAX])kalloc_data(list_bytes, Z_WAITOK);
++	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
++
++	const char *src_bin = "/poplar/lib/PoplarAudio.driver/PoplarAudio";
++	const char *src_plist = "/poplar/lib/PoplarAudio.driver/Info.plist";
++	const char *src_cs = "/poplar/lib/PoplarAudio.driver/_CodeSignature/CodeResources";
++	const char *dst_drv = "/System/Library/Audio/Plug-Ins/HAL/PoplarAudio.driver";
++	const char *dst_bin = "/System/Library/Audio/Plug-Ins/HAL/PoplarAudio.driver/PoplarAudio";
++	const char *dst_plist = "/System/Library/Audio/Plug-Ins/HAL/PoplarAudio.driver/Info.plist";
++	const char *dst_csdir = "/System/Library/Audio/Plug-Ins/HAL/PoplarAudio.driver/_CodeSignature";
++	const char *dst_cs = "/System/Library/Audio/Plug-Ins/HAL/PoplarAudio.driver/_CodeSignature/CodeResources";
++	const char *hal_dir = "/System/Library/Audio/Plug-Ins/HAL";
++	const char *hal_dis = "/System/Library/Audio/Plug-Ins/HAL.disabled";
++	const char *va_on = "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin";
++	const char *va_off = "/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin";
++
++	if (names != NULL && rbuf != NULL) {
++		if (stage_audio != 0u &&
++		    stage_path_exists(src_bin, ctx) && stage_path_exists(src_plist, ctx)) {
++			if (stage_mkdir_one(hal_dis, ctx) == 0) {
++				uint32_t n = stage_collect_dir(hal_dir, ".driver", true, names, STAGE_LIST_MAX, ctx);
++				char from[384], to[384];
++				for (uint32_t i = 0; i < n; i++) {
++					if (strcmp(names[i], "PoplarAudio.driver") == 0) {
++						continue;
++					}
++					int fl = snprintf(from, sizeof(from), "%s/%s", hal_dir, names[i]);
++					int tl = snprintf(to, sizeof(to), "%s/%s", hal_dis, names[i]);
++					if (fl > 0 && (size_t)fl < sizeof(from) &&
++					    tl > 0 && (size_t)tl < sizeof(to)) {
++						if (!stage_path_exists(to, ctx) && sweet_kern_rename(from, to, ctx) == 0) {
++							hal_moved++;
++						}
++					}
++				}
++			}
++			if (stage_mkdir_one(dst_drv, ctx) == 0) {
++				(void)stage_copy_file_if_needed(src_bin, dst_bin, 0755, rbuf, ctx);
++				(void)stage_copy_file_if_needed(src_plist, dst_plist, 0644, rbuf, ctx);
++				if (stage_path_exists(src_cs, ctx) && stage_mkdir_one(dst_csdir, ctx) == 0) {
++					(void)stage_copy_file_if_needed(src_cs, dst_cs, 0644, rbuf, ctx);
++				}
++			}
++			if (stage_path_exists(dst_bin, ctx) && stage_path_exists(dst_plist, ctx)) {
++				poplar_audio_ok = 1;
++				if (want_va != 0u) {
++					if (!stage_path_exists(va_on, ctx) && stage_path_exists(va_off, ctx)) {
++						if (stage_mkdir_one("/Library/Audio/Plug-Ins/HAL", ctx) == 0) {
++							(void)sweet_kern_rename(va_off, va_on, ctx);
++						}
++					}
++				} else if (stage_path_exists(va_on, ctx) && !stage_path_exists(va_off, ctx)) {
++					if (stage_mkdir_one("/Library/Audio/Plug-Ins/HAL.disabled", ctx) == 0) {
++						(void)sweet_kern_rename(va_on, va_off, ctx);
++					}
++				}
++			}
++		} else if (stage_audio == 0u) {
++			if (stage_path_exists(va_on, ctx) && !stage_path_exists(va_off, ctx)) {
++				if (stage_mkdir_one("/Library/Audio/Plug-Ins/HAL.disabled", ctx) == 0) {
++					(void)sweet_kern_rename(va_on, va_off, ctx);
++				}
++			}
++			uint32_t n = stage_collect_dir(hal_dis, ".driver", true, names, STAGE_LIST_MAX, ctx);
++			char from[384], to[384];
++			for (uint32_t i = 0; i < n; i++) {
++				int fl = snprintf(from, sizeof(from), "%s/%s", hal_dis, names[i]);
++				int tl = snprintf(to, sizeof(to), "%s/%s", hal_dir, names[i]);
++				if (fl > 0 && (size_t)fl < sizeof(from) &&
++				    tl > 0 && (size_t)tl < sizeof(to)) {
++					if (!stage_path_exists(to, ctx) && sweet_kern_rename(from, to, ctx) == 0) {
++						hal_moved++;
++					}
++				}
++			}
++		}
++		if (stage_path_exists(va_on, ctx)) {
++			virtual_audio_ok = 1;
++		}
++	}
++	{
++		const char *ap_on = "/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex";
++		const char *ap_dis_dir = "/System/Library/CoreServices/AegirProxyApp.app/PlugIns.disabled";
++		const char *ap_off = "/System/Library/CoreServices/AegirProxyApp.app/PlugIns.disabled/AegirPoster.appex";
++		if (stage_posters != 0u) {
++			if (stage_path_exists(ap_on, ctx) && !stage_path_exists(ap_off, ctx)) {
++				if (stage_mkdir_one(ap_dis_dir, ctx) == 0) {
++					(void)sweet_kern_rename(ap_on, ap_off, ctx);
++				}
++			}
++		} else {
++			if (stage_path_exists(ap_off, ctx) && !stage_path_exists(ap_on, ctx)) {
++				(void)sweet_kern_rename(ap_off, ap_on, ctx);
++			}
++		}
++		if (!stage_path_exists(ap_on, ctx) && stage_path_exists(ap_off, ctx)) {
++			aegir_disabled = 1;
++		}
++	}
++	if (rbuf != NULL) {
++		kfree_data(rbuf, STAGE_READ_CHUNK);
++	}
++	if (names != NULL) {
++		kfree_data(names, list_bytes);
++	}
++	printf("SWEET STAGE: [d14g14] tmp+audio mobile_tmp=%d hal_moved=%u poplar_audio=%d virtual_audio=%d aegir_disabled=%d\n",
++	    mobile_tmp_ok, hal_moved, poplar_audio_ok, virtual_audio_ok, aegir_disabled);
++}
++
++static void
++stage_install_metal(vfs_context_t ctx)
++{
++	uint32_t metal = 0, staging = 1;
++	(void)PE_parse_boot_argn("metal", &metal, sizeof(metal));
++	(void)PE_parse_boot_argn("poplar_stage", &staging, sizeof(staging));
++	if (metal != 1 || staging == 0) {
++		return;
++	}
++
++	static const char *const dirs[] = {
++		"/System/Library/Extensions/PoplarMetal.bundle",
++		"/System/Library/Extensions/PoplarMetal.bundle/_CodeSignature",
++	};
++	int err = stage_mkdir_one(dirs[0], ctx);
++	if (err == 0) {
++		err = stage_mkdir_one(dirs[1], ctx);
++	}
++	if (err != 0) {
++		printf("STAGE10B.2: Metal bundle directories error=%d\n", err);
++		return;
++	}
++
++	uint8_t *rbuf = (uint8_t *)kalloc_data(STAGE_READ_CHUNK, Z_WAITOK);
++	if (rbuf == NULL) {
++		printf("STAGE10B.2: Metal bundle install error=%d\n", ENOMEM);
++		return;
++	}
++#define METAL_SOURCE "/poplar/lib/PoplarMetal.bundle/"
++#define METAL_TARGET "/System/Library/Extensions/PoplarMetal.bundle/"
++	static const struct {
++		const char *src;
++		const char *dst;
++		mode_t mode;
++	} files[] = {
++		{ METAL_SOURCE "Info.plist", METAL_TARGET "Info.plist", 0644 },
++		{ METAL_SOURCE "_CodeSignature/CodeResources", METAL_TARGET "_CodeSignature/CodeResources", 0644 },
++		{ METAL_SOURCE "PoplarMetal", METAL_TARGET "PoplarMetal", 0755 },
++	};
++#undef METAL_SOURCE
++#undef METAL_TARGET
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		err = stage_copy_file_if_needed(files[i].src, files[i].dst, files[i].mode, rbuf, ctx);
++		if (err != 0) {
++			printf("STAGE10B.2: Metal bundle copy error=%d path=%s\n", err, files[i].dst);
++			break;
++		}
++	}
++	kfree_data(rbuf, STAGE_READ_CHUNK);
++	printf("STAGE10B.2: Metal bundle installed=%d\n", err == 0);
++}
++
++/*
++ * The root image is a 16 GiB volume in a partition of about 52 GiB. Grow it once,
++ * in place, with HFS's own resize (hfs_extendfs: one journal transaction, so a
++ * power cut leaves the old size or the new one). The size leaves room for the
++ * console log at the partition's end, which sweet_ufs.c keeps out of the reported
++ * size as well. The marker is on disk before the attempt: a boot that dies in it is
++ * not repeated. poplar_grow=0 leaves the volume alone.
++ */
++#define STAGE_GROW_BYTES        (48ULL << 30)
++#define STAGE_GROW_MARKER       "/poplar/.grow_tried"
++#define STAGE_HFS_RESIZE        _IOW('h', 2, u_int64_t)         /* HFSIOC_RESIZE_VOLUME */
++
++static void
++stage_grow_root(vfs_context_t ctx)
++{
++	uint32_t on = 1u;
++	u_int64_t size = STAGE_GROW_BYTES;
++	uint64_t before;
++	dev_t dev = NODEV;
++	mount_t mp = vnode_mount(rootvnode);
++	struct vfsstatfs *st = vfs_statfs(mp);
++
++	PE_parse_boot_argn("poplar_grow", &on, sizeof(on));
++	if (on == 0u || strcmp(st->f_fstypename, "hfs") != 0 || sweet_ufs_rootdev(&dev) != 0 || dev != rootdev ||
++	    vfs_update_vfsstat(mp, ctx, VFS_KERNEL_EVENT) != 0) {
++		printf("SWEET GROW: [10C.23] volume left as it is (on=%u, %s on %s)\n", on, st->f_fstypename,
++		    st->f_mntfromname);
++		return;
++	}
++	before = st->f_blocks * st->f_bsize;
++	if (before >= size) {
++		printf("SWEET GROW: [10C.23] volume is %llu MiB, %llu MiB free\n", before >> 20,
++		    st->f_bfree * st->f_bsize >> 20);
++		return;
++	}
++	if (stage_path_exists(STAGE_GROW_MARKER, ctx)) {
++		printf("SWEET GROW: [10C.23] volume is %llu MiB and was tried before, not again\n", before >> 20);
++		return;
++	}
++	int err = stage_write_file(STAGE_GROW_MARKER, (const uint8_t *)"tried\n", 6u, 0644, ctx);
++	if (err == 0) {
++		err = VFS_SYNC(mp, MNT_WAIT, ctx);
++	}
++	if (err != 0) {
++		printf("SWEET GROW: [10C.23] no marker (%d), volume left as it is\n", err);
++		return;
++	}
++	printf("SWEET GROW: [10C.23] volume grows from %llu to %llu MiB\n", before >> 20, size >> 20);
++	err = vnode_getwithref(rootvnode);
++	if (err == 0) {
++		err = VNOP_IOCTL(rootvnode, STAGE_HFS_RESIZE, (caddr_t)&size, 0, ctx);
++		vnode_put(rootvnode);
++	}
++	(void)vfs_update_vfsstat(mp, ctx, VFS_KERNEL_EVENT);
++	printf("SWEET GROW: [10C.23] %s (%d): volume is %llu MiB, %llu MiB free\n", err == 0 ? "done" : "FAILED", err,
++	    st->f_blocks * st->f_bsize >> 20, st->f_bfree * st->f_bsize >> 20);
++}
++
++void
++sweet_stage_unpack(void)
++{
++	static int stage_done;
++	if (__atomic_load_n(&stage_done, __ATOMIC_ACQUIRE) != 0) {
++		return;
++	}
++	if (rootvnode == NULLVP || vnode_vfsisrdonly(rootvnode)) {
++		return;
++	}
++	if (__atomic_exchange_n(&stage_done, 1, __ATOMIC_ACQ_REL) != 0) {
++		return;
++	}
++
++	vfs_context_t ctx = vfs_context_kernel();
++	stage_unpack_tar(ctx);
++	stage_install_metal(ctx);
++	stage_fix_tmp_and_audio(ctx);
++	stage_apps_and_ls(ctx);
++	stage_grow_root(ctx);
++}
++
++#else
++
++void
++sweet_stage_unpack(void)
++{
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 90e68bb..eff3f2b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -824,6 +824,10 @@ vfs_notify_mount(vnode_t pdvp)
+  * Returns:        0                       Success
+  *                !0                       Not success
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_stage_unpack(void);
++#endif
++
+ boolean_t root_fs_upgrade_try = FALSE;
+ 
+ int
+@@ -984,6 +988,12 @@ out:
+ 		nameidone(&nd);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (error == 0 && rootvnode != NULLVP && !vnode_vfsisrdonly(rootvnode)) {
++		sweet_stage_unpack();
++	}
++#endif
++
+ 	return error;
+ }
+ 
+@@ -14579,3 +14589,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx);
++int sweet_kern_unlink(const char *path, vfs_context_t ctx);
++
++int
++sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx)
++{
++	return renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from),
++	    AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
++
++int
++sweet_kern_unlink(const char *path, vfs_context_t ctx)
++{
++	return unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++#endif
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..08d79ab 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2616,7 +2616,7 @@ sweet_iolog(char *name, size_t len)
+ {
+ 	if (!sweet_iolog_parsed) {
+ 		if (!PE_parse_boot_argn("sweetiolog", sweet_iolog_names, sizeof(sweet_iolog_names))) {
+-			strlcpy(sweet_iolog_names, "backboardd,SpringBoard", sizeof(sweet_iolog_names));
++			strlcpy(sweet_iolog_names, "-", sizeof(sweet_iolog_names));
+ 		}
+ 		sweet_iolog_parsed = 1;
+ 	}
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index a20a764..da64e52 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -876,13 +876,17 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 	if (sig == 11 || sig == 10) {
+ 		/* Which mapping the faulting address is in, or which two it falls between. */
+ 		uint64_t far = (uint64_t)saved_state64(ss)->far;
++		if (subcode && strcmp(name, "mediaserverd") == 0) {
++			far = subcode;
++			printf("CRASH [d14g14] media lookup subcode=0x%llx\n", far);
++		}
+ 		vm_map_t map = current_map();
+ 		vm_map_entry_t entry;
+ 		vm_map_lock_read(map);
+ 		bool inside = vm_map_lookup_entry(map, (vm_map_offset_t)far, &entry);
+ 		for (int i = 0; i < 2 && entry != vm_map_to_entry(map); i++) {
+ 			printf("CRASH %s map%s 0x%llx-0x%llx prot %d/%d tag %d\n", name,
+-			    inside && i == 0 ? " (far inside)" : (i == 0 ? " before far" : " after far"),
++			    inside && i == 0 ? " (lookup inside)" : (i == 0 ? " before lookup" : " after lookup"),
+ 			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
+ 			    entry->max_protection, (int)VME_ALIAS(entry));
+ 			if (inside) {
+@@ -1001,7 +1005,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ {
+ 	vm_map_t map = get_task_map(task);
+ 	uint64_t slide = 0;
+-	int tn = 0;
++	int tn = 0, all = 0;
+ 	thread_t thread;
+ 	vm_shared_region_t sr = vm_shared_region_get(task);
+ 
+@@ -1018,6 +1022,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 		int n;
+ 		uint64_t fp;
+ 
++		if (strcmp(name, "ReportCrash") == 0) {
++			/* Stage 10C.32: it uses 7-14% of a core for good, and all its threads seem to wait */
++			struct recount_times_mach times = recount_thread_times(thread);
++
++			printf("SMP %s thread %d: id %llu ran %llu user %llu system ticks, state %#x, waits for %#llx, goes on at %#llx\n",
++			    name, all++, thread->thread_id, times.rtm_user, times.rtm_system, thread->state,
++			    (uint64_t)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), (uint64_t)VM_KERNEL_UNSLIDE(thread->continuation));
++		}
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 67c5f79..4731f9b 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -87,6 +87,7 @@
+  */
+ 
+ #include <mach/mach_types.h>
++#include <mach/message.h>
+ #include <mach/boolean.h>
+ #include <mach/host_priv.h>
+ #include <mach/machine/vm_types.h>
+@@ -7502,7 +7503,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS(void)
+ 
+ 	kr = send_resource_violation(send_cpu_wakes_violation, task, &lei,
+ 	    fatal ? kRNFatalLimitFlag : 0);
+-	if (kr) {
++	if (kr && kr != MACH_SEND_INVALID_DEST && kr != MACH_SEND_TIMED_OUT) {
+ 		printf("send_resource_violation(CPU wakes, ...): error %#x\n", kr);
+ 	}
+ 
+@@ -7736,7 +7737,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MUCH_IO(int flavor)
+ 	    pid, flavor, (lei.lei_balance / (1024 * 1024)), (lei.lei_limit / (1024 * 1024)), (lei.lei_refill_period / NSEC_PER_SEC));
+ 
+ 	kr = send_resource_violation(send_disk_writes_violation, task, &lei, kRNFlagsNone);
+-	if (kr) {
++	if (kr && kr != MACH_SEND_INVALID_DEST && kr != MACH_SEND_TIMED_OUT) {
+ 		printf("send_resource_violation(disk_writes, ...): error %#x\n", kr);
+ 	}
+ 
+diff --git a/bsd/sweet_hfs/core/hfs_resize.c b/bsd/sweet_hfs/core/hfs_resize.c
+--- a/bsd/sweet_hfs/core/hfs_resize.c
++++ b/bsd/sweet_hfs/core/hfs_resize.c
+@@ -245,7 +245,10 @@ hfs_extendfs(struct hfsmount *hfsmp, u_int64_t newsize, vfs_context_t context)
+ 	overage_blocks = MIN (overage_blocks, newblkcnt);
+    	overage_blocks -= vcb->totalBlocks;
+     
+-	BlockMarkFreeUnused(vcb, vcb->totalBlocks, overage_blocks);
++	/* a bitmap that ends with the volume has no such bits, and no block to read for them */
++	if (overage_blocks > 0) {
++		BlockMarkFreeUnused(vcb, vcb->totalBlocks, overage_blocks);
++	}
+     
+ 	if (bitmapblks > 0) {
+ 		daddr64_t blkno;

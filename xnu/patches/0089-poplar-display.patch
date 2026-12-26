@@ -1,0 +1,3248 @@
+The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..4636e46 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1,3 +1,4 @@
++extern "C" unsigned int poplar_video_seen;
+ /*
+  * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
+  * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
+@@ -26,7 +27,7 @@
+  *
+  * SwapEnd copies the enabled layers' surfaces into the panel memory (no
+  * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
+- * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
++ * sends (count, mach_absolute_time, period) as 32-bit halves to clients that
+  * enabled it, through the port they registered (IOConnectSetNotificationPort).
+  *
+  * The panel memory itself is published as an IOSurface and returned as the
+@@ -36,7 +37,11 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" void sweet_cpufreq_frame_boost(void);        /* bsd/dev/sweet_cpufreq.c */
++bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
++int poplar_gpu_sender(uint32_t fence, char name[20]);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -49,8 +54,25 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <mach/vm_param.h>
++#include <vm/memory_types.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSNumber.h>
+ #include <sys/proc.h>
+ 
++extern "C" {
++vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++void sweet_fb_panic_unflip(void);
++unsigned sweet_fb_panels_free(void);
++int sweet_spmi_wled_init(uint16_t *boot_level_out);
++int sweet_spmi_wled_set(uint16_t level_12b, bool enable);
++}
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -62,10 +84,17 @@ enum {
+ 	kSweetFBIsMainDisplay           = 18,
+ 	kSweetFBGetDotPitch             = 28,
+ 	kSweetFBNotifications           = 72,
++	kSweetFBGetBlock                = 79,
+ };
+ 
++#define SWEET_FB_TIMING_ID              1
++#define SWEET_FB_COLOR_ID               1
++
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+ #define SWEET_FB_LAYERS                 4
++/* A record as kept here: the swap, and then the fence each layer was drawn by when it was given. */
++#define SWEET_FB_FENCES                 SWEET_FB_SWAP_REC_SIZE
++#define SWEET_FB_KEPT_REC_SIZE          (SWEET_FB_FENCES + 4 * SWEET_FB_LAYERS)
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+@@ -79,8 +108,160 @@ enum {
+  * Boot-arg sweetfb_native=1 presents the real panel size instead.
+  */
+ #define SWEET_FB_LOGICAL_W              1125
+-#define SWEET_FB_LOGICAL_H              2436
++/* poplar's panel is 9:16, where an iPhone X's 2436 rows come out squashed by a fifth. The width is what
++ * UIKit knows the screen by (1125 pixels at 3x), so that stays: 375x667 points, as on an iPhone 8. */
++#define SWEET_FB_LOGICAL_H              2001
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
++#define SWEET_FB_VSYNC_NS               16666667ULL
++#define SWEET_FB_SLOTS                  3u
++#define SWEET_FB_SLOT_STRIDE            0x00800000ULL
++/*
++ * The GPU shrinks the picture to the panel's size, into two buffers of its own that are then shown as
++ * they are; backboardd (userland/gpu/eagl.c) has one for each of its two display surfaces. They take the
++ * third slot's place and what is behind it in the 36 MB at 0x9d400000: their rows are a multiple of 256
++ * bytes, and 64 spare ones follow each. The CPU is left two slots, for whatever they do not hold.
++ */
++#define SWEET_FB_PANELS                 2u
++#define SWEET_FB_SCANS                  (2u + SWEET_FB_PANELS)
++#define SWEET_FB_PANEL_ROW              4352u
++#define SWEET_FB_PANEL_SPARE            64u
++#define SWEET_FB_PANEL_SIZE             (SWEET_FB_PANEL_ROW * (1920ULL + SWEET_FB_PANEL_SPARE))
++#define SWEET_FB_REGION_SIZE            0x02400000ULL
++#define SWEET_FB_NO_SLOT                (~0u)
++#define SWEET_FB_MAX_NITS               500u
++
++static void
++sweet_hold(SweetSurface *s, bool on)
++{
++	if (s != NULL && s->state != NULL) {
++		OSAddAtomic64(on ? 1 : -1,
++		    (volatile SInt64 *)((uint8_t *)s->state->getBytesNoCopy() + 0x18));
++	}
++}
++
++static void
++sweet_hold_release(SweetSurface **set)
++{
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if (set[i] != NULL) {
++			sweet_hold(set[i], false);
++			set[i]->release();
++			set[i] = NULL;
++		}
++	}
++}
++
++/* `n` premultiplied pixels laid over what is there by their alpha, as CoreAnimation
++ * renders them. A channel is at most its alpha, so no sum leaves its byte. */
++static void
++sweet_over(uint32_t *d, const uint32_t *s, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t p = s[i], k = 255u - (p >> 24);
++
++		if (k == 0u) {
++			d[i] = p;
++		} else if (p != 0u) {
++			uint32_t rb = (((d[i] & 0xff00ffu) * k + 0x800080u) >> 8) & 0xff00ffu;
++			uint32_t ga = (((d[i] >> 8) & 0xff00ffu) * k + 0x800080u) & 0xff00ff00u;
++
++			d[i] = p + rb + ga;
++		}
++	}
++}
++
++/*
++ * AppleMobileFileIntegrity IOService + UserClient stand-in (ios-topaz 0151):
++ * ExtensionKit validates /System/Library/xpc/extensions.plist.sig through
++ * IOServiceMatching("AppleMobileFileIntegrity") selector 6 before LaunchServices
++ * registers wallpaper, widget, and file-provider extension points.
++ */
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++public:
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++public:
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn
++AppleMobileFileIntegrity::newUserClient(task_t owningTask, __unused void *securityID,
++    __unused UInt32 type, IOUserClient **handler)
++{
++	AppleMobileFileIntegrityUserClient *client = OSTypeAlloc(AppleMobileFileIntegrityUserClient);
++
++	if (client == NULL || !client->initWithTask(owningTask, NULL, 0) ||
++	    !client->attach(this) || !client->start(this)) {
++		if (client != NULL) {
++			client->detach(this);
++			client->release();
++		}
++		return kIOReturnNoMemory;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args, __unused IOExternalMethodDispatch *dispatch,
++    __unused OSObject *target, __unused void *reference)
++{
++	static uint64_t seen;
++
++	if (selector < 64 && !(seen & (1ULL << selector))) {
++		char name[32];
++		seen |= 1ULL << selector;
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AMFI: user client selector %u from %s (%u scalars, %u bytes in): trusted\n",
++		    selector, name, args->scalarInputCount, args->structureInputSize);
++	}
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleMobileFileIntegrityUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++static void
++sweet_amfi_service_init(void)
++{
++	static bool done;
++	AppleMobileFileIntegrity *amfi;
++
++	if (done) {
++		return;
++	}
++	done = true;
++	amfi = OSTypeAlloc(AppleMobileFileIntegrity);
++	if (amfi == NULL || !amfi->init() || !amfi->attach(IOService::getServiceRoot())) {
++		IOLog("SWEET AMFI: no AppleMobileFileIntegrity service\n");
++		OSSafeReleaseNULL(amfi);
++		return;
++	}
++	amfi->registerService();
++	IOLog("SWEET AMFI: AppleMobileFileIntegrity service published\n");
++}
+ 
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+@@ -96,36 +277,223 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	IOWorkLoop         *fWorkLoop;
+ 	IOTimerEventSource *fVsync;
+ 	uint64_t            fVsyncCount;
++	uint64_t            fLastTick;
++	uint64_t            fVsyncPeriod;
++	AbsoluteTime        fVsyncNext;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	void armVsync(IOTimerEventSource *sender, uint64_t now);
++	void publishModes(void);
++	static void presenterMain(void *self, wait_result_t result);
++	static void restMain(void *self, wait_result_t result);
++	void rest(void);
++	bool restMap(void);
++	bool dsiSend(uint8_t command, uint8_t parameter, uint8_t type, uint8_t flags, bool lowPower);
++	bool dsiCommand(uint8_t command, int parameter, bool lowPower);
++	bool dsiRead(uint8_t command, uint8_t *value);
++	bool panelState(bool asleep, uint8_t *power);
++	bool fPanelSilent;            /* it was asked for its state and did not answer: not asked again */
++	bool fLanesHeld;              /* the clock's lane is to run without a pause, as the boot loader has it */
++	void panelStart(void);
++	bool picturesDone(void);
++	bool picturesMove(void);
++	void picturesReset(bool display);
++	bool picturesRecover(const char *when);
++	void picturesOn(void);
++	void picturesWatch(void);
++	bool panelSleep(void);
++	bool panelWake(void);
++	void presenter(void);
+ 
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	bool          fScale;                   /* scale 1125x2001 -> 1080x1920 */
++	uint16_t     *fScaleX;                  /* precomputed x lookup table */
++	uint16_t     *fScaleY;                  /* precomputed y lookup table */
++	bool          fPresenting;
++	bool          fPresenterOn;             /* async presenter thread running */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
++	IOBufferMemoryDescriptor *fShadowMem; /* cached composition shadow buffer */
++	uintptr_t     fShadow;
++	uint64_t      fSlotPhys[SWEET_FB_SCANS]; /* scanout slots in cont_splash_mem */
++	IOMemoryDescriptor *fExtraDesc[SWEET_FB_SLOTS - 1];
++	IOMemoryMap  *fExtraMap[SWEET_FB_SLOTS - 1];
++	uintptr_t     fSlotPixels[SWEET_FB_SCANS];
++	uint32_t      fSlotRow[SWEET_FB_SCANS];
++	uint32_t      fCpuSlots;        /* 3, or 2 with the GPU's buffers after them */
++	SweetSurface *fPanel[SWEET_FB_PANELS];
++	uint32_t      fPriorIdx;        /* the slot shown before fFlipIdx, until the display has let go of it */
++	volatile uint32_t *fCtl0;       /* MDP5 CTL_0 (0x0c902000) */
++	volatile uint32_t *fVig0;       /* MDP5 VIG_0 (0x0c905000) */
++	bool          fDirect;
++	bool          fFlipReady;
++	uint32_t      fFlipIdx;
+ 	IOLock       *fLock;            /* swaps and client list */
++	IOLock       *fWledLock;        /* serializes PMI8998 WLED updates */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
++	uint32_t      fQueuedSwapID;
++	uint32_t      fPendingSwapID;
++	uint32_t      fPresentedSwapID;
+ 	bool          fConsolePaused;
+-	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fPending[SWEET_FB_KEPT_REC_SIZE];     /* latest swap, not yet shown */
++	SweetSurface *fPendHold[SWEET_FB_LAYERS];           /* in-use holds for fPending */
++	SweetSurface *fLayerHold[SWEET_FB_LAYERS];          /* ... while several layers show, until replaced */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	bool          fResting;       /* the panel is, or may be, asleep: no picture and no light */
++	volatile uint32_t *fDsi;      /* DSI_0, to give the panel commands */
++	volatile uint32_t *fPingpong;
++	IOBufferMemoryDescriptor *fDsiMem;
++	uint32_t      fDsiPhys;
++	uint32_t      fSyncWas, fRefreshWas;
++	volatile uint32_t *fWhole[4];  /* for the record of a hang: the clocks, the MDP's top, its memory port, its SMMU */
++	uint32_t      fRecords;
++	void picturesRecord(const char *when);
++	uint32_t      fStuck;         /* looks in a row that could not get the pictures going again */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	bool          fWledReady;
++	uint16_t      fWledLevel;
++	uint16_t      fWledSavedLevel;
++	uint32_t      fBootBrightness;
++	uint32_t      fLastBrightness;  /* the last that was one, not a token */
++	bool          fBootZeroSeen;
++	bool          fAllowBLZeroDrop;
++	bool          fAllowFBZeroDrop;
++	uint64_t      fLateUntil;
++	bool          fAsyncFlip;
++	bool          fOutstanding;
++	uint32_t      fOutstandingID;
++	uint64_t      fSubmittedAt;
++	bool retireFlip(bool overlap);
++	bool keepLate(SweetSurface **taken);
++	uint32_t bootBrightness(uint32_t fp, bool standalone, bool iomfb = false);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec);
++	struct FrameTiming {
++		uint64_t gpu, scale, copy, pre, post;
++		uint32_t firstSurface;
++		bool gpuTimeout;
++	};
++	bool composeFrame(const uint8_t *rec, uintptr_t dstBase, bool direct, FrameTiming &t);
++	bool waitForFlush(uint32_t &polls, uint32_t &bits);
++	void seedSlot(uintptr_t dst, FrameTiming &t);
++	void makePanels(void);
++	uint32_t freeSlot(void);
++	uint32_t panelOf(const uint8_t *rec);
++	bool panelDrawn(const uint8_t *rec, uint32_t slot, FrameTiming &t);
++	void scan(uint32_t slot);
++	bool present(const uint8_t *rec, uint32_t doneID);
++	void applyBacklight(void);
++	void setBrightnessFixed(uint32_t fp);
++};
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	AppleCLCD *fFB;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++/*
++ * Empty IOAcceleratorES stops QuartzCore CAMetalContextCreate from polling
++ * IOServiceMatching("IOAcceleratorES") 300 x 100 ms (30 s) at backboardd start.
++ * Without MetalPluginName/MetalPluginClassName, MTLRegisterDevices skips it.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
+ };
+ 
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *gSweetFB;
++static volatile uint32_t *gSweetCtl0;
++static volatile uint32_t *gSweetVig0;
++static uint64_t gSweetBasePA;
++static void sweet_sync_thread(void *, wait_result_t);
++/* Stage 10C.31, what rests with the screen off: 1 processors (no faster than 1056 MHz), 2 the GPU, 4 the panel */
++/* bits: 1 the processors, 2 the GPU, 4 the panel (not since Stage 10C.33: the display hung after its pictures were stopped),
++ * 8 less asked of the RPM (Stage 10C.34), 16 one part off after another, once, to measure them (Stages 10C.35 and 36),
++ * 32 Wi-Fi saves power (Stage 10C.36). The panel sleeps again since Stage 10C.36: it is reset when it wakes. */
++static TUNABLE(uint32_t, gScreenRest, "screen_rest", 63);
++extern "C" volatile uint32_t sweet_screen_off, sweet_screen_back;       /* bsd/dev/sweet_cpufreq.c */
++extern "C" bool poplar_gpu_rest(void);
++extern "C" int hakios_sta_rest(bool rest);
++extern "C" int hakios_sta_save(bool save);
++extern "C" bool poplar_panel_pin(void);         /* bsd/dev/sweet_poplar_touch.c */
++extern "C" void poplar_panel_reset(void);
++extern "C" void poplar_clocks_run_say(void);
++extern "C" volatile uint32_t sweet_touch_hold, sweet_touch_sleeps;
++extern "C" void sweet_spmi_rails_say(void);     /* bsd/dev/sweet_spmi.c */
++extern "C" volatile int sweet_battery_ma;
++extern "C" volatile uint32_t sweet_battery_cable, sweet_battery_looks;
++extern "C" bool poplar_rpm_rest(unsigned step, bool low);
++extern "C" void poplar_clocks_look(const char *when);
++static uint32_t gSweetStride;   /* VIG_0's strides as the boot loader set them; 0: they never change */
++
++extern "C" void
++sweet_fb_panic_unflip(void)
++{
++	static int unflipped;
++	if (__atomic_load_n(&unflipped, __ATOMIC_ACQUIRE) != 0) {
++		return;
++	}
++	volatile uint32_t *vig0 = gSweetVig0;
++	volatile uint32_t *ctl0 = gSweetCtl0;
++	uint64_t basePA = gSweetBasePA;
++	if (vig0 == NULL || ctl0 == NULL || basePA == 0) {
++		return;
++	}
++	if (__atomic_exchange_n(&unflipped, 1, __ATOMIC_ACQ_REL) != 0) {
++		return;
++	}
++	if (gSweetStride != 0u) {
++		vig0[0x24 / 4] = gSweetStride;
++	}
++	vig0[0x14 / 4] = (uint32_t)basePA;
++	__asm__ volatile("dsb sy" ::: "memory");
++	ctl0[0x18 / 4] = 0x20001u;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++extern "C" bool
++sweet_fb_show_bgra(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
++{
++	AppleCLCD *fb = gSweetFB;
++	if (fb == NULL || fb->fPixels == 0 || pixels == NULL || width == 0 || height == 0 || rowBytes < width * 4) {
++		return false;
++	}
++	uint32_t copyW = width < fb->fWidth ? width : fb->fWidth;
++	uint32_t copyH = height < fb->fHeight ? height : fb->fHeight;
++	uintptr_t dst = fb->fShadow != 0 ? fb->fShadow : fb->fPixels;
++	for (uint32_t y = 0; y < copyH; y++) {
++		memcpy((void *)(dst + (uint64_t)y * fb->fRowBytes),
++		    pixels + (uint64_t)y * rowBytes, (size_t)copyW * 4);
++	}
++	if (fb->fShadow != 0) {
++		uint32_t idx = (fb->fFlipReady && fb->fFlipIdx < SWEET_FB_SCANS) ? fb->fFlipIdx : 0u;
++		uintptr_t scanVA = fb->fSlotPixels[idx] != 0 ? fb->fSlotPixels[idx] : fb->fPixels;
++		for (uint32_t y = 0; y < fb->fHeight; y++) {
++			memcpy((void *)(scanVA + (uint64_t)y * fb->fSlotRow[idx]),
++			    (const void *)(fb->fShadow + (uint64_t)y * fb->fRowBytes), (size_t)fb->fWidth * 4);
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	return true;
++}
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -149,6 +517,54 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++static void
++sweet_set_number(OSDictionary *d, const char *key, uint64_t value)
++{
++	OSNumber *n = OSNumber::withNumber(value, 32);
++	if (n != NULL) {
++		d->setObject(key, n);
++		n->release();
++	}
++}
++
++static OSDictionary *
++sweet_make_bl_params(uint32_t valFp)
++{
++	OSDictionary *params = OSDictionary::withCapacity(3);
++	OSDictionary *brt = OSDictionary::withCapacity(3);
++	OSDictionary *mnits = OSDictionary::withCapacity(3);
++	OSDictionary *uamps = OSDictionary::withCapacity(3);
++	uint64_t maxFp = (uint64_t)SWEET_FB_MAX_NITS << 16;
++	uint64_t clampedFp = valFp > maxFp ? maxFp : (uint64_t)valFp;
++	uint64_t milliVal = (clampedFp * 1000ULL + 32768ULL) >> 16;
++	if (clampedFp > 0ULL && milliVal < 2000ULL) {
++		milliVal = 2000ULL;
++	}
++	uint64_t microVal = clampedFp > 0ULL ?
++	    (100ULL + (clampedFp * 19900ULL + (maxFp >> 1)) / maxFp) : 0ULL;
++
++	if (params != NULL && brt != NULL && mnits != NULL && uamps != NULL) {
++		sweet_set_number(brt, "min", 0ULL);
++		sweet_set_number(brt, "max", maxFp);
++		sweet_set_number(brt, "value", clampedFp);
++		params->setObject("brightness", brt);
++
++		sweet_set_number(mnits, "min", 2000ULL);
++		sweet_set_number(mnits, "max", (uint64_t)SWEET_FB_MAX_NITS * 1000ULL);
++		sweet_set_number(mnits, "value", milliVal);
++		params->setObject("BrightnessMilliNits", mnits);
++
++		sweet_set_number(uamps, "min", 100ULL);
++		sweet_set_number(uamps, "max", 20000ULL);
++		sweet_set_number(uamps, "value", microVal);
++		params->setObject("BrightnessMicroAmps", uamps);
++	}
++	OSSafeReleaseNULL(brt);
++	OSSafeReleaseNULL(mnits);
++	OSSafeReleaseNULL(uamps);
++	return params;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -157,6 +573,10 @@ AppleCLCD::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	sweet_amfi_service_init();
++	bzero(fPendHold, sizeof(fPendHold));
++	bzero(fLayerHold, sizeof(fLayerHold));
++	bzero(fPending, sizeof(fPending));
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
+@@ -176,48 +596,405 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	int scale = (fHeight <= 1920) ? 1 : 0;
++	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	fScale = !native && (scale != 0) && (fLogicalW != fWidth || fLogicalH != fHeight);
++	fScaleX = NULL;
++	fScaleY = NULL;
++	if (fScale) {
++		fScaleX = IONew(uint16_t, fWidth);
++		fScaleY = IONew(uint16_t, fHeight);
++		if (fScaleX != NULL && fScaleY != NULL) {
++			for (uint32_t px = 0; px < fWidth; px++) {
++				fScaleX[px] = (uint16_t)(((uint64_t)px * fLogicalW) / fWidth);
++			}
++			for (uint32_t py = 0; py < fHeight; py++) {
++				fScaleY[py] = (uint16_t)(((uint64_t)py * fLogicalH) / fHeight);
++			}
++		}
++	}
+ 	fLock = IOLockAlloc();
++	fWledLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	fShadowMem = NULL;
++	fShadow = 0;
++	bzero(fSlotPhys, sizeof(fSlotPhys));
++	bzero(fExtraDesc, sizeof(fExtraDesc));
++	bzero(fExtraMap, sizeof(fExtraMap));
++	bzero(fSlotPixels, sizeof(fSlotPixels));
++	fSlotPhys[0] = fPhys;
++	fSlotPixels[0] = fPixels;
++	for (uint32_t si = 0; si < SWEET_FB_SCANS; si++) {
++		fSlotRow[si] = fRowBytes;
++	}
++	fCpuSlots = SWEET_FB_SLOTS;
++	bzero(fPanel, sizeof(fPanel));
++	fPriorIdx = SWEET_FB_NO_SLOT;
++	fCtl0 = NULL;
++	fVig0 = NULL;
++	fFlipReady = false;
++	fFlipIdx = 0;
++	fQueuedSwapID = 0;
++	fPendingSwapID = 0;
++	fPresentedSwapID = 0;
++	fWledReady = false;
++	fWledLevel = 2048u;
++	fWledSavedLevel = 2048u;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fWledLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
++	uint64_t fbBytes = (uint64_t)fRowBytes * fHeight;
++	fShadowMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut, (vm_size_t)round_page_64(fbBytes), page_size);
++	if (fShadowMem != NULL) {
++		fShadow = (uintptr_t)fShadowMem->getBytesNoCopy();
++		if (fShadow != 0) {
++			memcpy((void *)fShadow, (const void *)fPixels, (size_t)fbBytes);
++		}
++	}
++	uint32_t direct = 1u;
++	(void)PE_parse_boot_argn("sweetfb_direct", &direct, sizeof(direct));
++	fDirect = direct != 0;
++	uint32_t asyncFlip = 1;
++	(void)PE_parse_boot_argn("sweetfb_async", &asyncFlip, sizeof(asyncFlip));
++	fAsyncFlip = asyncFlip != 0;
++	fOutstanding = false;
++	fOutstandingID = 0;
++	fSubmittedAt = 0;
++	uint32_t flipCfg = 1u;
++	(void)PE_parse_boot_argn("sweetfb_flip", &flipCfg, sizeof(flipCfg));
++	uint32_t vigSrc = 0u;
++	if (flipCfg != 0u && fShadow != 0 && fPhys == 0x9d400000ULL && fbBytes <= SWEET_FB_SLOT_STRIDE) {
++		bool slotsOk = true;
++		for (uint32_t si = 1u; si < SWEET_FB_SLOTS; si++) {
++			fSlotPhys[si] = fPhys + (uint64_t)si * SWEET_FB_SLOT_STRIDE;
++			fExtraDesc[si - 1u] = IOMemoryDescriptor::withPhysicalAddress(fSlotPhys[si],
++			    fSurface->allocSize, kIODirectionInOut);
++			fExtraMap[si - 1u] = fExtraDesc[si - 1u] != NULL ?
++			    fExtraDesc[si - 1u]->map(kIOMapWriteCombineCache) : NULL;
++			fSlotPixels[si] = fExtraMap[si - 1u] != NULL ?
++			    (uintptr_t)fExtraMap[si - 1u]->getVirtualAddress() : 0;
++			if (fSlotPixels[si] == 0) {
++				slotsOk = false;
++			}
++		}
++		vm_offset_t mdpVA = slotsOk ? ml_io_map_unmappable(0x0c902000ULL, 0x4000ULL, VM_WIMG_IO) : 0;
++		if (mdpVA != 0 && slotsOk) {
++			fCtl0 = (volatile uint32_t *)mdpVA;
++			fVig0 = (volatile uint32_t *)(mdpVA + 0x3000u);
++			vigSrc = fVig0[0x00 / 4];
++			uint32_t vigAddr = fVig0[0x14 / 4];
++			if (vigAddr == (uint32_t)fPhys && vigSrc != 0u) {
++				for (uint32_t si = 1u; si < SWEET_FB_SLOTS; si++) {
++					memcpy((void *)fSlotPixels[si], (const void *)fShadow, (size_t)fbBytes);
++				}
++				__asm__ volatile("dsb sy" ::: "memory");
++				fFlipReady = true;
++				fFlipIdx = 0u;
++				gSweetCtl0 = fCtl0;
++				gSweetVig0 = fVig0;
++				gSweetBasePA = fPhys;
++				makePanels();
++			}
++		}
++	}
++	IOLog("SWEET FB: [d14g14] triple-buffer flip=%d shadow=%d phys=0x%llx/0x%llx/0x%llx vig0_src=0x%x\n",
++	    fFlipReady ? 1 : 0, fShadow != 0 ? 1 : 0,
++	    fSlotPhys[0], fSlotPhys[1], fSlotPhys[2], vigSrc);
++	uint16_t bootLvl = 2048u;
++	fWledReady = (sweet_spmi_wled_init(&bootLvl) == 0);
++	fWledLevel = bootLvl;
++	fWledSavedLevel = bootLvl != 0u ? bootLvl : 2048u;
++	uint32_t initNits = (uint32_t)(((uint64_t)fWledSavedLevel * SWEET_FB_MAX_NITS + 2047u) / 4095u);
++	if (initNits == 0u) {
++		initNits = 1u;
++	} else if (initNits > SWEET_FB_MAX_NITS) {
++		initNits = SWEET_FB_MAX_NITS;
++	}
++	uint32_t initFp = initNits << 16;
++	fBootBrightness = initFp;
++	fLastBrightness = 0;
++	fBootZeroSeen = false;
++	fAllowBLZeroDrop = false;
++	fAllowFBZeroDrop = false;
++	fLateUntil = 0;
++	setProperty("IOMFBBrightnessLevel", (unsigned long long)initFp, 32);
++	uint32_t blOn = 1u;
++	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
++	if (blOn != 0u) {
++		AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++		if (bl != NULL && bl->init()) {
++			bl->fFB = this;
++			bl->setProperty("backlight-control", true);
++			bl->setProperty("brightness-nits", (unsigned long long)initFp, 32);
++			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++			bl->setProperty("min-nits", (unsigned long long)2u, 32);
++			OSDictionary *params = sweet_make_bl_params(initFp);
++			if (params != NULL) {
++				bl->setProperty("IODisplayParameters", params);
++				params->release();
++			}
++			if (bl->attach(this)) {
++				bl->registerService();
++				IOLog("SWEET FB: [d14g14] AppleARMBacklight published (legacy=1 wled=%d init_nits=%u lvl=%u)\n",
++				    fWledReady ? 1 : 0, initNits, (unsigned)fWledSavedLevel);
++			}
++		}
++		OSSafeReleaseNULL(bl);
++	} else {
++		IOLog("SWEET FB: [d14g14] sweetbl=0: AppleARMBacklight skipped (wled=%d)\n",
++		    fWledReady ? 1 : 0);
++	}
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 10;
++	uint32_t hz = 60;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	uint32_t sync = 0;
++	fLastTick = 0;
++	fPresenting = false;
++	fPresenterOn = false;
++	fStuck = 0;
++	fResting = false;
++	if (!(PE_parse_boot_argn("sweetfb_sync", &sync, sizeof(sync)) && sync != 0)) {
++		thread_t thread = THREAD_NULL;
++		if (kernel_thread_start(&AppleCLCD::presenterMain, this, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++			fPresenterOn = true;
++		}
++	}
++	nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &fVsyncPeriod);
++	uint64_t now = mach_absolute_time();
++	fVsyncNext = (AbsoluteTime)(now + fVsyncPeriod);
++	fVsync->wakeAtTime(fVsyncNext);
++	publishModes();
++	IOLog("SWEET FB: modes published: %ux%u at 60 Hz (hz=%u, presenter=%d)\n",
++	    fLogicalW, fLogicalH, hz, fPresenterOn ? 1 : 0);
++
++	uint32_t te = 1;
++	(void)PE_parse_boot_argn("sweetfb_te", &te, sizeof(te));
++	thread_t syncThread = THREAD_NULL;
++	if (te != 0 && fFlipReady && kernel_thread_start(&sweet_sync_thread, NULL, &syncThread) == KERN_SUCCESS) {
++		thread_deallocate(syncThread);
++	}
++
++	thread_t restThread = THREAD_NULL;
++	if (gScreenRest != 0 && fPresenterOn &&
++	    kernel_thread_start(&AppleCLCD::restMain, this, &restThread) == KERN_SUCCESS) {
++		thread_deallocate(restThread);
++	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	OSDictionary *alignment = OSDictionary::withCapacity(1);
++	if (alignment != NULL) {
++		sweet_set_number(alignment, "PlaneBaseAlignmentLinear", 64);
++		setProperty("DisplayPipePlaneBaseAlignment", alignment);
++		alignment->release();
++	}
++	setProperty("RedwoodWaitsForGPU", true);
++	setProperty("PoplarWaitsForGPU", true);
++	gSweetFB = this;
++	uint32_t accelOn = 0;
++	uint32_t glOn = 1;
++	char injectArg[16];
++	(void)PE_parse_boot_argn("gl", &glOn, sizeof(glOn));
++	if (glOn != 0 &&
++	    ((PE_parse_boot_argn("poplar_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0) ||
++	    (PE_parse_boot_argn("topaz_inject", injectArg, sizeof(injectArg)) && injectArg[0] != 0))) {
++		accelOn = 1;
++	}
++	uint32_t metalOn = 0;
++	(void)PE_parse_boot_argn("metal", &metalOn, sizeof(metalOn));
++	if (metalOn == 1) {
++		accelOn = 1;
++	}
++	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
++	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
++	if (accel != NULL && accel->init()) {
++		accel->setName("sgx");
++		if (metalOn == 1) {
++			accel->setProperty("MetalPluginName", "PoplarMetal");
++			accel->setProperty("MetalPluginClassName", "PoplarMetalDevice");
++		}
++		if (accel->attach(this)) {
++			accel->registerService();
++			IOLog("SWEET FB: IOAcceleratorES published Metal=%u\n", metalOn);
++		}
++	}
++	OSSafeReleaseNULL(accel);
+ 	registerService();
+-	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (scale=%d)\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fScale);
+ 	return true;
+ }
+ 
++void
++AppleCLCD::publishModes(void)
++{
++	OSDictionary *timing = OSDictionary::withCapacity(8);
++	OSDictionary *horizontal = OSDictionary::withCapacity(4);
++	OSDictionary *vertical = OSDictionary::withCapacity(4);
++	OSDictionary *color = OSDictionary::withCapacity(8);
++	OSArray *timings = OSArray::withCapacity(1);
++	OSArray *colors = OSArray::withCapacity(1);
++	const uint32_t rate = 60u << 16;
++
++	if (timing != NULL && horizontal != NULL && vertical != NULL &&
++	    color != NULL && timings != NULL && colors != NULL) {
++		sweet_set_number(color, "ID", SWEET_FB_COLOR_ID);
++		sweet_set_number(color, "PixelEncoding", 0);
++		sweet_set_number(color, "Depth", 8);
++		sweet_set_number(color, "Colorimetry", 1);
++		sweet_set_number(color, "EOTF", 1);
++		sweet_set_number(color, "DynamicRange", 0);
++		sweet_set_number(color, "Score", 1);
++		color->setObject("IsVirtual", kOSBooleanFalse);
++		colors->setObject(color);
++		sweet_set_number(horizontal, "Active", fLogicalW);
++		sweet_set_number(horizontal, "Total", fLogicalW);
++		sweet_set_number(horizontal, "SyncRate", rate);
++		sweet_set_number(horizontal, "PreciseSyncRate", rate);
++		sweet_set_number(vertical, "Active", fLogicalH);
++		sweet_set_number(vertical, "Total", fLogicalH);
++		sweet_set_number(vertical, "SyncRate", rate);
++		sweet_set_number(vertical, "PreciseSyncRate", rate);
++		sweet_set_number(timing, "ID", SWEET_FB_TIMING_ID);
++		sweet_set_number(timing, "Score", 1);
++		timing->setObject("IsVirtual", kOSBooleanFalse);
++		timing->setObject("IsOverscanned", kOSBooleanFalse);
++		timing->setObject("HorizontalAttributes", horizontal);
++		timing->setObject("VerticalAttributes", vertical);
++		timing->setObject("ColorModes", colors);
++		timings->setObject(timing);
++		setProperty("TimingElements", timings);
++		setProperty("ColorElements", colors);
++	}
++	OSSafeReleaseNULL(timings);
++	OSSafeReleaseNULL(colors);
++	OSSafeReleaseNULL(timing);
++	OSSafeReleaseNULL(horizontal);
++	OSSafeReleaseNULL(vertical);
++	OSSafeReleaseNULL(color);
++}
++
++void
++AppleCLCD::armVsync(IOTimerEventSource *sender, uint64_t now)
++{
++	if (fPowerOff && fResting) {
++		/* a dark screen: ten a second, for those who wait for a picture to be over */
++		fVsyncNext = (AbsoluteTime)(now + 6ULL * fVsyncPeriod);
++		sender->wakeAtTime(fVsyncNext);
++		return;
++	}
++	uint64_t next = (uint64_t)fVsyncNext + fVsyncPeriod;
++	if (next <= now || next > now + 2ULL * fVsyncPeriod) {
++		next = now + fVsyncPeriod;
++	}
++	fVsyncNext = (AbsoluteTime)next;
++	sender->wakeAtTime(fVsyncNext);
++}
++
++void
++AppleCLCD::presenterMain(void *self, __unused wait_result_t result)
++{
++	((AppleCLCD *)self)->presenter();
++}
++
++/* A frame the GPU had not finished in time goes back to being the pending one,
++ * with its holds, unless a newer swap or a power off took its place. Dropped,
++ * its swap never completes and backboardd waits for it forever. */
++bool
++AppleCLCD::keepLate(SweetSurface **taken)
++{
++	IOLockLock(fLock);
++	bool keep = !fDirty && !fPowerOff;
++	if (keep) {
++		memcpy(fPendHold, taken, sizeof(fPendHold));
++		fDirty = true;
++	}
++	IOLockUnlock(fLock);
++	return keep;
++}
++
++void
++AppleCLCD::presenter(void)
++{
++	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_KEPT_REC_SIZE);
++	SweetSurface *taken[SWEET_FB_LAYERS];
++	uint32_t tries = 0, lateFrames = 0;
++
++	if (rec == NULL) {
++		return;
++	}
++	for (;;) {
++		IOLockLock(fLock);
++		while (!fDirty || fPowerOff || fResting) {
++			if (fOutstanding) {
++				IOLockUnlock(fLock);
++				/* Recheck for new work between polls so a late swap
++				 * can use the free slot while CTL is still busy. */
++				if ((fCtl0[0x18 / 4] & 0x20001u) &&
++				    mach_absolute_time() - fSubmittedAt < 2ULL * fVsyncPeriod) {
++					IOSleep(1);
++				} else {
++					(void)retireFlip(false);
++				}
++				IOLockLock(fLock);
++				fPresenting = fOutstanding;
++				continue;
++			}
++			IOLockSleep(fLock, &fDirty, THREAD_UNINT);
++		}
++		memcpy(rec, fPending, SWEET_FB_KEPT_REC_SIZE);
++		memcpy(taken, fPendHold, sizeof(taken));
++		bzero(fPendHold, sizeof(fPendHold));
++		uint32_t doneID = fPendingSwapID;
++		fPresenting = true;
++		fDirty = false;
++		IOLockUnlock(fLock);
++
++		if (!present(rec, doneID)) {
++			tries++;
++			if (keepLate(taken)) {
++				IOSleep(4);     /* the wait itself can return at once */
++				continue;
++			}
++		} else if (tries != 0) {
++			if (++lateFrames <= 32 || lateFrames % 120 == 0) {
++				IOLog("SWEET FB: [10B.9] late frame shown swap=%u tries=%u count=%u\n",
++				    doneID, tries, lateFrames);
++			}
++			tries = 0;
++		}
++		sweet_hold_release(taken);
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
++	__atomic_store_n(&fb->fLastTick, now, __ATOMIC_RELEASE);
+ 	uint64_t count = ++fb->fVsyncCount;
++	uint64_t period = fb->fVsyncPeriod;
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+-		0, 0,
++		(uint32_t)period, (uint32_t)(period >> 32),
+ 	};
+ 
++	fb->armVsync(sender, now);
+ 	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+@@ -225,38 +1002,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	if (fb->fPowerOff) {
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
++		if (fb->fPresenting) {
++			IOLockUnlock(fb->fLock);
++			return;
++		}
+ 		uint32_t step = fb->fFadeStep;
+-		if (step <= 6) {
+-			fb->fFadeStep = step + 1;
++		SweetSurface *dropped[SWEET_FB_LAYERS];
++		if (step == 0u) {
++			fb->fFadeStep = 1u;
+ 		}
++		fb->fDirty = false;
++		fb->fPresentedSwapID = fb->fQueuedSwapID;
++		IOLockWakeup(fb->fLock, &fb->fPresentedSwapID, false);
++		memcpy(dropped, fb->fPendHold, sizeof(dropped));
++		bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6) {
+-			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
+-					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+-				}
++		sweet_hold_release(dropped);
++		if (step == 0u && !panic_active() && !(fb->fAsyncFlip && fb->fPresenterOn &&
++		    fb->fFlipReady && fb->fDirect)) {
++			bzero((void *)fb->fPixels, (size_t)fb->fRowBytes * fb->fHeight);
++			__asm__ volatile("dsb sy" ::: "memory");
++			if (fb->fFlipReady && fb->fFlipIdx != 0u) {
++				fb->scan(0u);
++				__asm__ volatile("dsb sy" ::: "memory");
++				fb->fCtl0[0x18 / 4] = 0x20001u;
++				__asm__ volatile("dsb sy" ::: "memory");
++				fb->fFlipIdx = 0u;
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		return;
++	}
++	if (fb->fPresenterOn) {
++		if (fb->fDirty && (count % fb->fFlushTicks) == 0) {
++			IOLockWakeup(fb->fLock, &fb->fDirty, true);
++		}
++		IOLockUnlock(fb->fLock);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
++	SweetSurface *taken[SWEET_FB_LAYERS] = {};
++	uint32_t doneID = 0;
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++		rec = (uint8_t *)IOMallocData(SWEET_FB_KEPT_REC_SIZE);
+ 		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++			memcpy(rec, fb->fPending, SWEET_FB_KEPT_REC_SIZE);
++			memcpy(taken, fb->fPendHold, sizeof(taken));
++			bzero(fb->fPendHold, sizeof(fb->fPendHold));
++			doneID = fb->fPendingSwapID;
+ 			fb->fDirty = false;
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+-		fb->present(rec);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		bool shown = fb->present(rec, doneID);
++		IOFreeData(rec, SWEET_FB_KEPT_REC_SIZE);
++		if (shown || !fb->keepLate(taken)) {
++			sweet_hold_release(taken);
++		}
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
+ void
+@@ -275,7 +1079,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
+ 	if (i != (unsigned int)-1) {
+ 		fClients->removeObject(i);
+ 	}
++	SweetSurface *dropped[SWEET_FB_LAYERS] = {};
++	if (fClients->getCount() == 0u) {       /* the next one starts with no layers of this one's */
++		uint32_t none = 0;
++		memcpy(fPending + 0x104, &none, sizeof(none));
++		memcpy(dropped, fLayerHold, sizeof(dropped));
++		bzero(fLayerHold, sizeof(fLayerHold));
++	}
+ 	IOLockUnlock(fLock);
++	sweet_hold_release(dropped);
+ }
+ 
+ static uint32_t
+@@ -286,119 +1098,2008 @@ get32(const uint8_t *p, uint32_t off)
+ 	return v;
+ }
+ 
++/* How many layers a whole swap record shows. */
++static uint32_t
++sweet_layers_shown(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104), shown = 0;
++
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		shown += (mask & (1u << i)) != 0u && get32(rec, 0x54 + 4 * i) != 0u;
++	}
++	return shown;
++}
++
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
+-/* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
++ * A swap gives only the layers it changes (mask, +0x104) or turns off (+0x108); the others
++ * stay as they were. fPending is therefore the whole picture, and a swap is merged into it:
++ * a map or video in layer 0 stays under an interface that is swapped alone.
++ *
+  * A swap only records the frame: copying 10 MB into the panel on every
+  * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
+  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
+  * default 10 Hz).
+  */
+ void
+-AppleCLCD::swap(const uint8_t *rec)
++AppleCLCD::swap(const uint8_t *given)
+ {
++	static const struct { uint32_t at, size; } parts[] = {
++		{ 0x54, 4 }, { 0x64, 16 }, { 0xa4, 4 }, { 0xc4, 16 }, { SWEET_FB_FENCES, 4 },
++	};
++	uint8_t rec[SWEET_FB_KEPT_REC_SIZE] = {};
++	static uint64_t sweet_fb_fps_since;
++	static uint64_t sweet_fb_prev_swap;
++	static uint64_t sweet_fb_active_ns;
++	static uint32_t sweet_fb_active_frames;
++	SweetSurface *held[SWEET_FB_LAYERS] = {};
++	SweetSurface *kept[SWEET_FB_LAYERS] = {};
++	SweetSurface *dropped[SWEET_FB_LAYERS], *replaced[SWEET_FB_LAYERS];
++	uint32_t set = get32(given, 0x104), cleared = get32(given, 0x108), mask;
++	uint64_t now = mach_absolute_time();
++
++	static int sweet_fb_boost = -1;
++	if (sweet_fb_boost < 0) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("sweetfb_boost", &v, sizeof(v));
++		sweet_fb_boost = (v != 0u) ? 1 : 0;
++	}
++	if (sweet_fb_boost != 0) {
++		sweet_cpufreq_frame_boost();
++	}
++	uint32_t reqID = get32(given, 0x50);
++	memcpy(rec, given, SWEET_FB_SWAP_REC_SIZE);
+ 	IOLockLock(fLock);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	mask = (set | cleared | get32(fPending, 0x104)) & ((1u << SWEET_FB_LAYERS) - 1u);
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		for (uint32_t p = 0; p < sizeof(parts) / sizeof(parts[0]); p++) {
++			uint32_t at = parts[p].at + parts[p].size * i;
++
++			if (cleared & (1u << i)) {
++				bzero(rec + at, parts[p].size);
++			} else if (!(set & (1u << i))) {
++				memcpy(rec + at, fPending + at, parts[p].size);
++			}
++		}
++	}
++	memcpy(rec + 0x104, &mask, sizeof(mask));
++	bool several = sweet_layers_shown(rec) > 1u;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		uint32_t sid = get32(rec, 0x54 + 4 * i);
++		if ((mask & (1u << i)) && sid != 0) {
++			SweetSurface *s = sweet_surface_copy(sid);
++			if (s != NULL && (set & (1u << i)) != 0u) {
++				memcpy(rec + SWEET_FB_FENCES + 4 * i, &s->drawn, sizeof(s->drawn));
++			}
++			if (s != NULL && s != fSurface) {
++				sweet_hold(s, true);
++				held[i] = s;
++				if (several) {
++					s->retain();
++					sweet_hold(s, true);
++					kept[i] = s;
++				}
++			} else {
++				OSSafeReleaseNULL(s);
++			}
++		}
++	}
++	static uint32_t arrivals, busyArrivals;
++	arrivals++;
++	if (fOutstanding) busyArrivals++;
++	if (arrivals <= 16 || arrivals % 120 == 0)
++		IOLog("SWEET FB: [d14g15] arrivals=%u busy=%u outstanding=%u queued=%u presented=%u\n",
++		    arrivals, busyArrivals, fOutstanding, fQueuedSwapID, fPresentedSwapID);
++	memcpy(fPending, rec, SWEET_FB_KEPT_REC_SIZE);
++	memcpy(dropped, fPendHold, sizeof(dropped));
++	memcpy(fPendHold, held, sizeof(held));
++	memcpy(replaced, fLayerHold, sizeof(replaced));
++	memcpy(fLayerHold, kept, sizeof(kept));
++	if (reqID == 0u || (int32_t)(reqID - fQueuedSwapID) <= 0) {
++		reqID = ++fQueuedSwapID;
++	} else {
++		fQueuedSwapID = reqID;
++	}
++	fPendingSwapID = reqID;
+ 	fDirty = true;
++	if (fPresenterOn && fFlushTicks <= 1 && !fPowerOff) {
++		IOLockWakeup(fLock, &fDirty, true);
++	}
+ 	IOLockUnlock(fLock);
+-	if ((++sweet_fb_swap_count % 1000) == 0) {
+-		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
++	sweet_hold_release(dropped);
++	sweet_hold_release(replaced);
++
++	static uint32_t alone;
++	if (several && (set & 1u) == 0u && (++alone <= 12u || alone % 120u == 0u)) {
++		IOLog("SWEET FB: [10C.1] swap=%u gave mask=%x cleared=%x, layer 0 stays id=%u count=%u\n",
++		    reqID, set, cleared, get32(rec, 0x54), alone);
++	}
++
++	if (sweet_fb_prev_swap != 0 && now > sweet_fb_prev_swap) {
++		uint64_t dt_ns = 0;
++		absolutetime_to_nanoseconds(now - sweet_fb_prev_swap, &dt_ns);
++		if (dt_ns > 0 && dt_ns < 250000000ULL) {
++			sweet_fb_active_ns += dt_ns;
++			sweet_fb_active_frames++;
++		}
++	}
++	sweet_fb_prev_swap = now;
++
++	uint64_t n = ++sweet_fb_swap_count;
++	if (sweet_fb_fps_since == 0) {
++		sweet_fb_fps_since = now;
++	} else if ((n % 300) == 0) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - sweet_fb_fps_since, &ns);
++		sweet_fb_fps_since = now;
++		uint64_t avg_fps = ns >= 1000000ull ? (300ull * 1000000000ull) / ns : 0ull;
++		uint64_t act_fps = (sweet_fb_active_frames > 0 && sweet_fb_active_ns >= 1000000ull) ?
++		    ((uint64_t)sweet_fb_active_frames * 1000000000ull) / sweet_fb_active_ns : avg_fps;
++		sweet_fb_active_ns = 0;
++		sweet_fb_active_frames = 0;
++		IOLog("SWEET FB: %llu swaps (%llu active fps, %llu avg fps)\n", n, act_fps, avg_fps);
+ 	}
+ }
+ 
+-void
+-AppleCLCD::present(const uint8_t *rec)
++/*
++ * Whether a layer's buffer was given to the GPU again between its swap and the end of its copy
++ * into the frame, and to be written or only read: counted for a picture shown alone (the
++ * home screen), layer 0 (the map) and those over it (the menus) apart, as written again is what
++ * would show a menu half drawn.
++ */
++static void
++sweet_say_reuse(uint32_t swap, uint32_t layer, const SweetSurface *s, uint32_t fence, bool layered,
++    const char *when)
+ {
+-	uint32_t mask = get32(rec, 0x104);
++	static struct { uint32_t copies, writes, reads; } seen[3];
++	auto &c = seen[!layered ? 2 : layer != 0u];
++	const char *what = !layered ? "alone" : layer != 0u ? "menu" : "map";
++	uint32_t wrote = s->wrote, read = s->read;
++	bool written = fence != 0u && (int32_t)(wrote - fence) > 0;
++	char name[20];
++
++	c.copies++;
++	c.reads += fence != 0u && (int32_t)(read - fence) > 0;
++	if (written && (++c.writes <= 24u || c.writes % 120u == 0u)) {
++		int pid = poplar_gpu_sender(wrote, name);
++		IOLog("SWEET FB: [10C.4] %s swap=%u layer=%u id=%u fence=%u WRITTEN AGAIN %s its copy: %u by %s[%d] count=%u\n",
++		    what, swap, layer, s->id, fence, when, wrote, name, pid, c.writes);
++	}
++	if (c.copies % 600u == 0u) {
++		IOLog("SWEET FB: [10C.4] %s looks=%u written_again=%u read_again=%u\n",
++		    what, c.copies, c.writes, c.reads);
++	}
++}
+ 
++/*
++ * The mean colour of 9 points across a picture's top and bottom, where Maps has its menus. One that
++ * changes and is as before in the next picture is a flicker: said for the menu's own buffer and for
++ * the whole screen, as a menu with a wrong background is one in its buffer already.
++ */
++static void
++sweet_say_flicker(bool screen, uint32_t swap, uint32_t layers, const uint8_t *pixels, uint32_t width,
++    uint32_t height, uint32_t rowBytes)
++{
++	static struct { uint8_t c[2][2][3]; uint32_t looks, count; } was[2];
++	auto &w = was[screen];
+ 
+-	if (!fConsolePaused) {
+-		int quiet = 0;
+-		fConsolePaused = true;
+-		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+-			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+-			 * writes the read-only-late cons_ops_index and panics. */
+-			sweet_console_muted = 1;
++	w.looks++;
++	for (uint32_t end = 0; end < 2u; end++) {
++		const uint8_t *row = pixels + (uint64_t)(height * (end ? 93u : 4u) / 100u) * rowBytes;
++		uint32_t sum[3] = { 0, 0, 0 }, changed = 0, apart = 0;
++		uint8_t now[3], *last = w.c[end][0], *before = w.c[end][1];
++
++		for (uint32_t i = 1; i <= 9u; i++) {
++			uint32_t p;
++			memcpy(&p, row + (uint64_t)(width * i / 10u) * 4u, 4);
++			sum[0] += (p >> 16) & 0xffu;
++			sum[1] += (p >> 8) & 0xffu;
++			sum[2] += p & 0xffu;
+ 		}
++		for (uint32_t c = 0; c < 3u; c++) {
++			now[c] = (uint8_t)(sum[c] / 9u);
++			changed += now[c] > last[c] ? now[c] - last[c] : last[c] - now[c];
++			apart += now[c] > before[c] ? now[c] - before[c] : before[c] - now[c];
++		}
++		if (w.looks > 2u && changed >= 45u && apart * 3u <= changed && (++w.count <= 40u || w.count % 60u == 0u)) {
++			IOLog("SWEET FB: [10C.6] flicker %s swap=%u layers=%u %s %02x%02x%02x -> %02x%02x%02x -> %02x%02x%02x count=%u looks=%u\n",
++			    screen ? "screen" : "menu", swap, layers, end ? "bottom" : "top", before[0], before[1], before[2],
++			    last[0], last[1], last[2], now[0], now[1], now[2], w.count, w.looks);
++		}
++		memcpy(before, last, 3);
++		memcpy(last, now, 3);
+ 	}
++}
+ 
+-	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+-		uint32_t id = get32(rec, 0x54 + 4 * layer);
+-		const uint8_t *a = rec + 0x64 + 16 * layer;
+-		const uint8_t *b = rec + 0xc4 + 16 * layer;
+-		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+-		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+-		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++/*
++ * Stage 10C.27: the scroll bar of a light page, a dark line 3 to 6 points from the right edge, which now and
++ * then turns into a bigger black one. Over every 16th row of the finished picture whose edge is light: how wide
++ * the dark run nearest the edge is, and how dark. Said when that is not what it was in the picture before. The
++ * GPU drew the picture, so the CPU's cache is emptied of the few lines looked at first.
++ */
++static void
++sweet_say_bar(uint32_t swap, uint32_t surface, uint32_t fence, const uint8_t *pixels, uint32_t width, uint32_t height,
++    uint32_t rowBytes)
++{
++	static struct { uint32_t rows, wide, dark, from, to; } was;
++	static uint32_t looks, said, seen, widest;
++	uint32_t rows = 0, wide = 0, dark = 255, from = 0, to = 0, light = 0, looked = 0;
++	const uint32_t edge = width - 2u, reach = 120u;
+ 
+-		if (!(mask & (1u << layer)) || id == 0) {
++	for (uint32_t y = height / 16u; y < height - height / 16u; y += 16u) {
++		const uint8_t *row = pixels + (uint64_t)y * rowBytes;
++		uint32_t back, x, run = 0;
++
++		looked++;
++		sweet_dcache_flush((vm_offset_t)(row + edge * 4u), 4u);
++		back = row[edge * 4u + 1u];
++		if (back < 200u) {
+ 			continue;
+ 		}
+-		SweetSurface *s = sweet_surface_copy(id);
+-		if (sweet_fb_swaps_logged < 16) {
+-			sweet_fb_swaps_logged++;
+-			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++		light++;
++		sweet_dcache_flush((vm_offset_t)(row + (edge - reach) * 4u), reach * 4u);
++		for (x = edge - 1u; x > edge - 24u && row[x * 4u + 1u] + 40u > back; x--) {
++		}
++		if (x == edge - 24u) {
++			continue;
++		}
++		for (; x > edge - reach && row[x * 4u + 1u] + 40u <= back; x--, run++) {
++			dark = row[x * 4u + 1u] < dark ? row[x * 4u + 1u] : dark;
++		}
++		if (run >= 3u) {
++			wide = run > wide ? run : wide;
++			from = rows++ == 0u ? y : from;
++			to = y;
++		}
++	}
++	looks++;
++	if (light * 4u < looked * 3u) {
++		rows = wide = from = to = 0;    /* not a light page */
++		dark = 255;
++	}
++	seen += rows != 0u;
++	widest = wide > widest ? wide : widest;
++	uint32_t wider = wide > was.wide ? wide - was.wide : was.wide - wide;
++	uint32_t darker = dark > was.dark ? dark - was.dark : was.dark - dark;
++	uint32_t more = rows > was.rows ? rows - was.rows : was.rows - rows;
++	if ((wider >= 3u || darker >= 48u || more >= 6u) && said < 500u) {
++		uint64_t now = 0;
++
++		said++;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++		IOLog("SWEET FB: [10C.27] right edge, swap %u: %u rows %u-%u, %u wide, darkest %u (before: %u rows %u-%u, %u wide, %u); surface %u fence %u at %llu us\n",
++		    swap, rows, from, to, wide, dark, was.rows, was.from, was.to, was.wide, was.dark, surface, fence, now / NSEC_PER_USEC);
++	}
++	if (looks % 1200u == 0u) {
++		IOLog("SWEET FB: [10C.27] right edge: %u pictures, %u light ones with a dark line there, the widest %u, %u said\n",
++		    looks, seen, widest, said);
++	}
++	was.rows = rows;
++	was.wide = wide;
++	was.dark = dark;
++	was.from = from;
++	was.to = to;
++}
++
++/*
++ * What of a menu layer's top and bottom is there: the mean alpha of 9 points across each, in
++ * percent. Said when it changes by a third or more from the frame before, as a menu that goes for
++ * a frame was then missing from its finished buffer and not from the copy.
++ */
++static void
++sweet_say_menu(uint32_t swap, uint32_t layer, const SweetSurface *s, const uint8_t *pixels, uint32_t fence)
++{
++	static uint32_t last[2], changes;
++	uint32_t now[2] = { 0, 0 };
++
++	for (uint32_t end = 0; end < 2u; end++) {
++		const uint8_t *row = pixels + (uint64_t)(s->height * (end ? 93u : 4u) / 100u) * s->bytesPerRow;
++		for (uint32_t i = 1; i <= 9u; i++) {
++			now[end] += row[(uint64_t)(s->width * i / 10u) * 4u + 3u];
++		}
++		now[end] = now[end] * 100u / (9u * 255u);
++	}
++	uint32_t top = now[0] > last[0] ? now[0] - last[0] : last[0] - now[0];
++	uint32_t bottom = now[1] > last[1] ? now[1] - last[1] : last[1] - now[1];
++	if ((top >= 33u || bottom >= 33u) && (++changes <= 48u || changes % 60u == 0u)) {
++		char name[20];
++		int pid = poplar_gpu_sender(s->wrote, name);
++		IOLog("SWEET FB: [10C.4] menu swap=%u layer=%u id=%u fence=%u alpha top=%u->%u%% bottom=%u->%u%% wrote=%u by %s[%d] count=%u\n",
++		    swap, layer, s->id, fence, last[0], now[0], last[1], now[1], s->wrote, name, pid, changes);
++	}
++	last[0] = now[0];
++	last[1] = now[1];
++}
++
++bool
++AppleCLCD::composeFrame(const uint8_t *rec, uintptr_t dstBase, bool direct, FrameTiming &t)
++{
++	uint32_t mask = get32(rec, 0x104);
++	bool layered = sweet_layers_shown(rec) > 1u, drew = false;
++
++	if (!fConsolePaused) {
++		int quiet = 0;
++		fConsolePaused = true;
++		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++			/* Not PE_initialize_console(kPEDisableScreen): its console switch
++			 * writes the read-only-late cons_ops_index and panics. */
++			sweet_console_muted = 1;
++		}
++	}
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *a = rec + 0x64 + 16 * layer;
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++
++		/* Sample the entire record, including missing and disabled slots. */
++		static uint32_t prevMask, changes, multi;
++		static bool traceSwap;
++		if (!layer) {
++			traceSwap = (mask != prevMask && changes++ < 24) ||
++			    ((mask & 14u) && (++multi <= 6 || (multi <= 3600 && multi % 120 == 0)));
++			prevMask = mask;
++		}
++		if (traceSwap) {
++			SweetSurface *probe = id ? sweet_surface_copy(id) : NULL;
++			IOLog("SWEET FB: [d14g14] record swap=%u mask=%x layer=%u id=%u found=%u self=%u fmt=%x bpe=%u planes=%u src=%d,%d %ux%u dst=%d,%d %dx%d\n",
++			    get32(rec, 0x50), mask, layer, id, probe != NULL, probe == fSurface,
++			    probe ? probe->pixelFormat : 0, probe ? probe->bytesPerElement : 0,
++			    probe ? probe->planeCount : 0, sx, sy, get32(a, 8), get32(a, 12), dx, dy, w, h);
++			OSSafeReleaseNULL(probe);
++		}
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (sweet_fb_swaps_logged < 16) {
++			sweet_fb_swaps_logged++;
++			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
++			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		if (s == NULL || s == fSurface) {
+-			OSSafeReleaseNULL(s);
++		if (s && __atomic_load_n(&poplar_video_seen, __ATOMIC_RELAXED)) {
++			static unsigned counts[2];
++			unsigned planar = s->planeCount > 1 || s->pixelFormat == 0x34323076u || s->pixelFormat == 0x34323066u;
++			unsigned seq = __atomic_fetch_add(&counts[planar], 1u, __ATOMIC_RELAXED);
++			if (seq < (planar ? 48u : 12u) || (seq < 3600 && seq % 120 == 0)) {
++				IOLog("SWEET FB: [d14g14] video layer=%u swap=%u mask=%x id=%u fmt=%x planes=%u src=%ux%u dst=%d,%d %dx%d drawn=%u\n",
++				    layer, get32(rec, 0x50), mask, id, s->pixelFormat, s->planeCount, s->width, s->height, dx, dy, w, h, s->drawn);
++			}
++		}
++		if (s == NULL || s == fSurface) {
++			OSSafeReleaseNULL(s);
++			continue;
++		}
++		uint64_t before = mach_absolute_time();
++		if (!t.firstSurface) t.firstSurface = s->id;
++		uint32_t fence = get32(rec, SWEET_FB_FENCES + 4 * layer);
++		bool ready = poplar_surface_drawn(s, fence, 100);
++		t.gpu += mach_absolute_time() - before;
++		if (!ready) {
++			t.gpuTimeout = true;
++			s->release();
++			return false;
++		}
++		sweet_say_reuse(get32(rec, 0x50), layer, s, fence, layered, "before");
++		uintptr_t src = s->kernelAddress();
++		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++		if (layered && layer != 0u && src != 0 && bpe == 4u && s->elementWidth == 1u && s->elementHeight == 1u &&
++		    s->width >= 1000u && s->height >= 1000u && (uint64_t)s->bytesPerRow >= 4u * (uint64_t)s->width &&
++		    s->memory != NULL && (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
++			sweet_say_menu(get32(rec, 0x50), layer, s, (const uint8_t *)(src + s->offset), fence);
++			sweet_say_flicker(false, get32(rec, 0x50), sweet_layers_shown(rec), (const uint8_t *)(src + s->offset),
++			    s->width, s->height, s->bytesPerRow);
++		}
++		if (w <= 0 || h <= 0) {
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
++		if (sx < 0 || sy < 0) {
++			sx = sy = 0;
++		}
++		if (dx < 0 || dy < 0) {
++			dx = dy = 0;
++		}
++		if (fScale && src != 0 && bpe == 4 && s->elementWidth == 1 &&
++		    s->elementHeight == 1 && s->memory != NULL) {
++			if (w > (int32_t)s->width - sx) {
++				w = (int32_t)s->width - sx;
++			}
++			if (h > (int32_t)s->height - sy) {
++				h = (int32_t)s->height - sy;
++			}
++			int32_t px0 = (dx * (int32_t)fWidth) / (int32_t)fLogicalW;
++			int32_t py0 = (dy * (int32_t)fHeight) / (int32_t)fLogicalH;
++			int32_t px1 = ((dx + w) * (int32_t)fWidth) / (int32_t)fLogicalW;
++			int32_t py1 = ((dy + h) * (int32_t)fHeight) / (int32_t)fLogicalH;
++			if (px0 < 0) px0 = 0;
++			if (py0 < 0) py0 = 0;
++			if (px1 > (int32_t)fWidth) px1 = (int32_t)fWidth;
++			if (py1 > (int32_t)fHeight) py1 = (int32_t)fHeight;
++			uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++			    (uint64_t)(sx + w) * 4;
++			if (w > 0 && h > 0 && last <= s->memory->getLength()) {
++				if (!drew && (px0 != 0 || py0 != 0 ||
++				    px1 != (int32_t)fWidth || py1 != (int32_t)fHeight)) {
++					if (layered) {
++						bzero((void *)dstBase, (size_t)fRowBytes * fHeight);
++					} else if (direct) {
++						seedSlot(dstBase, t);
++					}
++				}
++				before = mach_absolute_time();
++				bool fast25_24 = (fLogicalW == 1125u && fWidth == 1080u &&
++				    dx == 0 && sx == 0 && px0 == 0 && px1 == 1080 && w >= 1125);
++				for (int32_t py = py0; py < py1; py++) {
++					int32_t ly = (fScaleY != NULL ? (int32_t)fScaleY[py] :
++					    (py * (int32_t)fLogicalH) / (int32_t)fHeight) - dy;
++					if (ly < 0) ly = 0;
++					if (ly >= h) ly = h - 1;
++					const uint32_t *srow = (const uint32_t *)(src + s->offset +
++					    (uint64_t)(sy + ly) * s->bytesPerRow + (uint64_t)sx * 4);
++					uint32_t *drow = (uint32_t *)(dstBase + (uint64_t)py * fRowBytes);
++					if (fast25_24 && drew) {
++						for (uint32_t k = 0; k < 45u; k++) {
++							sweet_over(&drow[24u * k], &srow[25u * k], 24u);
++						}
++					} else if (fast25_24) {
++						for (uint32_t k = 0; k < 45u; k++) {
++							__builtin_memcpy(&drow[24u * k], &srow[25u * k], 24u * sizeof(uint32_t));
++						}
++					} else if (fScaleX != NULL) {
++						for (int32_t px = px0; px < px1; px++) {
++							int32_t lx = (int32_t)fScaleX[px] - dx;
++							if (lx >= 0 && lx < w) {
++								if (drew) {
++									sweet_over(&drow[px], &srow[lx], 1u);
++								} else {
++									drow[px] = srow[lx];
++								}
++							}
++						}
++					} else {
++						for (int32_t px = px0; px < px1; px++) {
++							int32_t lx = (px * (int32_t)fLogicalW) / (int32_t)fWidth - dx;
++							if (lx >= 0 && lx < w) {
++								if (drew) {
++									sweet_over(&drow[px], &srow[lx], 1u);
++								} else {
++									drow[px] = srow[lx];
++								}
++							}
++						}
++					}
++				}
++				t.scale += mach_absolute_time() - before;
++				drew = true;
++				sweet_say_reuse(get32(rec, 0x50), layer, s, fence, layered, "during");
++			}
++			s->release();
++			continue;
++		}
++		/* Logical (presented) display coordinates -> panel coordinates. */
++		dx -= fOffX;
++		dy -= fOffY;
++		if (dx < 0) {
++			sx -= dx;
++			w += dx;
++			dx = 0;
++		}
++		if (dy < 0) {
++			sy -= dy;
++			h += dy;
++			dy = 0;
++		}
++		if (w > (int32_t)s->width - sx) {
++			w = (int32_t)s->width - sx;
++		}
++		if (h > (int32_t)s->height - sy) {
++			h = (int32_t)s->height - sy;
++		}
++		if (w > (int32_t)fWidth - dx) {
++			w = (int32_t)fWidth - dx;
++		}
++		if (h > (int32_t)fHeight - dy) {
++			h = (int32_t)fHeight - dy;
++		}
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++		    (uint64_t)(sx + w) * 4;
++		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			src = 0;
++		}
++		if (src != 0 && bpe == 4) {
++			if (!drew && (dx != 0 || dy != 0 ||
++			    w != (int32_t)fWidth || h != (int32_t)fHeight)) {
++				if (layered) {
++					bzero((void *)dstBase, (size_t)fRowBytes * fHeight);
++				} else if (direct) {
++					seedSlot(dstBase, t);
++				}
++			}
++			before = mach_absolute_time();
++			for (int32_t y = 0; y < h; y++) {
++				uint32_t *to = (uint32_t *)(dstBase + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++				const uint32_t *from = (const uint32_t *)(src + s->offset +
++				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++
++				if (drew) {
++					sweet_over(to, from, (uint32_t)w);
++				} else {
++					memcpy(to, from, (size_t)w * 4);
++				}
++			}
++			t.copy += mach_absolute_time() - before;
++			drew = true;
++		}
++		s->release();
++	}
++	if (drew) {
++		sweet_say_flicker(true, get32(rec, 0x50), sweet_layers_shown(rec), (const uint8_t *)dstBase, fWidth, fHeight,
++		    (uint32_t)fRowBytes);
++	}
++	return drew;
++}
++
++bool
++AppleCLCD::waitForFlush(uint32_t &polls, uint32_t &bits)
++{
++	uint64_t deadline = mach_absolute_time() + 2ULL * fVsyncPeriod;
++	uint32_t prior = fPriorIdx;
++	while ((bits = fCtl0[0x18 / 4] & 0x20001u) != 0u) {
++		polls++;
++		if (mach_absolute_time() >= deadline) {
++			return false;
++		}
++		IOSleep(1);
++	}
++	if (prior != SWEET_FB_NO_SLOT) {
++		__atomic_store_n(&fPriorIdx, SWEET_FB_NO_SLOT, __ATOMIC_RELEASE);
++	}
++	return true;
++}
++
++/* The display takes its picture from there once CTL_0 is told (its flush bits). */
++void
++AppleCLCD::scan(uint32_t slot)
++{
++	if (fCpuSlots != SWEET_FB_SLOTS) {
++		fVig0[0x24 / 4] = (gSweetStride & 0xffff0000u) | fSlotRow[slot];
++	}
++	fVig0[0x14 / 4] = (uint32_t)fSlotPhys[slot];
++}
++
++/* A slot for the CPU to draw into, neither shown nor about to be; SWEET_FB_NO_SLOT: none until a flip is through. */
++uint32_t
++AppleCLCD::freeSlot(void)
++{
++	for (uint32_t i = 0; i < fCpuSlots; i++) {
++		if (i != fFlipIdx && i != fPriorIdx) {
++			return i;
++		}
++	}
++	return SWEET_FB_NO_SLOT;
++}
++
++/* The buffers the GPU shrinks the picture into (boot-arg sweetfb_panel=0: none, the CPU does it). */
++void
++AppleCLCD::makePanels(void)
++{
++	uint32_t on = 1u, stride = fVig0[0x24 / 4];
++	uint64_t at = fPhys + 2ULL * SWEET_FB_SLOT_STRIDE;
++	OSArray *ids = OSArray::withCapacity(SWEET_FB_PANELS);
++
++	(void)PE_parse_boot_argn("sweetfb_panel", &on, sizeof(on));
++	bool good = on != 0u && ids != NULL && fDirect && fScale && fWidth == 1080u && fHeight == 1920u &&
++	    (stride & 0xffffu) == fRowBytes &&
++	    2ULL * SWEET_FB_SLOT_STRIDE + SWEET_FB_PANELS * SWEET_FB_PANEL_SIZE <= SWEET_FB_REGION_SIZE;
++	for (uint32_t i = 0; good && i < SWEET_FB_PANELS; i++) {
++		fPanel[i] = sweet_surface_create_physical(at + i * SWEET_FB_PANEL_SIZE, fWidth, fHeight,
++		    SWEET_FB_PANEL_ROW, SWEET_FB_FORMAT_BGRA, SWEET_FB_PANEL_SPARE);
++		OSNumber *id = fPanel[i] != NULL ? OSNumber::withNumber(fPanel[i]->id, 32) : NULL;
++		good = id != NULL && fPanel[i]->kernelAddress() != 0 && ids->setObject(id);
++		OSSafeReleaseNULL(id);
++	}
++	for (uint32_t i = 0; good && i < SWEET_FB_PANELS; i++) {
++		fSlotPhys[2u + i] = at + i * SWEET_FB_PANEL_SIZE;
++		fSlotPixels[2u + i] = fPanel[i]->kernelAddress();
++		fSlotRow[2u + i] = SWEET_FB_PANEL_ROW;
++	}
++	if (good) {
++		gSweetStride = stride;
++		fCpuSlots = 2u;
++		setProperty("PoplarPanels", ids);
++	}
++	OSSafeReleaseNULL(ids);
++	IOLog("SWEET FB: [10C.15] the picture is shrunk by the %s: strides %#x, buffers %u and %u at 0x%llx\n",
++	    good ? "GPU" : "CPU", stride, fPanel[0] != NULL ? fPanel[0]->id : 0u, fPanel[1] != NULL ? fPanel[1]->id : 0u, at);
++}
++
++/*
++ * The display sends the panel a picture each time its line counter comes round. The bootloader left that counter to
++ * itself: 19.2 MHz / 166 / 2155 lines, 53.7 pictures a second, while the panel shows 60, so that a moving picture
++ * tears. The panel tells where it is by a pulse on GPIO 10 (TE; the stock device tree has it as mdp_vsync_a). If
++ * the pulses come, they set the counter back from now on. Without them it still comes round by itself as before.
++ * boot-arg sweetfb_te=0: nothing of this.
++ */
++#define SWEET_TE_PIN_PA         0x03d0a000ULL   /* TLMM, east, GPIO 10: settings; +4, bit 0: its level */
++#define SWEET_PP0_PA            0x0c971000ULL   /* PINGPONG_0; +0x04 the counter's settings, +0x14 its line, +0x28 the lines sent */
++#define SWEET_MDP_PA            0x0c901000ULL   /* +0x124: whose pulses each PINGPONG takes, 4 bits each, 0: the pin's */
++#define SWEET_PP_VSYNC_IN       (1u << 20)
++#define SWEET_PP_HEIGHT_LEFT    2154u           /* the bootloader's: the counter's last line when it is left to itself */
++
++struct SweetSync {
++	uint32_t rounds, highest, rate, sentBy, longest;
++};
++
++/* The counter watched for a second: how often it comes round (1/100 Hz), its highest line, by which line a picture is sent. */
++static void
++sweet_sync_second(volatile uint32_t *pp, SweetSync &r)
++{
++	uint64_t period, first = 0, latest = 0, before = mach_absolute_time(), end, ns = 0;
++	uint32_t line = 0;
++
++	bzero(&r, sizeof(r));
++	nanoseconds_to_absolutetime(1000000000ULL, &period);
++	end = before + period;
++	while (before < end) {
++		IODelay(50);
++		IOSleep(1);
++		uint32_t now = pp[0x14 / 4] & 0xffffu, sent = pp[0x28 / 4] & 0xffffu;
++		uint64_t at = mach_absolute_time();
++		if (now < line) {
++			latest = at;
++			first = first != 0 ? first : at;
++			r.rounds++;
++		}
++		absolutetime_to_nanoseconds(at - before, &ns);
++		r.longest = ns / 1000 > r.longest ? (uint32_t)(ns / 1000) : r.longest;
++		r.highest = now > r.highest ? now : r.highest;
++		if (sent != 0 && sent < 1920u && now > r.sentBy) {
++			r.sentBy = now;
++		}
++		line = now;
++		before = at;
++	}
++	absolutetime_to_nanoseconds(latest - first, &ns);
++	r.rate = r.rounds > 1 && ns != 0 ? (uint32_t)((r.rounds - 1) * 100000000000ULL / ns) : 0;
++}
++
++/* A round is 17 ms; a look that comes too late may miss one, and then the second is done again. */
++static void
++sweet_sync_watch(volatile uint32_t *pp, SweetSync &r)
++{
++	for (uint32_t tries = 0; tries < 4; tries++) {
++		sweet_sync_second(pp, r);
++		if (r.longest < 8000u) {
++			break;
++		}
++	}
++}
++
++static void
++sweet_sync_say(const char *when, const SweetSync &r)
++{
++	IOLog("SWEET FB: [10C.19] the panel, %s: %u.%02u pictures a second, the counter's highest line %u, a picture sent by line %u "
++	    "(looked at every %u us at worst)\n", when, r.rate / 100, r.rate % 100, r.highest, r.sentBy, r.longest);
++}
++
++static void
++sweet_sync_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint32_t pulses = 0, high = 0, looks = 0, tries;
++	SweetSync r;
++
++	IOSleep(20000);
++	volatile uint32_t *pin = (volatile uint32_t *)ml_io_map_unmappable(SWEET_TE_PIN_PA, 0x1000, VM_WIMG_IO);
++	volatile uint32_t *pp = (volatile uint32_t *)ml_io_map_unmappable(SWEET_PP0_PA, 0x1000, VM_WIMG_IO);
++	volatile uint32_t *mdp = (volatile uint32_t *)ml_io_map_unmappable(SWEET_MDP_PA, 0x1000, VM_WIMG_IO);
++	if (pin == NULL || pp == NULL || mdp == NULL) {
++		IOLog("SWEET FB: [10C.19] the panel's pulse: no way to its registers\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	uint32_t pinWas = pin[0], syncWas = pp[1], source = mdp[0x124 / 4];
++	sweet_sync_watch(pp, r);
++	sweet_sync_say("left to the counter", r);
++	/* 6 pulses are due in 100 ms; this thread may lose the processor, so up to three times */
++	for (tries = 0; tries < 3 && (pulses < 5 || pulses > 7); tries++) {
++		uint64_t now = mach_absolute_time(), length;
++		uint32_t level = pin[1] & 1u;
++		nanoseconds_to_absolutetime(100000000ULL, &length);
++		pulses = high = looks = 0;
++		for (uint64_t end = now + length; now < end; now = mach_absolute_time()) {
++			uint32_t next = pin[1] & 1u;
++			pulses += next != 0u && level == 0u;
++			high += next;
++			looks++;
++			level = next;
++			IODelay(10);
++		}
++	}
++	IOLog("SWEET FB: [10C.19] the panel's pulse: %u in 100 ms, high in %u of %u looks; pin %#x, counter %#x of %u lines, source %#x, "
++	    "tear check %#x\n", pulses, high, looks, pinWas, syncWas, pp[2], source, pp[0]);
++	if (pulses < 5 || pulses > 7 || (source & 0xfu) != 0u || (syncWas & SWEET_PP_VSYNC_IN) != 0u || r.rounds < 40u ||
++	    r.sentBy > 1850u) {
++		IOLog("SWEET FB: [10C.19] the display stays on its own counter\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	pin[0] = (pinWas & ~0x23fu) | 1u << 2 | 1u;     /* mdp_vsync_a, an input, pulled down */
++	__asm__ volatile("dsb sy" ::: "memory");
++	pp[1] = syncWas | SWEET_PP_VSYNC_IN;
++	__asm__ volatile("dsb sy" ::: "memory");
++	IOSleep(100);
++	sweet_sync_watch(pp, r);
++	sweet_sync_say("with its pulse", r);
++	/* set back by each pulse it does not get as far as by itself; stopped or too fast is worse than before */
++	if (r.rate < 5700u || r.rate > 6300u || r.highest + 60u > SWEET_PP_HEIGHT_LEFT) {
++		pp[1] = syncWas;
++		__asm__ volatile("dsb sy" ::: "memory");
++		pin[0] = pinWas;
++		__asm__ volatile("dsb sy" ::: "memory");
++		IOSleep(100);
++		sweet_sync_watch(pp, r);
++		sweet_sync_say("NOT IN STEP, left to the counter again", r);
++	} else {
++		IOLog("SWEET FB: [10C.19] the display is IN STEP with the panel\n");
++	}
++	thread_terminate(current_thread());
++}
++
++/*
++ * Stage 10C.31: the screen's rest. "Off" was only the backlight: the display went on sending the same picture, the
++ * GPU's clock and the panel went on. Now, when it has been off for 1.5 s, the sending stops, the panel goes to sleep
++ * and the GPU's clock stops; iOS, Wi-Fi and sound go on. The commands are those of Sony's panel "9" (the one
++ * of this phone): off 28, 10; on 35 00, 29, 11. The light comes back only after the panel.
++ */
++#define SWEET_DSI0_PA           0x0c994000ULL
++#define DSI_CTRL                (0x004 / 4)     /* bit 0: on, bit 2: command mode */
++#define DSI_STATUS              (0x008 / 4)     /* bit 2: a picture is on its way */
++#define DSI_FIFO                (0x00c / 4)
++#define DSI_DMA_CTRL            (0x03c / 4)     /* bit 28: the command is in memory, bit 26: at low speed */
++#define DSI_DMA_BASE            (0x048 / 4)
++#define DSI_DMA_LENGTH          (0x04c / 4)
++#define DSI_PANEL_ERRORS        (0x068 / 4)     /* what the panel complained of */
++#define DSI_ANSWER              (0x06c / 4)     /* what the panel answered, its first byte on top */
++#define DSI_TRIG_CTRL           (0x084 / 4)     /* bits 0-2: who starts a command, 4: we do */
++#define DSI_DMA_TRIGGER         (0x090 / 4)
++#define DSI_LANES               (0x0a8 / 4)
++#define DSI_LANE_CTRL           (0x0ac / 4)     /* bit 28: the clock runs without a pause */
++#define DSI_WIRE_ERRORS         (0x0b4 / 4)
++#define DSI_TIMEOUTS            (0x0c0 / 4)
++#define DSI_INT_CTRL            (0x110 / 4)     /* bit 0: the command is sent */
++#define DSI_INT_ANSWERED        (1u << 20)      /* the panel had its turn */
++#define DSI_INT_PICTURE         0x500u          /* a picture is sent */
++#define DSI_INT_STATUS          0x51115501u     /* its bits that are cleared by writing them */
++#define DSI_RESET               (0x118 / 4)
++#define DSI_CLOCKS              (0x11c / 4)
++#define DSI_CLOCKS_ALL          0x23fu
++#define DSI_CLOCKS_RUN          (0x120 / 4)
++#define DSI_ANSWER_CTRL         (0x1d4 / 4)     /* bit 0: forget the answer */
++#define DSI_TPG_CTRL            (0x15c / 4)
++#define CTL_FLUSH               (0x018 / 4)
++#define CTL_START               (0x01c / 4)
++#define CTL_RESET               (0x030 / 4)
++#define CTL_FLUSH_ALL           0x20041u        /* VIG_0, the mixer and the CTL itself */
++#define PP_REFRESH              (0x030 / 4)     /* bit 31: the last picture is sent again and again */
++#define REST_AFTER_MS           1500u
++#define WATCH_EVERY_MS          2000u
++#define REST_NOT_BEFORE_MS      90000u          /* the panel's pulse is still being looked at (sweet_sync_thread) */
++
++static inline void
++sweet_put(volatile uint32_t *where, uint32_t value)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*where = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/*
++ * Stage 10C.33: what the display's engine (MDP) and its way to memory look like. Once while all is well, to compare,
++ * and at the first hangs. Offsets: Linux's mmcc-msm8998.c, dpu_3_0_msm8998.h, dpu_hw_vbif.c, arm-smmu.h.
++ */
++void
++AppleCLCD::picturesRecord(const char *when)
++{
++	static const uint32_t starts[4] = { 0x0c8c0000u, 0x0c901000u, 0x0c9b0000u, 0x0cd00000u };
++	static const uint32_t sizes[4] = { 0x10000u, 0x1000u, 0x1000u, 0x1000u };
++	volatile uint32_t *pp = fPingpong;
++
++	for (int i = 0; i < 4; i++) {
++		if (fWhole[i] == NULL) {
++			fWhole[i] = (volatile uint32_t *)ml_io_map_unmappable(starts[i], sizes[i], VM_WIMG_IO);
++		}
++		if (fWhole[i] == NULL) {
++			return;
++		}
++	}
++	volatile uint32_t *cc = fWhole[0], *top = fWhole[1], *port = fWhole[2], *smmu = fWhole[3];
++
++	IOLog("SWEET FB: [10C.33] %s: clocks ahb %#x axi %#x mdp %#x lut %#x vsync %#x byte %#x intf %#x pixel %#x esc %#x, mdp from %#x/%#x; "
++	    "power %#x\n", when, cc[0x2308 / 4], cc[0x2310 / 4], cc[0x231c / 4], cc[0x2320 / 4], cc[0x2328 / 4], cc[0x233c / 4],
++	    cc[0x2374 / 4], cc[0x2314 / 4], cc[0x2344 / 4], cc[0x2040 / 4], cc[0x2044 / 4], cc[0x2304 / 4]);
++	IOLog("SWEET FB: [10C.33] %s: bus ahb %#x, SMMU ahb %#x axi %#x power %#x/%#x; MDP asks %#x says %#x; CTL %#x %#x flush %#x reset %#x\n",
++	    when, cc[0x5024 / 4], cc[0xe004 / 4], cc[0xe008 / 4], cc[0xe020 / 4], cc[0xe024 / 4], top[0x10 / 4], top[0x14 / 4],
++	    fCtl0[0], fCtl0[0x14 / 4], fCtl0[CTL_FLUSH], fCtl0[CTL_RESET]);
++	IOLog("SWEET FB: [10C.33] %s: PINGPONG %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n", when, pp[0], pp[1], pp[2], pp[3], pp[4],
++	    pp[5], pp[6], pp[7], pp[8], pp[9], pp[10], pp[11], pp[12], pp[13], pp[14], pp[15]);
++	IOLog("SWEET FB: [10C.33] %s: VIG_0 reads %#x, told %#x, size %#x, format %#x, fetch %#x\n", when, fVig0[0xa4 / 4], fVig0[0x14 / 4],
++	    fVig0[0], fVig0[0x30 / 4], fVig0[0x48 / 4]);
++	if ((cc[0x2310 / 4] >> 31) == 0) {
++		IOLog("SWEET FB: [10C.33] %s: memory port: errors %#x from %#x, held %#x/%#x\n", when, port[0x190 / 4], port[0x194 / 4],
++		    port[0x200 / 4], port[0x204 / 4]);
++	}
++	/* last, and only while it has clock and power: without them this read would end in a panic */
++	if ((cc[0xe004 / 4] & 0x80000001u) == 1u && (cc[0xe020 / 4] >> 31) != 0) {
++		IOSleep(200);           /* the lines above get out first */
++		IOLog("SWEET FB: [10C.33] %s: SMMU faults %#x (%#x, %#x)\n", when, smmu[0x48 / 4], smmu[0x50 / 4], smmu[0x54 / 4]);
++	}
++}
++
++bool
++AppleCLCD::restMap(void)
++{
++	if (!fFlipReady || fCtl0 == NULL) {
++		return false;
++	}
++	fDsi = (volatile uint32_t *)ml_io_map_unmappable(SWEET_DSI0_PA, 0x1000, VM_WIMG_IO);
++	fPingpong = (volatile uint32_t *)ml_io_map_unmappable(SWEET_PP0_PA, 0x1000, VM_WIMG_IO);
++	fDsiMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ULL);
++	if (fDsi == NULL || fPingpong == NULL || fDsiMem == NULL) {
++		return false;
++	}
++	fDsiPhys = (uint32_t)fDsiMem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	IOLog("SWEET FB: [10C.31] DSI version %#x ctrl %#x status %#x trigger %#x dma %#x int %#x; sent again %#x\n",
++	    fDsi[0], fDsi[DSI_CTRL], fDsi[DSI_STATUS], fDsi[DSI_TRIG_CTRL], fDsi[DSI_DMA_CTRL], fDsi[DSI_INT_CTRL],
++	    fPingpong[PP_REFRESH]);
++	fSyncWas = fPingpong[1];
++	fRefreshWas = fPingpong[PP_REFRESH];
++	return fDsiPhys != 0 && (fDsi[DSI_CTRL] & 5u) == 5u && (fPingpong[PP_REFRESH] >> 31) != 0;
++}
++
++/* Four bytes to the panel. Not while a picture is on its way. */
++bool
++AppleCLCD::dsiSend(uint8_t command, uint8_t parameter, uint8_t type, uint8_t flags, bool lowPower)
++{
++	uint8_t *packet = (uint8_t *)fDsiMem->getBytesNoCopy();
++	uint32_t trigger = fDsi[DSI_TRIG_CTRL], dma = fDsi[DSI_DMA_CTRL], rest = fDsi[DSI_INT_CTRL] & ~DSI_INT_STATUS;
++	bool sent = false;
++
++	packet[0] = command;
++	packet[1] = parameter;
++	packet[2] = type;
++	packet[3] = 0x80 | flags;
++	sweet_dcache_flush((vm_offset_t)packet, 64);
++	sweet_put(&fDsi[DSI_TPG_CTRL], 0);
++	sweet_put(&fDsi[DSI_INT_CTRL], rest | 1u);
++	sweet_put(&fDsi[DSI_TRIG_CTRL], (trigger & ~7u) | 4u);
++	sweet_put(&fDsi[DSI_DMA_CTRL], (dma & ~(1u << 26)) | 1u << 28 | (lowPower ? 1u << 26 : 0u));
++	sweet_put(&fDsi[DSI_DMA_BASE], fDsiPhys);
++	sweet_put(&fDsi[DSI_DMA_LENGTH], 4);
++	sweet_put(&fDsi[DSI_DMA_TRIGGER], 1);
++	for (int i = 0; i < 50 && !sent; i++) {
++		IODelay(20);
++		sent = (fDsi[DSI_INT_CTRL] & 1u) != 0;
++		if (!sent) {
++			IOSleep(1);
++		}
++	}
++	uint32_t left = fDsi[DSI_INT_CTRL];
++	sweet_put(&fDsi[DSI_INT_CTRL], rest | 1u);
++	sweet_put(&fDsi[DSI_DMA_CTRL], dma);
++	sweet_put(&fDsi[DSI_TRIG_CTRL], trigger);
++	static uint32_t lines;
++	if (!sent || (type != 0x06 && type != 0x37 && lines++ < 40)) {
++		IOLog("SWEET FB: [10C.31] panel command %02x: %s (int %#x status %#x)\n", command, sent ? "sent" : "NOT SENT", left,
++		    fDsi[DSI_STATUS]);
++	}
++	return sent;
++}
++
++/* One command to the panel, with a parameter or without (-1). */
++bool
++AppleCLCD::dsiCommand(uint8_t command, int parameter, bool lowPower)
++{
++	return dsiSend(command, parameter < 0 ? 0 : (uint8_t)parameter, parameter < 0 ? 0x05 : 0x15, 0, lowPower);
++}
++
++/*
++ * Stage 10C.36: one byte from the panel. It is told how long an answer may be, asked, and then given the wire (flag 0x20);
++ * its answer is 0x21 (or 0x11), the byte, 0, a checksum. As Linux's dsi_host.c does it. No pictures meanwhile.
++ */
++bool
++AppleCLCD::dsiRead(uint8_t command, uint8_t *value)
++{
++	uint32_t rest = fDsi[DSI_INT_CTRL] & ~DSI_INT_STATUS, answer = 0;
++	bool turned = false;
++
++	if (!dsiSend(1, 0, 0x37, 0, true)) {
++		return false;
++	}
++	sweet_put(&fDsi[DSI_ANSWER_CTRL], 1);
++	sweet_put(&fDsi[DSI_ANSWER_CTRL], 0);
++	sweet_put(&fDsi[DSI_INT_CTRL], rest | DSI_INT_ANSWERED);
++	if (!dsiSend(command, 0, 0x06, 0x20, true)) {
++		return false;
++	}
++	for (int i = 0; i < 10; i++) {
++		IOSleep(1);
++		turned = turned || (fDsi[DSI_INT_CTRL] & DSI_INT_ANSWERED) != 0;
++		answer = fDsi[DSI_ANSWER];
++		if (answer >> 24 == 0x21 || answer >> 24 == 0x11) {
++			*value = (uint8_t)(answer >> 16);
++			return true;
++		}
++	}
++	IOLog("SWEET FB: [10C.36] the panel does not say %02x: answer %#x (%#x), %s, status %#x errors %#x timeouts %#x\n", command, answer,
++	    fDsi[DSI_ANSWER_CTRL], turned ? "it had its turn" : "NO turn", fDsi[DSI_STATUS], fDsi[DSI_PANEL_ERRORS], fDsi[DSI_TIMEOUTS]);
++	return false;
++}
++
++/* How the panel is: 0x0a power (0x10 awake, 8 as usual, 4 shown; 0x80, the booster, this one never says), 0x0e signals (0x80 pulse), 5 errors on the wire. */
++bool
++AppleCLCD::panelState(bool asleep, uint8_t *power)
++{
++	uint8_t signals = 0, errors = 0;
++
++	if (fPanelSilent) {
++		return false;
++	}
++	if (!dsiRead(0x0a, power) || !dsiRead(0x0e, &signals) || !dsiRead(0x05, &errors)) {
++		fPanelSilent = !asleep;         /* (one that sleeps too deeply to answer may do so after its reset) */
++		picturesReset(false);           /* whatever the question has left behind */
++		return false;
++	}
++	static uint32_t lines;
++	if (lines++ < 40) {
++		IOLog("SWEET FB: [10C.36] the panel %s: power %#x signals %#x errors %#x\n", asleep ? "asleep" : "awake", *power, signals, errors);
++	}
++	return true;
++}
++
++/* Nothing on its way to the panel for 5 ms. */
++bool
++AppleCLCD::picturesDone(void)
++{
++	uint32_t quiet = 0;
++
++	for (int i = 0; i < 100 && quiet < 5; i++) {
++		quiet = (fDsi[DSI_STATUS] & 4u) != 0 ? 0 : quiet + 1;
++		IOSleep(1);
++	}
++	return quiet >= 5;
++}
++
++/*
++ * Are pictures sent, one after another? "Busy" alone does not say so: in Stage 10C.31 the DSI stayed busy with one
++ * picture for good, and the panel went on showing an old one while iOS ran. Two have to end within 100 ms (six are due).
++ */
++bool
++AppleCLCD::picturesMove(void)
++{
++	uint32_t rest = fDsi[DSI_INT_CTRL] & ~DSI_INT_STATUS, ended = 0;
++	bool busy = false;
++
++	sweet_put(&fDsi[DSI_INT_CTRL], rest | DSI_INT_PICTURE);
++	for (int i = 0; i < 100 && ended < 2; i++) {
++		IOSleep(1);
++		bool now = (fDsi[DSI_STATUS] & 4u) != 0, said = (fDsi[DSI_INT_CTRL] & 0x100u) != 0;
++		if (said) {
++			sweet_put(&fDsi[DSI_INT_CTRL], rest | DSI_INT_PICTURE);
++		}
++		ended += said || (busy && !now) ? 1 : 0;
++		busy = now;
++	}
++	return ended >= 2;
++}
++
++/* The DSI forgets the picture it is stuck in, and the display too if asked; their settings stay. Nothing is sent after it. */
++void
++AppleCLCD::picturesReset(bool display)
++{
++	uint32_t control = fDsi[DSI_CTRL], clocks = fDsi[DSI_CLOCKS];
++
++	sweet_put(&fPingpong[PP_REFRESH], 0);
++	if (display) {
++		sweet_put(&fCtl0[CTL_RESET], 1);
++		for (int i = 0; i < 20 && (fCtl0[CTL_RESET] & 1u) != 0; i++) {
++			IOSleep(1);
++		}
++	}
++	sweet_put(&fDsi[DSI_CTRL], control & ~1u);
++	sweet_put(&fDsi[DSI_CLOCKS], clocks | DSI_CLOCKS_ALL);  /* it is only reset while they run */
++	sweet_put(&fDsi[DSI_RESET], 1);
++	IOSleep(20);
++	sweet_put(&fDsi[DSI_RESET], 0);
++	sweet_put(&fDsi[DSI_CLOCKS], clocks);
++	sweet_put(&fDsi[DSI_CTRL], control);
++	if (display) {
++		sweet_put(&fCtl0[CTL_FLUSH], CTL_FLUSH_ALL);    /* taken with the next picture */
++	}
++}
++
++/* No picture ends: reset what sends them until they do. */
++bool
++AppleCLCD::picturesRecover(const char *when)
++{
++	static uint32_t lines;
++	bool say = lines++ < 40;
++	uint32_t line = fPingpong[0x14 / 4], rounds = 0;
++	bool good = false;
++
++	if (say) {
++		IOLog("SWEET FB: [10C.32] NO PICTURES GO TO THE PANEL (%s): DSI ctrl %#x status %#x fifo %#x panel %#x wires %#x "
++		    "timeouts %#x int %#x clocks %#x/%#x lanes %#x\n", when, fDsi[DSI_CTRL], fDsi[DSI_STATUS], fDsi[DSI_FIFO],
++		    fDsi[DSI_PANEL_ERRORS], fDsi[DSI_WIRE_ERRORS], fDsi[DSI_TIMEOUTS], fDsi[DSI_INT_CTRL], fDsi[DSI_CLOCKS],
++		    fDsi[DSI_CLOCKS_RUN], fDsi[DSI_LANES]);
++		IOSleep(3);
++		IOLog("SWEET FB: [10C.32] ... counter %#x, line %#x then %#x, sent %#x, again %#x; CTL flush %#x\n", fPingpong[1], line,
++		    fPingpong[0x14 / 4], fPingpong[0x28 / 4], fPingpong[PP_REFRESH], fCtl0[CTL_FLUSH]);
++	}
++	if (fRecords < 3) {
++		fRecords++;
++		picturesRecord("stuck");
++	}
++	while (!good && rounds < 3) {
++		bool display = rounds++ > 0;
++
++		picturesReset(display);
++		sweet_put(&fPingpong[1], fSyncWas);
++		sweet_put(&fPingpong[PP_REFRESH], fRefreshWas);
++		sweet_put(&fCtl0[CTL_START], 1);
++		good = picturesMove();
++	}
++	if (say) {
++		IOLog("SWEET FB: [10C.32] pictures %s after %u resets (status %#x)\n", good ? "GO AGAIN" : "DO NOT GO", rounds,
++		    fDsi[DSI_STATUS]);
++	}
++	return good;
++}
++
++/* The display sends its picture again and again, as the boot loader set it up; looked at whether it does. */
++void
++AppleCLCD::picturesOn(void)
++{
++	bool good = false;
++
++	sweet_put(&fPingpong[1], fSyncWas);
++	sweet_put(&fPingpong[PP_REFRESH], fRefreshWas);
++	for (int tries = 0; tries < 2 && !good; tries++) {
++		sweet_put(&fCtl0[CTL_START], 1);
++		good = picturesMove();
++	}
++	fStuck = good || picturesRecover("switched on") ? 0 : 1;
++}
++
++/* A look now and then while the screen is on. Two bad ones in a row, for this thread may have been kept waiting. */
++void
++AppleCLCD::picturesWatch(void)
++{
++	if (picturesMove() || picturesMove()) {
++		fStuck = 0;
++		return;
++	}
++	IOLockLock(fLock);
++	fResting = true;                /* no new picture meanwhile */
++	for (int i = 0; i < 200 && (fPresenting || fOutstanding); i++) {
++		IOLockUnlock(fLock);
++		IOSleep(1);
++		IOLockLock(fLock);
++	}
++	IOLockUnlock(fLock);
++	fStuck = picturesRecover("while the screen is on") ? 0 : fStuck + 1;
++	IOLockLock(fLock);
++	fResting = false;
++	fDirty = fDirty || !fPowerOff;
++	IOLockWakeup(fLock, &fDirty, false);
++	IOLockUnlock(fLock);
++	applyBacklight();
++}
++
++bool
++AppleCLCD::panelSleep(void)
++{
++	fSyncWas = fPingpong[1];
++	fRefreshWas = fPingpong[PP_REFRESH];
++	sweet_put(&fPingpong[1], fSyncWas & ~SWEET_PP_VSYNC_IN);
++	sweet_put(&fPingpong[PP_REFRESH], 0);
++	IOSleep(40);
++	if (!picturesDone()) {
++		IOLog("SWEET FB: [10C.31] the pictures do not stop (status %#x)\n", fDsi[DSI_STATUS]);
++		picturesReset(true);
++		if (!picturesDone()) {
++			picturesOn();
++			return false;
++		}
++	}
++	if (!dsiCommand(0x28, -1, false)) {             /* display off */
++		picturesOn();
++		return false;
++	}
++	IOSleep(20);
++	if (!dsiCommand(0x10, -1, false)) {             /* sleep */
++		(void)dsiCommand(0x29, -1, false);
++		picturesOn();
++		return false;
++	}
++	IOSleep(120);
++	uint32_t lanes = fDsi[DSI_LANE_CTRL];
++	fLanesHeld = (lanes & 1u << 28) != 0;
++	if (fLanesHeld) {
++		sweet_put(&fDsi[DSI_LANE_CTRL], lanes & ~(1u << 28));   /* the lanes at rest, as the reset wants them (LP-11) */
++	}
++	static bool said;
++	if (!said) {
++		said = true;
++		IOLog("SWEET FB: [10C.36] the lanes: %#x, now %#x, state %#x\n", lanes, fDsi[DSI_LANE_CTRL], fDsi[DSI_LANES]);
++	}
++	return true;
++}
++
++/* Stage 10C.36: the panel from its reset on, in Sony's order: pulse, display on, awake. */
++void
++AppleCLCD::panelStart(void)
++{
++	poplar_panel_reset();
++	for (int tries = 0; tries < 3 && !dsiCommand(0x35, 0, true); tries++) {         /* its pulse */
++		IOSleep(5);
++	}
++	for (int tries = 0; tries < 3 && !dsiCommand(0x29, -1, true); tries++) {        /* display on */
++		IOSleep(5);
++	}
++	for (int tries = 0; tries < 3 && !dsiCommand(0x11, -1, true); tries++) {        /* no longer asleep */
++		IOSleep(5);
++	}
++	IOSleep(120);
++}
++
++/* False: it is not as it should be, and is better not sent to sleep again. */
++bool
++AppleCLCD::panelWake(void)
++{
++	uint8_t power = 0;
++	bool good = false, said;
++
++	(void)panelState(true, &power);
++	for (int rounds = 0; rounds < 3 && !good; rounds++) {
++		panelStart();
++		said = panelState(false, &power);
++		good = !said || (power & 0x14u) == 0x14u;
++	}
++	if (fLanesHeld) {
++		sweet_put(&fDsi[DSI_LANE_CTRL], fDsi[DSI_LANE_CTRL] | 1u << 28);
++	}
++	sweet_put(&fPingpong[1], fSyncWas);
++	sweet_put(&fCtl0[0x1c / 4], 1);                 /* one picture, it may have lost its own */
++	IOSleep(35);
++	if (!picturesDone()) {
++		IOLog("SWEET FB: [10C.32] the first picture after the sleep does not end (status %#x)\n", fDsi[DSI_STATUS]);
++		picturesReset(true);
++	}
++	picturesOn();
++	return good && fStuck == 0;
++}
++
++void
++AppleCLCD::restMain(void *self, __unused wait_result_t result)
++{
++	((AppleCLCD *)self)->rest();
++}
++
++/*
++ * Stage 10C.34, the steps down (poplar_rpm_rest()). The first time each is two minutes long, and two before the first,
++ * for the battery's line a minute to say what it gave; after that, as soon as the screen has been off for some seconds.
++ */
++#define LOW_STEPS               3u
++#define LOW_FIRST_S             120u
++#define LOW_LATER_S             5u
++static unsigned gLow;                   /* how many steps down we are; rest()'s thread alone uses these */
++static unsigned gLowMost = LOW_STEPS;   /* how many may be taken: fewer once one was refused */
++static bool gLowKnown = true;           /* measured in Stage 10C.34 */
++
++static void
++low_end(void)
++{
++	while (gLow > 0) {
++		bool good = false;
++
++		for (int tries = 0; tries < 3 && !good; tries++) {
++			good = poplar_rpm_rest(gLow, false);
++		}
++		if (!good) {
++			gLowMost = 0;
++			IOLog("SWEET FB: [10C.34] step %u could NOT be taken back; no more of them in this boot\n", gLow);
++		}
++		gLow--;
++	}
++}
++
++static void
++low_look(uint32_t seconds)
++{
++	uint32_t from = gLowKnown ? LOW_LATER_S : LOW_FIRST_S * (gLow + 1u);
++
++	if ((gScreenRest & 8u) == 0 || gLow >= gLowMost || seconds < from) {
++		return;
++	}
++	gLow++;                 /* (also if it fails: part of it may have been taken) */
++	bool good = poplar_rpm_rest(gLow, true);
++	if (!gLowKnown || !good) {
++		IOLog("SWEET FB: [10C.34] step %u down after %u s with the screen off (1 memory, 2 buses, 3 CX): %s\n", gLow, seconds,
++		    good ? "taken" : "REFUSED, taken back");
++		poplar_clocks_look("with the screen off");
++	}
++	if (!good) {
++		gLowMost = gLow - 1u;
++		if (poplar_rpm_rest(gLow, false)) {
++			gLow--;
++		} else {
++			low_end();
++		}
++	}
++	gLowKnown = gLowKnown || gLow >= gLowMost;
++}
++
++/*
++ * Stage 10C.36: the display's clocks while its panel sleeps. The registers stay as they are; their own clock (AHB) and the
++ * way to memory stay on. Nothing may touch the display meanwhile: the presenter waits (fResting), and a panic is told that
++ * there is no display. Offsets in the MMSS clock controller, Sony's msm-clocks-hwio-8998.h.
++ */
++static const uint16_t kDisplayClocks[] = { 0x2314, 0x2374, 0x233c, 0x2344, 0x2320, 0x231c };   /* pixel, intf, byte, esc, lut, mdp */
++#define DISPLAY_CLOCKS  (sizeof(kDisplayClocks) / sizeof(kDisplayClocks[0]))
++static volatile uint32_t *gClocks;
++static uint32_t gClocksOff;             /* those we stopped, a bit each */
++static volatile uint32_t *gClocksCtl0;
++
++static bool
++display_clocks_off(void)
++{
++	if (gClocks == NULL) {
++		gClocks = (volatile uint32_t *)ml_io_map_unmappable(0x0c8c0000ULL, 0x10000, VM_WIMG_IO);
++	}
++	if (gClocks == NULL || gClocksOff != 0) {
++		return false;
++	}
++	gClocksCtl0 = gSweetCtl0;
++	gSweetCtl0 = NULL;
++	for (unsigned i = 0; i < DISPLAY_CLOCKS; i++) {
++		volatile uint32_t *clock = &gClocks[kDisplayClocks[i] / 4];
++
++		if ((*clock & 1u) != 0) {
++			gClocksOff |= 1u << i;
++			sweet_put(clock, *clock & ~1u);
++		}
++	}
++	IODelay(50);
++	uint32_t still = 0;
++	for (unsigned i = 0; i < DISPLAY_CLOCKS; i++) {
++		still |= gClocks[kDisplayClocks[i] / 4] >> 31 << i;
++	}
++	IOLog("SWEET FB: [10C.36] the display's clocks: stopped %#x, still %#x\n", gClocksOff, still);
++	return true;
++}
++
++/* In the other order. Not one of them back: the display cannot be used, and is not touched. */
++static bool
++display_clocks_on(void)
++{
++	bool good = true;
++
++	if (gClocksOff == 0) {
++		return true;
++	}
++	for (unsigned i = DISPLAY_CLOCKS; i-- > 0;) {
++		volatile uint32_t *clock = &gClocks[kDisplayClocks[i] / 4];
++
++		if ((gClocksOff & 1u << i) == 0) {
++			continue;
++		}
++		sweet_put(clock, *clock | 1u);
++		for (int n = 0; n < 200 && (*clock >> 31) != 0; n++) {
++			IODelay(5);
++		}
++		if ((*clock >> 31) != 0) {
++			good = false;
++			IOLog("SWEET FB: [10C.36] the display's clock %#x does NOT run again: %#x\n", kDisplayClocks[i], *clock);
++		}
++	}
++	gClocksOff = 0;
++	gSweetCtl0 = gClocksCtl0;
++	return good;
++}
++
++/*
++ * Stages 10C.35 and 36: what the parts that stay on cost. With the cable out, the panel asleep and all of the above down,
++ * one more goes off every two minutes and stays off, and the current of each two minutes is said at the end. Until it was
++ * done once in a boot. (Stage 10C.35 found: Wi-Fi awake 65 mA, sound 2, the GPU's power 8, the panel 88, 411 left.)
++ * Wi-Fi is only awake in the second of them, to compare; what is new to the phone comes last, and each is said when it ends.
++ */
++#define SHARE_FIRST_S           30u
++#define SHARE_EACH_S            120u
++#define SHARE_SETTLE_S          25u             /* so long after a change nothing is counted: the gauge is read every 10 s */
++#define SAVE_AFTER_S            5u              /* Wi-Fi saves power that long after the screen went off */
++enum { SHARE_ALL, SHARE_AWAKE, SHARE_TOUCH, SHARE_WIFI, SHARE_CLOCKS, SHARES };
++static const char *const kShares[SHARES] = { "the panel off, Wi-Fi saves power", "the panel off, Wi-Fi awake", "Wi-Fi saves power, touch off",
++	"also Wi-Fi off", "also the display's clocks off" };
++static struct {
++	unsigned at;                    /* the last one that went off */
++	uint32_t seconds, looks;        /* the time with the cable out; the gauge's looks counted so far */
++	int sum[SHARES], count[SHARES];
++	bool done;                      /* in this boot */
++} gShare;
++static bool gSaves;                     /* Wi-Fi was told to */
++#define LISTS_MOST      8u
++static uint32_t gLists;                 /* seconds towards the two lists of what is on; once in a boot */
++
++static bool
++share_wanted(void)
++{
++	return (gScreenRest & 16u) != 0 && !gShare.done && sweet_battery_cable == 0 && sweet_battery_looks != 0;
++}
++
++static void
++share_say(unsigned i)
++{
++	IOLog("SWEET FB: [10C.37] MEASURED %u, %s: %d mA (%d looks)\n", i, kShares[i],
++	    gShare.count[i] != 0 ? gShare.sum[i] / gShare.count[i] : 0, gShare.count[i]);
++}
++
++/* Once a second, with the panel asleep or not. */
++static void
++share_look(uint32_t looks, bool slept)
++{
++	bool wanted = share_wanted();
++	bool saves = (gScreenRest & 32u) != 0 && looks >= SAVE_AFTER_S && !(wanted && gShare.at == SHARE_AWAKE);
++
++	if (saves != gSaves && hakios_sta_save(saves) == 0) {
++		gSaves = saves;
++	}
++	if (gShare.done && gLists < LISTS_MOST) {
++		/* some seconds after the last of what was measured, for that to be written before anything new is read */
++		gLists++;
++		if (gLists == LISTS_MOST / 2u) {
++			poplar_clocks_run_say();
++		} else if (gLists == LISTS_MOST) {
++			sweet_spmi_rails_say();
++		}
++	}
++	if (!wanted) {
++		return;
++	}
++	uint32_t seconds = ++gShare.seconds;
++	if (seconds < SHARE_FIRST_S) {
++		return;
++	}
++	uint32_t in = (seconds - SHARE_FIRST_S) % SHARE_EACH_S;
++	unsigned turn = (seconds - SHARE_FIRST_S) / SHARE_EACH_S;
++
++	if (turn >= SHARES) {
++		gShare.done = true;
++		share_say(gShare.at);
++		return;
++	}
++	if (in < SHARE_SETTLE_S) {
++		gShare.looks = sweet_battery_looks;
++	} else if (gShare.looks != sweet_battery_looks) {
++		gShare.looks = sweet_battery_looks;
++		gShare.sum[turn] += sweet_battery_ma;
++		gShare.count[turn]++;
++	}
++	if (turn <= gShare.at) {
++		return;
++	}
++	share_say(gShare.at);
++	gShare.at = turn;
++	IOLog("SWEET FB: [10C.36] after %u s with the screen off: %s\n", seconds, kShares[turn]);
++	switch (turn) {
++	case SHARE_TOUCH:
++		sweet_touch_sleeps = 1;
++		break;
++	case SHARE_CLOCKS:
++		if (!slept || !display_clocks_off()) {
++			IOLog("SWEET FB: [10C.36] the display's clocks stay\n");
++		}
++		break;
++	case SHARE_WIFI: {
++		int error = hakios_sta_rest(true);
++		if (error != 0) {
++			IOLog("SWEET FB: [10C.35] Wi-Fi was not on (%d)\n", error);
++		}
++		break;
++	}
++	default:                        /* (Wi-Fi awake or saving: the next look) */
++		break;
++	}
++}
++
++/* The screen comes on. False: the display's clocks do not run. */
++static bool
++share_end(void)
++{
++	unsigned at = gShare.at;
++	bool good = display_clocks_on();
++
++	sweet_touch_sleeps = 0;
++	if (at >= SHARE_WIFI) {
++		(void)hakios_sta_rest(false);
++	}
++	if (gSaves) {
++		(void)hakios_sta_save(false);
++		gSaves = false;
++	}
++	if (at > SHARE_ALL) {
++		IOLog("SWEET FB: [10C.36] %s; all on again\n", gShare.done ? "all were measured" : "NOT all were measured: once more next time");
++	}
++	bool done = gShare.done;
++	bzero(&gShare, sizeof(gShare));
++	gShare.done = done;
++	return good;
++}
++
++/* Whether the mixer makes a picture darker by the alpha it has: bit 1 of each half of a stage's word is "by the pixels'". */
++static void
++mixer_say(volatile uint32_t *vig, volatile uint32_t *ctl)
++{
++	volatile uint32_t *mixer = (volatile uint32_t *)ml_io_map_unmappable(0x0c945000ULL, 0x1000, VM_WIMG_IO);
++
++	if (mixer != NULL && vig != NULL && ctl != NULL) {
++		IOLog("SWEET FB: [10C.35] mixer: layers %#x, mode %#x size %#x border %#x %#x; stage 0: %#x alpha %#x, stage 1: %#x alpha %#x, "
++		    "stage 2: %#x alpha %#x; VIG_0 format %#x order %#x\n", ctl[0], mixer[0], mixer[1], mixer[2], mixer[4],
++		    mixer[0x20 / 4], mixer[0x24 / 4], mixer[0x50 / 4], mixer[0x54 / 4], mixer[0x80 / 4], mixer[0x84 / 4],
++		    vig[0x30 / 4], vig[0x34 / 4]);
++	}
++}
++
++void
++AppleCLCD::rest(void)
++{
++	bool panel = false, watch = false;
++	uint32_t failed = 0;
++
++	/* the look at the pictures needs no rest before it, only the panel's pulse to be settled */
++	for (;;) {
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		if (ns / NSEC_PER_MSEC > REST_NOT_BEFORE_MS) {
++			break;
++		}
++		IOSleep(1000);
++	}
++	watch = restMap();
++	panel = watch && (gScreenRest & 4u) != 0 && poplar_panel_pin();
++	if (watch && picturesMove()) {
++		picturesRecord("well");
++	}
++	if (watch) {
++		mixer_say(gSweetVig0, fCtl0);
++	}
++
++	for (;;) {
++		AbsoluteTime until = 0;
++		uint64_t ns = 0;
++
++		IOLockLock(fLock);
++		while (!fPowerOff) {
++			if (!watch) {
++				IOLockSleep(fLock, &fPowerOff, THREAD_UNINT);
++				continue;
++			}
++			/* do pictures still arrive? less often where nothing helps */
++			clock_interval_to_deadline(WATCH_EVERY_MS << (fStuck < 5u ? fStuck : 5u), kMillisecondScale, &until);
++			while (!fPowerOff && mach_absolute_time() < until) {
++				(void)IOLockSleepDeadline(fLock, &fPowerOff, until, THREAD_UNINT);
++			}
++			if (!fPowerOff) {
++				IOLockUnlock(fLock);
++				picturesWatch();
++				IOLockLock(fLock);
++			}
++		}
++		clock_interval_to_deadline(REST_AFTER_MS, kMillisecondScale, &until);
++		while (fPowerOff && mach_absolute_time() < until) {
++			(void)IOLockSleepDeadline(fLock, &fPowerOff, until, THREAD_UNINT);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		bool begin = fPowerOff && !fPresenting && !fOutstanding && !fDirty && ns / NSEC_PER_MSEC > REST_NOT_BEFORE_MS;
++		if (begin) {
++			fResting = true;
++		}
++		IOLockUnlock(fLock);
++		if (!begin) {
+ 			continue;
+ 		}
+-		uintptr_t src = s->kernelAddress();
+-		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+-		if (w <= 0 || h <= 0) {
+-			w = (int32_t)s->width;
+-			h = (int32_t)s->height;
++
++		uint64_t began = ns;
++		uint32_t looks = 0, rests = 0;
++		bool slept = panel && panelSleep();
++		if (panel && !slept && ++failed >= 3u) {
++			panel = false;          /* often enough: from now on as before */
+ 		}
+-		if (sx < 0 || sy < 0) {
+-			sx = sy = 0;
++		IOLockLock(fLock);
++		while (fPowerOff) {
++			sweet_screen_off = gScreenRest & 1u;
++			IOLockUnlock(fLock);
++			looks++;
++			if ((gScreenRest & 2u) != 0 && poplar_gpu_rest()) {
++				rests++;
++			}
++			/* the pictures go on without the panel's sleep: do they? */
++			if (watch && !slept && looks % 5u == 0 && fStuck < 3u && !picturesMove() && !picturesMove()) {
++				if (gLow != 0) {
++					IOLog("SWEET FB: [10C.34] the pictures stopped at step %u; no more of them in this boot\n", gLow);
++					gLowMost = 0;
++					low_end();
++				}
++				fStuck = picturesRecover("while the screen is off") ? 0 : fStuck + 1;
++			}
++			low_look(looks);
++			share_look(looks, slept);
++			IOLockLock(fLock);
++			if (fPowerOff) {
++				clock_interval_to_deadline(1000, kMillisecondScale, &until);
++				(void)IOLockSleepDeadline(fLock, &fPowerOff, until, THREAD_UNINT);
++			}
+ 		}
+-		if (dx < 0 || dy < 0) {
+-			dx = dy = 0;
++		sweet_touch_hold = slept ? 1 : 0;       /* it is reset with the panel */
++		sweet_screen_off = 0;
++		IOLockUnlock(fLock);
++
++		uint64_t back = mach_absolute_time(), took = 0;
++		unsigned low = gLow;
++		low_end();
++		if (!share_end()) {
++			watch = panel = false;          /* no display: at least nothing hangs on it */
++		} else if (slept) {
++			IOSleep(20);                    /* (the touch part's last question) */
++			if (!panelWake()) {
++				panel = false;
++				IOLog("SWEET FB: [10C.36] the panel does not come back as it should; it sleeps no more in this boot\n");
++			}
++			sweet_screen_back++;
+ 		}
+-		/* Logical (presented) display coordinates -> panel coordinates. */
+-		dx -= fOffX;
+-		dy -= fOffY;
+-		if (dx < 0) {
+-			sx -= dx;
+-			w += dx;
+-			dx = 0;
++		sweet_touch_hold = 0;
++		IOLockLock(fLock);
++		fResting = false;
++		IOLockWakeup(fLock, &fDirty, false);
++		IOLockUnlock(fLock);
++		applyBacklight();
++		absolutetime_to_nanoseconds(mach_absolute_time() - back, &took);
++		absolutetime_to_nanoseconds(back, &ns);
++		IOLog("SWEET FB: [10C.31] the screen rested for %llu s: panel %s, GPU at rest at %u of %u looks, %u steps down; back in %llu ms\n",
++		    (ns - began) / NSEC_PER_SEC, slept ? "asleep" : "NOT asleep", rests, looks, low, took / NSEC_PER_MSEC);
++	}
++}
++
++/* Which of those buffers may be drawn into: not shown, and not waiting for the display to let go of it. */
++extern "C" unsigned
++sweet_fb_panels_free(void)
++{
++	AppleCLCD *fb = gSweetFB;
++	unsigned mask = 0;
++
++	if (fb == NULL || !fb->fFlipReady || fb->fCpuSlots == SWEET_FB_SLOTS) {
++		return 0;
++	}
++	/* (in this order: present() writes the other before it) */
++	uint32_t shown = __atomic_load_n(&fb->fFlipIdx, __ATOMIC_ACQUIRE);
++	uint32_t prior = __atomic_load_n(&fb->fPriorIdx, __ATOMIC_ACQUIRE);
++	for (uint32_t i = 0; i < SWEET_FB_PANELS; i++) {
++		if (2u + i != shown && 2u + i != prior) {
++			mask |= 1u << i;
+ 		}
+-		if (dy < 0) {
+-			sy -= dy;
+-			h += dy;
+-			dy = 0;
++	}
++	return mask;
++}
++
++/*
++ * The slot that holds this very picture shrunk by the GPU, or SWEET_FB_NO_SLOT: then the CPU does it.
++ * That is so for one layer over the whole screen whose buffer was drawn with it or after it.
++ */
++uint32_t
++AppleCLCD::panelOf(const uint8_t *rec)
++{
++	static const char *const reasons[] = { "", "several layers", "not the whole screen", "no buffer for it", "drawn after its buffer" };
++	static uint32_t counts[5], frames;
++	uint32_t mask = get32(rec, 0x104), slot = SWEET_FB_NO_SLOT, why = 0;
++
++	if (fCpuSlots == SWEET_FB_SLOTS || !fConsolePaused) {
++		return slot;
++	}
++	if (sweet_layers_shown(rec) != 1u) {
++		why = 1u;
++	}
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS && why == 0u && slot == SWEET_FB_NO_SLOT; i++) {
++		uint32_t id = get32(rec, 0x54 + 4 * i);
++		const uint8_t *a = rec + 0x64 + 16 * i, *b = rec + 0xc4 + 16 * i;
++
++		if ((mask & (1u << i)) == 0u || id == 0u) {
++			continue;
+ 		}
+-		if (w > (int32_t)s->width - sx) {
+-			w = (int32_t)s->width - sx;
++		SweetSurface *s = sweet_surface_copy(id);
++		if (s == NULL || s->width != fLogicalW || s->height != fLogicalH || get32(a, 0) != 0u || get32(a, 4) != 0u ||
++		    get32(b, 0) != 0u || get32(b, 4) != 0u || get32(b, 8) != fLogicalW || get32(b, 12) != fLogicalH) {
++			why = 2u;
++		} else if (s->panel == 0u || s->panel > SWEET_FB_PANELS) {
++			why = 3u;
++		} else {
++			uint32_t wrote = s->wrote, shrunk = fPanel[s->panel - 1u]->wrote;
++
++			if (wrote == 0u || shrunk == 0u || (int32_t)(shrunk - wrote) < 0) {
++				why = 4u;
++			} else {
++				slot = 1u + s->panel;
++			}
+ 		}
+-		if (h > (int32_t)s->height - sy) {
+-			h = (int32_t)s->height - sy;
++		OSSafeReleaseNULL(s);
++	}
++	counts[why]++;
++	if (++frames % 240u == 1u || (why != 0u && counts[why] <= 4u)) {
++		IOLog("SWEET FB: [10C.15] shrunk by the GPU %u; by the CPU: %u %s, %u %s, %u %s, %u %s\n", counts[0], counts[1], reasons[1],
++		    counts[2], reasons[2], counts[3], reasons[3], counts[4], reasons[4]);
++	}
++	return slot;
++}
++
++/* composeFrame() for such a slot: there is only the GPU to wait for. Nobody has its pixels in a cache. */
++bool
++AppleCLCD::panelDrawn(const uint8_t *rec, uint32_t slot, FrameTiming &t)
++{
++	SweetSurface *panel = fPanel[slot - 2u];
++	uint64_t before = mach_absolute_time();
++	uint32_t fence = panel->wrote;
++
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS && t.firstSurface == 0u; i++) {
++		t.firstSurface = (get32(rec, 0x104) & (1u << i)) != 0u ? get32(rec, 0x54 + 4 * i) : 0u;
++	}
++	panel->flushed = fence;
++	t.gpuTimeout = !poplar_surface_drawn(panel, fence, 100);
++	t.gpu += mach_absolute_time() - before;
++	if (!t.gpuTimeout) {
++		sweet_say_bar(get32(rec, 0x50), t.firstSurface, fence, (const uint8_t *)panel->kernelAddress(), fWidth, fHeight,
++		    fSlotRow[slot]);
++	}
++	return !t.gpuTimeout;
++}
++
++void
++AppleCLCD::seedSlot(uintptr_t dst, FrameTiming &t)
++{
++	/* A partial first layer needs the displayed pixels, not the old slot contents. */
++	uint64_t start = mach_absolute_time();
++	for (uint32_t y = 0; y < fHeight; y++) {
++		memcpy((void *)(dst + (uint64_t)y * fRowBytes),
++		    (const void *)(fSlotPixels[fFlipIdx] + (uint64_t)y * fSlotRow[fFlipIdx]), (size_t)fWidth * 4);
++	}
++	t.copy += mach_absolute_time() - start;
++}
++
++static uint64_t
++sweet_frame_us(uint64_t ticks)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns / 1000ULL;
++}
++
++/* Only the presenter owns the pending flip. A timeout keeps both
++ * scanout slots reserved. The final idle frame is drained in presenter(). */
++bool
++AppleCLCD::retireFlip(bool overlap)
++{
++	uint32_t polls = 0, bits = 0;
++	bool ok = waitForFlush(polls, bits);
++	uint64_t elapsed = mach_absolute_time() - fSubmittedAt;
++	static unsigned reports, failures, overlaps;
++	if (ok && overlap) overlaps++;
++	if ((++reports % 120 == 1) || (!ok && ++failures <= 8))
++		IOLog("SWEET FB: [d14g15] retire attempts=%u overlaps=%u swap=%u slot=%u overlap=%u polls=%u bits=%x elapsed_us=%llu ok=%u\n",
++		    reports, overlaps, fOutstandingID, fFlipIdx, overlap, polls, bits, sweet_frame_us(elapsed), ok);
++	if (!ok) return false;
++	IOLockLock(fLock);
++	if ((int32_t)(fOutstandingID - fPresentedSwapID) > 0) {
++		fPresentedSwapID = fOutstandingID;
++		IOLockWakeup(fLock, &fPresentedSwapID, false);
++	}
++	fOutstanding = false;
++	IOLockUnlock(fLock);
++	return true;
++}
++
++/* false: the frame was not ready and nothing was shown, so it can be tried again */
++bool
++AppleCLCD::present(const uint8_t *rec, uint32_t doneID)
++{
++	FrameTiming t = {};
++	uint64_t start = mach_absolute_time();
++	bool flip = fFlipReady && !panic_active();
++	bool toSlot = flip && fDirect;
++	/* Layers are blended in cached memory: reading a write-combined slot back is slow. */
++	bool direct = toSlot && (fShadow == 0 || sweet_layers_shown(rec) <= 1u);
++	uint32_t prev = fFlipIdx, prePolls = 0, postPolls = 0, preBits = 0, postBits = 0;
++	bool pipeline = toSlot && fPresenterOn && fAsyncFlip;
++	bool overlap = pipeline && fOutstanding;
++	bool ready = !flip || overlap || waitForFlush(prePolls, preBits);
++	uint32_t next = toSlot ? panelOf(rec) : SWEET_FB_NO_SLOT;
++	bool shrunk = next != SWEET_FB_NO_SLOT;
++	if (!shrunk) {
++		next = freeSlot();
++	}
++	if (next == SWEET_FB_NO_SLOT && direct) {
++		/* one of the CPU's two slots is shown and the other about to be: its turn first */
++		ready = fOutstanding && retireFlip(false) && ready;
++		overlap = false;
++		next = freeSlot();
++	}
++	ready = ready && (next != SWEET_FB_NO_SLOT || !direct);
++	uintptr_t dst = !direct ? (fShadow != 0 ? fShadow : fPixels) : ready ? fSlotPixels[next] : 0;
++	uint32_t priorBase = flip ? fVig0[0x14 / 4] : 0;
++	uint64_t begin = mach_absolute_time();
++	t.pre = begin - start;
++	bool drew = ready && (shrunk ? panelDrawn(rec, next, t) : composeFrame(rec, dst, direct, t));
++	uint64_t composed = mach_absolute_time();
++	uint64_t tick = 0, submitted = 0;
++	/* The previous displayed slot remains untouched until CTL clears. */
++	if (fOutstanding) {
++		ready = retireFlip(overlap) && ready;
++		t.pre += mach_absolute_time() - composed;
++	}
++	if (next == SWEET_FB_NO_SLOT) {
++		next = freeSlot();      /* (drawn in the shadow: any slot does now) */
++		ready = ready && next != SWEET_FB_NO_SLOT;
++	}
++	bool flushed = ready && !t.gpuTimeout && !panic_active();
++	IOLockLock(fLock);
++	bool awake = !fPowerOff;
++	IOLockUnlock(fLock);
++	if (drew && flushed && awake) {
++		if (!direct && fShadow != 0) {
++			uintptr_t target = flip ? fSlotPixels[next] : fPixels;
++			memcpy((void *)target, (const void *)fShadow, (size_t)fRowBytes * fHeight);
++			t.copy += mach_absolute_time() - composed;
+ 		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (flip) {
++			tick = __atomic_load_n(&fLastTick, __ATOMIC_ACQUIRE);
++			uint64_t submit = mach_absolute_time();
++			submitted = submit;
++			__atomic_store_n(&fPriorIdx, prev, __ATOMIC_RELEASE);
++			scan(next);
++			__asm__ volatile("dsb sy" ::: "memory");
++			fCtl0[0x18 / 4] = 0x20001u;
++			__asm__ volatile("dsb sy" ::: "memory");
++			__atomic_store_n(&fFlipIdx, next, __ATOMIC_RELEASE);
++			if (pipeline) {
++				fOutstandingID = doneID;
++				fSubmittedAt = submit;
++				IOLockLock(fLock);
++				fOutstanding = true;
++				IOLockUnlock(fLock);
++				flushed = false;
++			} else {
++				flushed = waitForFlush(postPolls, postBits);
++			}
++			t.post = mach_absolute_time() - submit;
+ 		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
++	}
++	uint64_t end = mach_absolute_time();
++
++	IOLockLock(fLock);
++	fPresenting = fOutstanding;
++	uint32_t queued = fQueuedSwapID, programmed = fFlipIdx;
++	uint32_t currentBase = flip ? fVig0[0x14 / 4] : 0;
++	if (flushed && (int32_t)(doneID - fPresentedSwapID) > 0) {
++		fPresentedSwapID = doneID;
++		IOLockWakeup(fLock, &fPresentedSwapID, false);
++	}
++	IOLockUnlock(fLock);
++
++	static uint32_t samples, failures, slow;
++	if ((++samples % 120u) == 1u || (!flushed && !submitted && ++failures <= 8u) ||
++	    (t.post > fVsyncPeriod && ++slow <= 12u)) {
++		IOLog("SWEET FB: [d14g14] slots swap=%u sid=%u previous=%u next=%u programmed=%u queued=%u submitted=%d flushed=%d vig=%x->%x expected=%x\n",
++		    doneID, t.firstSurface, prev, next, programmed, queued, submitted != 0, flushed, priorBase, currentBase,
++		    flip ? (uint32_t)fSlotPhys[programmed] : 0u);
++		IOLog("SWEET FB: [d14g14] flush swap=%u polls=%u/%u pending=%x/%x submit_ticks=%llu end_ticks=%llu\n",
++		    doneID, prePolls, postPolls, preBits, postBits, submitted, end);
++		IOLog("SWEET FB: [d14g14] swap=%u direct=%d drew=%d flushed=%d gpuTimeout=%d "
++		    "gpu_us=%llu scale_us=%llu copy_us=%llu pre_us=%llu post_us=%llu "
++		    "compose_us=%llu total_us=%llu tick_age_us=%llu\n", doneID, direct, drew, flushed, t.gpuTimeout,
++		    sweet_frame_us(t.gpu), sweet_frame_us(t.scale), sweet_frame_us(t.copy),
++		    sweet_frame_us(t.pre), sweet_frame_us(t.post), sweet_frame_us(composed - begin),
++		    sweet_frame_us(end - start), tick && submitted >= tick ? sweet_frame_us(submitted - tick) : 0ULL);
++	}
++	return (ready && !t.gpuTimeout) || panic_active();
++}
++
++void
++AppleCLCD::applyBacklight(void)
++{
++	if (!fWledReady || fWledLock == NULL) {
++		return;
++	}
++	IOLockLock(fWledLock);
++	IOLockLock(fLock);
++	bool off = fPowerOff || fResting || (fWledLevel == 0u);
++	uint16_t lvl = off ? 0u : fWledLevel;
++	IOLockUnlock(fLock);
++	int rc = sweet_spmi_wled_set(lvl, !off);
++	static unsigned writes;
++	if (writes++ < 64u) {
++		IOLog("SWEET BL: [d14g14] WLED level=%u enabled=%d rc=%d\n", lvl, !off, rc);
++	}
++	IOLockUnlock(fWledLock);
++}
++
++static void
++sweet_bl_log(const char *who, OSDictionary *d)
++{
++	static uint32_t logs;
++	if (d == NULL || logs >= 64u) {
++		return;
++	}
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++	OSSymbol *k;
++	while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++		OSObject *v = d->getObject(k);
++		OSNumber *n = OSDynamicCast(OSNumber, v);
++		if (logs++ < 64u) {
++			IOLog("SWEET BL: [d14g14] %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
++			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0ULL);
+ 		}
+-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+-		    (uint64_t)(sx + w) * 4;
+-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+-		    s->memory == NULL || last > s->memory->getLength()) {
+-			src = 0;
++	}
++	OSSafeReleaseNULL(it);
++}
++
++/* Legacy CoreBrightness issues zero, then a raw on token before its
++ * first slider update. The token can also come after that (Stage 10C.29:
++ * the screen stayed at the lowest level until it was unlocked), so alone
++ * it always means "on, as bright as last". */
++uint32_t
++AppleCLCD::bootBrightness(uint32_t fp, bool standalone, bool iomfb)
++{
++	IOLockLock(fLock);
++	bool &allow = iomfb ? fAllowFBZeroDrop : fAllowBLZeroDrop;
++	if (!fp && allow && !fPowerOff && mach_absolute_time() < fLateUntil) {
++		allow = false;
++		IOLockUnlock(fLock);
++		IOLog("SWEET BL: [d14g15] ignored boot zero source=%s\n", iomfb ? "iomfb" : "backlight");
++		return 0xffffffffu;
++	}
++	bool restore = fBootBrightness && fBootZeroSeen && standalone && fp == 1u;
++	if (restore) {
++		fp = fBootBrightness;
++	} else if (standalone && fp == 1u && fLastBrightness) {
++		restore = true;
++		fp = fLastBrightness;
++	}
++	if (fp > 1u && fp != 0xffffffffu) fLastBrightness = fp;
++	if (fp && fBootBrightness && !fPowerOff) {
++		uint64_t window = 0;
++		nanoseconds_to_absolutetime(500000000ULL, &window);
++		fLateUntil = mach_absolute_time() + window;
++		fAllowBLZeroDrop = fAllowFBZeroDrop = true;
++		fBootBrightness = 0;
++	} else if (!fp) {
++		fBootZeroSeen = true;
++	} else {
++		fAllowBLZeroDrop = fAllowFBZeroDrop = false;
++	}
++	IOLockUnlock(fLock);
++	if (restore) IOLog("SWEET BL: [10C.30] a token, taken as q16=%u\n", fp);
++	return fp;
++}
++
++void
++AppleCLCD::setBrightnessFixed(uint32_t fp)
++{
++	uint32_t maxFp = SWEET_FB_MAX_NITS << 16;
++	if (fp > maxFp) {
++		fp = maxFp;
++	}
++	uint16_t lvl = 0u;
++	if (fp > 0u) {
++		uint64_t scaled = ((uint64_t)fp * 4095ULL + (maxFp >> 1)) / maxFp;
++		if (scaled < 16ULL) {
++			scaled = 16ULL;
++		} else if (scaled > 4095ULL) {
++			scaled = 4095ULL;
+ 		}
+-		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++		lvl = (uint16_t)scaled;
++	}
++	IOLockLock(fLock);
++	fWledLevel = lvl;
++	if (lvl > 0u) {
++		fWledSavedLevel = lvl;
++	}
++	IOLockUnlock(fLock);
++	static unsigned changes;
++	if (changes++ < 64u) {
++		IOLog("SWEET BL: [d14g14] nits_q16=%u level=%u\n", fp, lvl);
++	}
++	setProperty("IOMFBBrightnessLevel", (unsigned long long)fp, 32);
++	applyBacklight();
++}
++
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	sweet_bl_log("iomfb", d);
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
++	if (n == NULL) {
++		return kIOReturnUnsupported;
++	}
++	int32_t s32 = (int32_t)n->unsigned32BitValue();
++	uint32_t fp = bootBrightness(s32 > 0 ? (uint32_t)s32 : 0u, false, true);
++	if (fp != 0xffffffffu) setBrightnessFixed(fp);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	sweet_bl_log("backlight", d);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSObject *cap = d->getObject("brightness-nits-cap");
++	if (cap != NULL) {
++		setProperty("brightness-nits-cap", cap);
++	}
++	bool fromMilliNits = false;
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
++	OSDictionary *p = OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters"));
++	if (n == NULL && p != NULL) {
++		OSDictionary *b = OSDynamicCast(OSDictionary, p->getObject("brightness"));
++		n = b ? OSDynamicCast(OSNumber, b->getObject("value")) : NULL;
++	}
++	if (n == NULL) {
++		n = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	}
++	if (n == NULL && p != NULL) {
++		OSDictionary *mn = OSDynamicCast(OSDictionary, p->getObject("BrightnessMilliNits"));
++		n = mn ? OSDynamicCast(OSNumber, mn->getObject("value")) : NULL;
++		fromMilliNits = (n != NULL);
++	}
++	if (n == NULL) {
++		n = OSDynamicCast(OSNumber, d->getObject("BrightnessMilliNits"));
++		fromMilliNits = (n != NULL);
++	}
++	if (n != NULL && fFB != NULL) {
++		int32_t s32 = (int32_t)n->unsigned32BitValue();
++		uint32_t maxFp = SWEET_FB_MAX_NITS << 16;
++		uint32_t fp = 0u;
++		if (s32 > 0) {
++			if (fromMilliNits) {
++				uint64_t conv = (((uint64_t)(uint32_t)s32 << 16) + 500ULL) / 1000ULL;
++				fp = conv > maxFp ? maxFp : (uint32_t)conv;
++			} else {
++				fp = (uint32_t)s32 > maxFp ? maxFp : (uint32_t)s32;
+ 			}
+ 		}
+-		s->release();
++		fp = fFB->bootBrightness(fp, n == d->getObject("brightness") &&
++		    !p && !d->getObject("backlight-level") && !d->getObject("brightness-nits"));
++		if (fp == 0xffffffffu) return kIOReturnSuccess;
++		setProperty("brightness-nits", (unsigned long long)fp, 32);
++		OSDictionary *params = sweet_make_bl_params(fp);
++		if (params != NULL) {
++			setProperty("IODisplayParameters", params);
++			params->release();
++		}
++		fFB->setBrightnessFixed(fp);
+ 	}
++	return kIOReturnSuccess;
+ }
+ 
+ bool
+@@ -519,6 +3220,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		out[0] = SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
++	case kSweetFBGetBlock:
++		if (args->structureOutput != NULL && args->structureOutputDescriptor == NULL) {
++			bzero(args->structureOutput, args->structureOutputSize);
++			if (args->scalarInputCount >= 1 && args->scalarInput[0] == 0x40 &&
++			    args->structureOutputSize >= 12) {
++				uint32_t ids[2] = { SWEET_FB_COLOR_ID, SWEET_FB_TIMING_ID };
++				memcpy((uint8_t *)args->structureOutput + 4, ids, sizeof(ids));
++			}
++			return kIOReturnSuccess;
++		}
++		break;
+ 	case kSweetFBNotifications:
+ 		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
+ 			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -535,17 +3247,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			bool changed = false;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
++				changed = true;
+ 				fFB->fPowerOff = off;
++				if (off) {
++					fFB->fBootBrightness = 0;
++					fFB->fAllowBLZeroDrop = fFB->fAllowFBZeroDrop = false;
++				}
++				if (!off) {
++					sweet_screen_off = 0;
++				}
++				IOLockWakeup(fFB->fLock, &fFB->fPowerOff, false);
+ 				fFB->fFadeStep = 0;
+-				fFB->fDirty = true;     /* on: redraw the latest frame */
++				fFB->fDirty = !off;     /* on: redraw the latest frame */
++				if (!off) {
++					if (fFB->fWledLevel == 0u) {
++						fFB->fWledLevel = fFB->fWledSavedLevel;
++					}
++					if (fFB->fPresenterOn) {
++						IOLockWakeup(fFB->fLock, &fFB->fDirty, true);
++					}
++				} else {
++					fFB->fPresentedSwapID = fFB->fQueuedSwapID;
++					IOLockWakeup(fFB->fLock, &fFB->fPresentedSwapID, false);
++				}
+ 			}
+ 			IOLockUnlock(fFB->fLock);
++			if (changed) {
++				fFB->applyBacklight();
++			}
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+-	case kSweetFBSwapWait:
++	case kSweetFBSwapWait: {
++		uint64_t waitStart = mach_absolute_time();
++		AbsoluteTime deadline = 0, giveUp = 0;
++		clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++		/* A client let go early draws over a buffer that is still to be shown, so it waits as
++		 * long as a frame is on its way: past the 3 s after which a hung GPU is reset. */
++		clock_interval_to_deadline(4000, kMillisecondScale, &giveUp);
++		IOLockLock(fFB->fLock);
++		uint32_t entryQueued = fFB->fQueuedSwapID, entryPresented = fFB->fPresentedSwapID;
++		if (args->scalarInputCount >= 1 && args->scalarInput[0] != 0) {
++			uint32_t want = (uint32_t)args->scalarInput[0];
++			while (!fFB->fPowerOff &&
++			    (int32_t)(want - fFB->fPresentedSwapID) > 0 &&
++			    (int32_t)(fFB->fQueuedSwapID - want) >= 0) {
++				if (IOLockSleepDeadline(fFB->fLock, &fFB->fPresentedSwapID,
++				    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					if ((fFB->fDirty || fFB->fPresenting) && mach_absolute_time() < giveUp) {
++						clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++						continue;
++					}
++					ret = kIOReturnTimeout;
++					break;
++				}
++			}
++		} else {
++			uint32_t prev = fFB->fPresentedSwapID;
++			while (!fFB->fPowerOff && (int32_t)(fFB->fQueuedSwapID - prev) > 0 &&
++			    fFB->fPresentedSwapID == prev) {
++				if (IOLockSleepDeadline(fFB->fLock, &fFB->fPresentedSwapID,
++				    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					if ((fFB->fDirty || fFB->fPresenting) && mach_absolute_time() < giveUp) {
++						clock_interval_to_deadline(120, kMillisecondScale, &deadline);
++						continue;
++					}
++					ret = kIOReturnTimeout;
++					break;
++				}
++			}
++		}
++		uint32_t queued = fFB->fQueuedSwapID, presented = fFB->fPresentedSwapID;
++		IOLockUnlock(fFB->fLock);
++		static uint32_t calls;
++		uint32_t seq = OSIncrementAtomic((volatile SInt32 *)&calls);
++		static uint32_t slow;
++		bool late = sweet_frame_us(mach_absolute_time() - waitStart) > 120000u;
++		if (seq <= 16 || seq % 120 == 0 || ret == kIOReturnTimeout ||
++		    (late && (++slow <= 48u || slow % 60u == 0u))) {
++			IOLog("SWEET FB: [d14g15] swapwait n=%u want=%u entry=%u/%u queued=%u done=%u us=%llu ret=%x\n",
++			    seq, args->scalarInputCount ? (uint32_t)args->scalarInput[0] : 0,
++			    entryQueued, entryPresented, queued, presented, sweet_frame_us(mach_absolute_time() - waitStart), ret);
++		}
++		break;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -568,4 +3356,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	}
+ 	return ret;
+ }
++#else
++extern "C" void
++sweet_fb_panic_unflip(void)
++{
++}
++
++extern "C" unsigned
++sweet_fb_panels_free(void)
++{
++	return 0;
++}
+ #endif /* SWEET */

@@ -1,0 +1,599 @@
+UFS, the log kept in userdata, the log of what each program uses.
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..584d61d 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -3,19 +3,21 @@
+  *
+  * The phone has no debugger and daemons log nowhere readable. Every
+  * interval a kernel thread prints, for each process named in boot-arg
+- * sweetsample (comma separated, default "SpringBoard,backboardd"; "-" = off)
++ * sweetsample (comma separated, default SWEET_SAMPLE_DEFAULT; "-" = off)
+  * and for each of its threads, the user pc/lr/sp and a frame-pointer
+  * backtrace as "SMP name[pid] tN pc ... lr ... bt ..." (header line with the
+  * shared region slide and the main binary's mach header, to symbolicate
+  * with tools/sweet-crash.py). A thread blocked in a syscall shows the
+  * syscall stub in pc and its caller in lr/bt.
+  *
+- * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * First sample 90 s after start, then every 30 s, 40 samples at most.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+@@ -23,6 +25,11 @@
+ extern task_t proc_task(proc_t);
+ extern int hz;
+ extern void sweet_sample_start(void);
++extern void sweet_cpulog_exit(proc_t);
++extern bool sweet_cpu_idle_time(int, uint64_t *);
++extern uint64_t sweet_task_time(task_t);
++
++#define SWEET_SAMPLE_DEFAULT "CalendarWidgetExtension,WeatherWidget,GCWidgets,PodcastsWidget,ReportCrash"
+ 
+ static char sweet_sample_names[128];
+ 
+@@ -33,7 +40,8 @@ sweet_sample_wanted(const char *name)
+ 	for (const char *t = sweet_sample_names; *t;) {
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);
+-		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++		/* the kernel keeps the first MAXCOMLEN letters of a name */
++		if (n > 0 && (tl == n || (n == MAXCOMLEN && tl > n)) && strncmp(t, name, n) == 0) {
+ 			return true;
+ 		}
+ 		if (!end) {
+@@ -65,7 +73,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	static int chan;
+ 	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
+-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
++		strlcpy(sweet_sample_names, SWEET_SAMPLE_DEFAULT, sizeof(sweet_sample_names));
+ 	}
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+@@ -74,7 +82,193 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", 30 * hz);
++	}
++}
++
++/*
++ * Who has the processors: every 10 s how busy each core was, and the processes that ran the most.
++ * 100% is one core. A process that ended within the 10 s is counted with those of its name.
++ * boot-arg sweetcpulog=0 turns it off.
++ */
++#define CPULOG_SECONDS  10
++#define CPULOG_CORES    4
++#define CPULOG_SHOWN    8
++#define CPULOG_TASKS    640
++#define CPULOG_NAMES    192
++
++struct cpulog_task {
++	uint64_t id;            /* the process's unique id; 0 = free */
++	const void *task;       /* an exec makes a new task of the same id, and the old one ends */
++	uint64_t ran;
++	bool     seen, gone;
++};
++
++struct cpulog_name {
++	char     name[17];
++	uint32_t ended;
++	uint64_t ran;
++};
++
++static LCK_GRP_DECLARE(cpulog_grp, "sweetcpulog");
++static LCK_MTX_DECLARE(cpulog_lock, &cpulog_grp);
++static struct cpulog_task cpulog_tasks[CPULOG_TASKS];
++static struct cpulog_name cpulog_names[CPULOG_NAMES];
++static uint32_t cpulog_missed;
++
++/* With the lock held: count what a process ran since it was last looked at. */
++static void
++cpulog_count(uint64_t id, const void *task, const char *name, uint64_t ran, bool ends)
++{
++	struct cpulog_task *t = NULL, *room = NULL;
++	struct cpulog_name *n = NULL;
++	uint64_t more;
++
++	for (uint32_t i = 0; i < CPULOG_TASKS && t == NULL; i++) {
++		if (cpulog_tasks[i].id == id && cpulog_tasks[i].task == task) {
++			t = &cpulog_tasks[i];
++		} else if (cpulog_tasks[i].id == 0 && room == NULL) {
++			room = &cpulog_tasks[i];
++		}
++	}
++	if (t == NULL) {
++		if (room == NULL) {
++			cpulog_missed++;
++			return;
++		}
++		t = room;
++		*t = (struct cpulog_task){ .id = id, .task = task };
++	}
++	t->seen = true;
++	if (t->gone) {
++		return;
++	}
++	t->gone = ends;
++	more = ran > t->ran ? ran - t->ran : 0;
++	t->ran = ran;
++	if (more == 0 && !ends) {
++		return;
++	}
++	for (uint32_t i = 0; i < CPULOG_NAMES && n == NULL; i++) {
++		if (cpulog_names[i].name[0] == 0) {
++			strlcpy(cpulog_names[i].name, name[0] != 0 ? name : "?", sizeof(cpulog_names[i].name));
++			n = &cpulog_names[i];
++		} else if (strncmp(cpulog_names[i].name, name, sizeof(cpulog_names[i].name) - 1) == 0) {
++			n = &cpulog_names[i];
++		}
++	}
++	if (n == NULL) {
++		cpulog_missed++;
++		return;
++	}
++	n->ran += more;
++	n->ended += ends;
++}
++
++void
++sweet_cpulog_exit(proc_t p)
++{
++	uint64_t ran = sweet_task_time(proc_task(p));
++
++	lck_mtx_lock(&cpulog_lock);
++	cpulog_count(proc_uniqueid(p) + 1, proc_task(p), p->p_comm, ran, true);
++	lck_mtx_unlock(&cpulog_lock);
++}
++
++static int
++cpulog_proc(proc_t p, __unused void *arg)
++{
++	task_t task = proc_task(p);
++
++	if (task != TASK_NULL) {
++		uint64_t ran = sweet_task_time(task);
++		lck_mtx_lock(&cpulog_lock);
++		cpulog_count(proc_uniqueid(p) + 1, task, p->p_comm, ran, false);
++		lck_mtx_unlock(&cpulog_lock);
++	}
++	return PROC_RETURNED;
++}
++
++/* With the lock held: the line of the last `span` ticks, and a clean start for the next one. */
++static void
++cpulog_line(char *line, size_t size, uint64_t span, const uint64_t *idle)
++{
++	uint64_t all = 0;
++	uint32_t ended = 0;
++	size_t at = 0;
++
++	if (span == 0) {
++		span = 1;
++	}
++#define CPULOG_ADD(...) do { \
++	int wrote = snprintf(line + at, size - at, __VA_ARGS__); \
++	at = wrote < 0 || (size_t)wrote >= size - at ? size - 1 : at + (size_t)wrote; \
++} while (0)
++	for (uint32_t c = 0; c < CPULOG_CORES; c++) {
++		uint64_t busy = idle[c] < span ? (span - idle[c]) * 100 / span : 0;
++		CPULOG_ADD("%s%llu", c != 0 ? "/" : "cores ", busy);
++	}
++	for (uint32_t i = 0; i < CPULOG_NAMES; i++) {
++		all += cpulog_names[i].ran;
++		ended += cpulog_names[i].ended;
++	}
++	CPULOG_ADD("%% ran %llu%% ended=%u missed=%u:", all * 100 / span, ended, cpulog_missed);
++	for (uint32_t k = 0; k < CPULOG_SHOWN; k++) {
++		struct cpulog_name *top = &cpulog_names[0];
++		for (uint32_t i = 1; i < CPULOG_NAMES; i++) {
++			if (cpulog_names[i].ran > top->ran) {
++				top = &cpulog_names[i];
++			}
++		}
++		uint64_t share = top->ran * 1000 / span;
++		if (share == 0) {
++			break;
++		}
++		CPULOG_ADD(" %s %llu.%llu%%", top->name, share / 10, share % 10);
++		if (top->ended != 0) {
++			CPULOG_ADD("(%u ended)", top->ended);
++		}
++		top->ran = 0;
++	}
++#undef CPULOG_ADD
++	bzero(cpulog_names, sizeof(cpulog_names));
++	cpulog_missed = 0;
++	for (uint32_t i = 0; i < CPULOG_TASKS; i++) {
++		if (!cpulog_tasks[i].seen) {
++			cpulog_tasks[i].id = 0;
++		}
++		cpulog_tasks[i].seen = false;
++	}
++}
++
++static void
++cpulog_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	static char line[512];
++	uint64_t was[CPULOG_CORES] = { 0 }, then = mach_absolute_time();
++
++	for (uint32_t c = 0; c < CPULOG_CORES; c++) {
++		(void)sweet_cpu_idle_time((int)c, &was[c]);
++	}
++	for (;;) {
++		uint64_t idle[CPULOG_CORES], now;
++
++		(void)tsleep(&chan, PZERO, "sweetcpu", CPULOG_SECONDS * hz);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, cpulog_proc, NULL, NULL, NULL);
++		now = mach_absolute_time();
++		for (uint32_t c = 0; c < CPULOG_CORES; c++) {
++			uint64_t is = was[c];
++			(void)sweet_cpu_idle_time((int)c, &is);
++			idle[c] = is > was[c] ? is - was[c] : 0;
++			was[c] = is;
++		}
++		lck_mtx_lock(&cpulog_lock);
++		cpulog_count(proc_uniqueid(kernproc) + 1, kernel_task, "kernel_task", sweet_task_time(kernel_task), false);
++		cpulog_line(line, sizeof(line), now - then, idle);
++		lck_mtx_unlock(&cpulog_lock);
++		then = now;
++		printf("SWEET CPU: [10C.8] %s\n", line);
+ 	}
+ }
+ 
+@@ -82,6 +276,12 @@ void
+ sweet_sample_start(void)
+ {
+ 	thread_t thread;
++	uint32_t want = 1;
++
++	(void)PE_parse_boot_argn("sweetcpulog", &want, sizeof(want));
++	if (want != 0 && kernel_thread_start(cpulog_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 40044c8..3cac70d 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -40,6 +40,8 @@
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+ 
++#include "sweet_spmi.h"
++
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -49,10 +51,16 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
++static void sweet_clock_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void sweet_poplar_touch_init(void);
++extern void sweet_poplar_wifi_probe(void);
++extern void sweet_poplar_adsp_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_cpufreq_init(void);
++extern void poplar_adreno_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -353,6 +361,107 @@ ufs_find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++/*
++ * poplar: read-only access to other GPT partitions on LUNs 0-5 (modem, TA, vendor,
++ * RMTFS partitions). Never writes; the LUN0 GPT fence state is untouched.
++ */
++static struct { char name[37]; uint8_t lun; uint64_t first, nblocks; } part_cache[16];
++static unsigned part_cached;
++
++static int
++ufs_lookup_part(const char *want, unsigned *slot)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++
++	for (unsigned i = 0; i < part_cached; i++) {
++		if (strcmp(part_cache[i].name, want) == 0) {
++			*slot = i;
++			return 0;
++		}
++	}
++	if (part_cached == sizeof(part_cache) / sizeof(part_cache[0]) || strlen(want) > 36) {
++		return ENOSPC;
++	}
++	for (uint8_t lun = 0; lun < 6; lun++) {
++		su.lun = lun;
++		if (ufs_read_blocks(1, 1) != 0 || memcmp(b, "EFI PART", 8) != 0) {
++			continue;
++		}
++		uint64_t entry_lba;
++		uint32_t nent, esz;
++		memcpy(&entry_lba, b + 72, 8);
++		memcpy(&nent, b + 80, 4);
++		memcpy(&esz, b + 84, 4);
++		if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE ||
++		    ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK) != 0) {
++			continue;
++		}
++		for (uint32_t i = 0; i < nent; i++) {
++			const uint8_t *e = b + i * esz;
++			char name[37];
++			unsigned c;
++			for (c = 0; c < 36; c++) {
++				uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++				if (ch == 0 || ch > 0x7f) {
++					break;
++				}
++				name[c] = (char)ch;
++			}
++			name[c] = 0;
++			uint64_t first, last;
++			memcpy(&first, e + 32, 8);
++			memcpy(&last, e + 40, 8);
++			if (strcmp(name, want) != 0 || last < first) {
++				continue;
++			}
++			unsigned k = part_cached++;
++			strlcpy(part_cache[k].name, want, sizeof(part_cache[k].name));
++			part_cache[k].lun = lun;
++			part_cache[k].first = first;
++			part_cache[k].nblocks = last - first + 1;
++			printf("SWEET UFS: partition %s: LUN %u blocks 0x%llx+0x%llx (read-only)\n",
++			    want, lun, first, last - first + 1);
++			*slot = k;
++			return 0;
++		}
++	}
++	return ENOENT;
++}
++
++int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++int
++sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
++{
++	unsigned slot = 0;
++	int error;
++
++	if (!su.ready) {
++		return EAGAIN;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	uint8_t saved = su.lun;
++	error = ufs_lookup_part(want, &slot);
++	uint64_t bytes = error ? 0 : part_cache[slot].nblocks * UFS_BLOCK;
++	if (!error && (off > bytes || len > bytes - off)) {
++		error = EINVAL;
++	}
++	for (uint64_t done = 0; !error && done < len;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want_b = (uint32_t)MIN(len - done, (uint64_t)(BOUNCE_SIZE - skip));
++		uint32_t blocks = (skip + want_b + UFS_BLOCK - 1) / UFS_BLOCK;
++		su.lun = part_cache[slot].lun;
++		error = ufs_read_blocks(part_cache[slot].first + pos / UFS_BLOCK, blocks);
++		if (!error) {
++			memcpy((uint8_t *)dst + done, (const uint8_t *)(su.dma + DMA_BOUNCE) + skip, want_b);
++			done += want_b;
++		}
++	}
++	su.lun = saved;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -469,6 +578,8 @@ done:
+ 	buf_biodone(bp);
+ }
+ 
++static uint64_t sweet_ufs_fs_blocks(void);
++
+ static int
+ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+@@ -493,11 +604,15 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		/* without the log's area at the end: a file system never gets there */
++		*o = sweet_ufs_fs_blocks() * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+ 		return 0;
++	case DKIOCISSOLIDSTATE:
++		*f = 1;
++		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE: {
+ 		if (!su.writable) {
+@@ -608,7 +723,8 @@ sweet_ufs_init(void)
+ 	su.wait = (wait == 1);
+ 
+ 	su.regs = ml_io_map(reg[0], reg[1]);
+-	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK,
++	    (ppnum_t)(0xffffc000ULL >> PAGE_SHIFT), 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET UFS: no contiguous DMA memory\n");
+ 		return ENOMEM;
+@@ -654,8 +770,10 @@ sweet_ufs_init(void)
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	sweet_clock_start();    /* reads the record that the log thread rewrites */
+ 	sweet_log_start();
+ 	sweet_sample_start();
++	sweet_cpufreq_init();
+ 	/*
+ 	 * Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp).
+ 	 * They still poke SM7150 MMIO (SPMI, GENI SE7, DWC3 at 0xa600000); on
+@@ -664,12 +782,14 @@ sweet_ufs_init(void)
+ 	 */
+ 	int hw = 0;
+ 	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
++	sweet_keys_init();
++	sweet_poplar_touch_init();
++	sweet_poplar_wifi_probe();
++	sweet_poplar_adsp_init();
++	sweet_usb_probe();
++	poplar_adreno_init();
+ 	if (hw == 1) {
+-		sweet_keys_init();
+ 		sweet_touch_init();
+-		sweet_usb_probe();
+-	} else {
+-		printf("SWEET UFS: keys/touch/USB skipped (topaz, sweethw=0)\n");
+ 	}
+ 	return 0;
+ }
+@@ -691,6 +811,12 @@ sweet_ufs_init(void)
+ #define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
+ #define SWEET_LOG_SECS          10u
+ 
++static uint64_t
++sweet_ufs_fs_blocks(void)
++{
++	return su.nblocks >= 2 * SWEET_LOG_BLOCKS ? su.nblocks - SWEET_LOG_BLOCKS : su.nblocks;
++}
++
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
+@@ -747,6 +873,104 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++/*
++ * Wall clock at boot. The PM8998 RTC only counts seconds and is never set, and
++ * without a time source iOS starts in 1970 until timed has Wi-Fi. The log
++ * header block therefore also holds the last known time and its distance from
++ * the RTC count (offset SWEET_CLOCK_OFF, unused by tools/sweet-log.py).
++ */
++#define SWEET_CLOCK_OFF         64
++#define SWEET_CLOCK_FLOOR       1798070400ll    /* 2026-12-24 00:00:00 UTC */
++#define SWEET_CLOCK_MAX_OFF     (10ll * 365 * 86400)
++
++struct sweet_clock_record {
++	char magic[8];
++	int64_t epoch;          /* calendar time of the last log flush */
++	int64_t rtc_offset;     /* calendar time minus RTC count */
++	uint32_t has_rtc;
++	uint32_t check;
++};
++
++static const char sweet_clock_magic[8] = { 'S', 'W', 'C', 'L', 'O', 'C', 'K', '1' };
++
++static uint32_t
++sweet_clock_check(const struct sweet_clock_record *r)
++{
++	uint64_t v = (uint64_t)r->epoch * 31 + (uint64_t)r->rtc_offset * 7 + r->has_rtc;
++	return (uint32_t)(v ^ (v >> 32)) ^ 0x53574b31u;
++}
++
++/* Latest of the floor, the saved time and RTC count + saved offset. */
++static int64_t
++sweet_clock_pick(const struct sweet_clock_record *r, bool rtc_ok, uint32_t rtc, const char **from)
++{
++	int64_t best = SWEET_CLOCK_FLOOR;
++
++	*from = "floor";
++	if (memcmp(r->magic, sweet_clock_magic, sizeof(r->magic)) != 0 ||
++	    r->check != sweet_clock_check(r)) {
++		return best;
++	}
++	if (r->epoch > best) {
++		best = r->epoch;
++		*from = "saved time";
++	}
++	if (rtc_ok && r->has_rtc) {
++		int64_t now = r->rtc_offset + (int64_t)rtc;
++		if (now >= best && now - best <= SWEET_CLOCK_MAX_OFF) {
++			best = now;
++			*from = "RTC";
++		}
++	}
++	return best;
++}
++
++static void
++sweet_clock_start(void)
++{
++	struct sweet_clock_record r = { .epoch = 0 };
++	const char *from;
++	uint32_t rtc = 0;
++	clock_sec_t secs;
++	clock_usec_t usecs;
++	bool rtc_ok = sweet_spmi_init() == 0 && sweet_spmi_rtc_seconds(&rtc) == 0;
++
++	if (su.nblocks >= 2 * SWEET_LOG_BLOCKS) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		if (ufs_read_blocks(su.first_block + su.nblocks - SWEET_LOG_BLOCKS, 1) == 0) {
++			memcpy(&r, (const char *)(su.dma + DMA_BOUNCE) + SWEET_CLOCK_OFF, sizeof(r));
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++	int64_t to = sweet_clock_pick(&r, rtc_ok, rtc, &from);
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((int64_t)secs < to) {
++		clock_set_calendar_microtime((clock_sec_t)to, 0);
++	}
++	printf("SWEET CLOCK: STAGE10B.8 rtc=%s count=%u was=%lld now=%lld from %s\n",
++	    rtc_ok ? "ok" : "none", rtc, (long long)secs, (long long)to, from);
++}
++
++static void
++sweet_clock_save(void *block)
++{
++	struct sweet_clock_record r = { .epoch = 0 };
++	uint32_t rtc = 0;
++	clock_sec_t secs;
++	clock_usec_t usecs;
++
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((int64_t)secs < SWEET_CLOCK_FLOOR) {
++		return;
++	}
++	memcpy(r.magic, sweet_clock_magic, sizeof(r.magic));
++	r.epoch = (int64_t)secs;
++	r.has_rtc = sweet_spmi_rtc_seconds(&rtc) == 0 ? 1u : 0u;
++	r.rtc_offset = r.has_rtc ? (int64_t)secs - (int64_t)rtc : 0;
++	r.check = sweet_clock_check(&r);
++	memcpy((char *)block + SWEET_CLOCK_OFF, &r, sizeof(r));
++}
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -783,6 +1007,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			};
+ 			bzero(bounce, UFS_BLOCK);
+ 			memcpy(bounce, &h, sizeof(h));
++			sweet_clock_save(bounce);
+ 			error = ufs_write_blocks(base, 1);
+ 		}
+ 		if (!error) {

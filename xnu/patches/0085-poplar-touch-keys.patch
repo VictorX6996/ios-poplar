@@ -1,69 +1,221 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
-index 6630131..7741235 100644
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -110,7 +110,8 @@
- bsd/dev/sweet_touch.c			standard
- bsd/dev/sweet_rpmh.c			standard
- bsd/dev/sweet_spmi.c			standard
- bsd/dev/sweet_usb.c			standard
-+bsd/dev/sweet_poplar_touch.c		standard
- bsd/dev/mem.c				standard
- bsd/dev/munge.c 			optional config_requires_u32_munging
- bsd/dev/unix_startup.c			standard
-diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index 8153b29..9234abc 100644
---- a/bsd/dev/sweet_ufs.c
-+++ b/bsd/dev/sweet_ufs.c
-@@ -52,6 +52,7 @@
- extern void sweet_sample_start(void);
- extern void sweet_keys_init(void);
- extern void sweet_touch_init(void);
-+extern void sweet_poplar_touch_init(void);
- extern void sweet_usb_probe(void);
+Touch (Synaptics RMI4 over QUP I2C), the panel's reset and pins, clock and RPM votes, keys, input events.
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a148608..a1b5992 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1,6 +1,7 @@
+ /*
+  * Minimal polled SWEET keys. Call once after the scheduler is running.
+- * See hw-report.md: volume-up is PM6150L SID 4, NOT PM6150 SID 0.
++ * poplar (MSM8998 + PM8998 SID 0): power (KPDPWR) on PON 0x0800,
++ * volume-down on GPIO5 (0xc400) / PON RESIN, volume-up on GPIO6 (0xc500).
+  * PMIC access is READ ONLY: the sole MMIO write issues EXT_READL on an
+  * observer channel. No PMIC config, IRQ acknowledge or reset writes exist.
+  */
+@@ -12,20 +13,26 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "sweet_spmi.h"
  
- #define REG_CAP         0x00
-@@ -665,11 +666,12 @@ sweet_ufs_init(void)
- 	int hw = 0;
- 	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
- 	sweet_keys_init();
-+	sweet_poplar_touch_init();
- 	if (hw == 1) {
- 		sweet_touch_init();
- 		sweet_usb_probe();
- 	} else {
--		printf("SWEET UFS: touch/USB skipped (poplar, sweethw=0)\n");
-+		printf("SWEET UFS: USB skipped (poplar, sweethw=0)\n");
- 	}
- 	return 0;
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
++extern volatile uint32_t sweet_screen_off;       /* sweet_cpufreq.c */
+ 
+-#define KEYS_CORE_PA     0x0c440000u
+-#define KEYS_OBS_PA      0x0e600000u
+-#define KEYS_CNFG_PA     0x0c40a000u
++#define KEYS_CORE_PA     0x0800f000u
++#define KEYS_OBS_PA      0x09400000u
++#define KEYS_CNFG_PA     0x0800a000u
+ #define KEYS_PON_RT      0x0810u
+-#define KEYS_GPIO_RT     0xc110u
++#define KEYS_VOLUP_BASE  0xc500u
++#define KEYS_VOLDN_BASE  0xc400u
++#define KEYS_GPIO_RT     (KEYS_VOLUP_BASE + 0x10u)
++#define KEYS_VOLDN_RT    (KEYS_VOLDN_BASE + 0x10u)
+ #define KEYS_NO_APID     0xffffu
+ 
+-static vm_offset_t keys_core, keys_obs, keys_cnfg;
+-static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
++static vm_offset_t keys_core, keys_cnfg;
++static vm_offset_t keys_pon_obs, keys_gpio_obs, keys_voldn_obs;
++static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID, keys_voldn_apid = KEYS_NO_APID;
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+ static int keys_sleep_chan;
+@@ -38,13 +45,14 @@ keys_rd(vm_offset_t base, uint32_t off)
+ 	return v;
  }
-diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 4c2188e..5d321ba 100644
---- a/iokit/Kernel/arm/hid/SweetHID.cpp
-+++ b/iokit/Kernel/arm/hid/SweetHID.cpp
-@@ -471,8 +471,14 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 
+-/* v5 can map one PPID more than once; prefer the apps-owned entry. */
++/* v3 (0x800) / v5 (0x900) APID table; prefer the apps-owned entry. */
+ static uint16_t
+ keys_find_apid(uint16_t ppid, uint32_t count)
+ {
+ 	uint16_t found = KEYS_NO_APID;
++	uint32_t map_base = (keys_version >= 0x50000000u) ? 0x900u : 0x800u;
+ 	for (uint32_t i = 0; i < count; ++i) {
+-		uint32_t map = keys_rd(keys_core, 0x900u + 4u * i);
++		uint32_t map = keys_rd(keys_core, map_base + 4u * i);
+ 		if (map == 0 || ((map >> 8) & 0xfffu) != ppid) {
+ 			continue;
+ 		}
+@@ -56,28 +64,42 @@ keys_find_apid(uint16_t ppid, uint32_t count)
+ 	return found;
+ }
+ 
+-static bool
+-keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
++static vm_offset_t
++keys_map_obs(uint16_t apid)
+ {
+ 	if (apid == KEYS_NO_APID) {
++		return 0;
++	}
++	uint32_t stride = (keys_version >= 0x50000000u) ? 0x80u : 0x8000u;
++	return ml_io_map(KEYS_OBS_PA + stride * (uint32_t)apid, 0x1000);
++}
++
++static bool
++keys_read(vm_offset_t obs_ch, uint16_t apid, uint16_t addr, uint8_t *out)
++{
++	if (apid == KEYS_NO_APID || obs_ch == 0) {
+ 		return false;
+ 	}
+-	uint32_t off = 0x80u * apid; /* obs + EE(0)*0x10000 */
+ 	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
++	/* SPMI v3 EE 0 observer hardware is shared across APIDs; serialize with sweet_spmi.c. */
++	sweet_spmi_obs_lock();
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(keys_obs + off) = cmd; /* EXT_READL, one byte */
++	*(volatile uint32_t *)obs_ch = cmd; /* EXT_READL, one byte */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	for (unsigned i = 0; i < 1000; ++i) {
+-		keys_last_status = keys_rd(keys_obs, off + 0x08u);
++		keys_last_status = keys_rd(obs_ch, 0x08u);
+ 		if (keys_last_status & 1u) {
+ 			if (keys_last_status & 0x0eu) {
++				sweet_spmi_obs_unlock();
+ 				return false;
+ 			}
+-			*out = (uint8_t)keys_rd(keys_obs, off + 0x18u);
++			*out = (uint8_t)keys_rd(obs_ch, 0x18u);
++			sweet_spmi_obs_unlock();
+ 			return true;
+ 		}
+ 		delay(1);
+ 	}
++	sweet_spmi_obs_unlock();
+ 	return false;
+ }
+ 
+@@ -85,7 +107,7 @@ static void
+ keys_wait(void)
+ {
+ 	uint64_t deadline;
+-	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
++	clock_interval_to_deadline(sweet_screen_off != 0u ? 40 : 20, NSEC_PER_MSEC, &deadline);
+ 	(void)assert_wait_deadline(&keys_sleep_chan, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -98,10 +120,12 @@ keys_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+-		uint8_t pon = 0, gpio = 0;
+-		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+-		bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+-		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
++		uint8_t pon = 0, gpio = 0, voldn = 1;
++		bool pok = keys_read(keys_pon_obs, keys_pon_apid, KEYS_PON_RT, &pon);
++		bool gok = keys_read(keys_gpio_obs, keys_gpio_apid, KEYS_GPIO_RT, &gpio);
++		bool dok = keys_read(keys_voldn_obs, keys_voldn_apid, KEYS_VOLDN_RT, &voldn);
++		int now[3] = {!!(pon & 1u), !(gpio & 1u),
++		    (dok && !(voldn & 1u)) || (pok && !!(pon & 2u))};
+ 		if (!pok || !gok) {
+ 			if ((errors++ % 250u) == 0) {
+ 				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+@@ -111,10 +135,11 @@ keys_thread(void *arg, wait_result_t result)
+ 			errors = 0;
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
++			bool ok = (k == 0) ? pok : (k == 1 ? gok : (dok || pok));
++			if (ok && now[k] != state[k]) {
+ 				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio4:c110=%#x\n",
+-				    k, state[k], pon, gpio);
++				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio6=%#x gpio5=%#x\n",
++				    k, state[k], pon, gpio, voldn);
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
+@@ -137,36 +162,41 @@ sweet_keys_init(void)
  		return;
  	}
- 	if (!was && down) {
--		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
--		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
-+		static int edge_px = 80;
-+		static bool edge_inited = false;
-+		if (!edge_inited) {
-+			(void)PE_parse_boot_argn("sweettouch_edge", &edge_px, sizeof(edge_px));
-+			edge_inited = true;
-+		}
-+		fEdge[finger] = x < edge_px || x > (fLogicalW - 1) - edge_px ||
-+		    y < edge_px || y > (fLogicalH - 1) - edge_px;
+ 	keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
+-	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+-	keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
+-	if (!keys_core || !keys_cnfg || !keys_obs) {
++	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x3000);
++	if (!keys_core || !keys_cnfg) {
+ 		printf("SWEET KEYS: MMIO mapping failed\n");
+ 		return;
  	}
- 
- 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+ 	keys_version = keys_rd(keys_core, 0);
+-	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
+-	if (keys_version < 0x50000000u || keys_version >= 0x70000000u ||
+-	    count == 0 || count > 512) {
++	uint32_t count = (keys_version >= 0x50000000u) ? (keys_rd(keys_core, 4) & 0x7ffu) : 512u;
++	if (count == 0 || count > 512) {
++		count = 512;
++	}
++	if (keys_version < 0x20000000u || keys_version >= 0x70000000u) {
+ 		printf("SWEET KEYS: unsupported arbiter version=%#x apids=%u\n",
+ 		    keys_version, count);
+ 		return;
+ 	}
+ 	keys_pon_apid = keys_find_apid(0x008, count);
+-	keys_gpio_apid = keys_find_apid(0x4c1, count);
++	keys_gpio_apid = keys_find_apid(KEYS_VOLUP_BASE >> 8, count);
++	keys_voldn_apid = keys_find_apid(KEYS_VOLDN_BASE >> 8, count);
++	keys_pon_obs = keys_map_obs(keys_pon_apid);
++	keys_gpio_obs = keys_map_obs(keys_gpio_apid);
++	keys_voldn_obs = keys_map_obs(keys_voldn_apid);
+ 	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+-	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+-	bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+-	bool mok = keys_read(keys_gpio_apid, 0xc140, &mode);
+-	bool eok = keys_read(keys_gpio_apid, 0xc146, &en);
+-	bool sok = keys_read(keys_gpio_apid, 0xc105, &subtype);
+-	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio4-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
+-	    keys_version, count, keys_pon_apid, keys_gpio_apid,
++	bool pok = keys_read(keys_pon_obs, keys_pon_apid, KEYS_PON_RT, &pon);
++	bool gok = keys_read(keys_gpio_obs, keys_gpio_apid, KEYS_GPIO_RT, &gpio);
++	bool mok = keys_read(keys_gpio_obs, keys_gpio_apid, KEYS_VOLUP_BASE + 0x40u, &mode);
++	bool eok = keys_read(keys_gpio_obs, keys_gpio_apid, KEYS_VOLUP_BASE + 0x46u, &en);
++	bool sok = keys_read(keys_gpio_obs, keys_gpio_apid, KEYS_VOLUP_BASE + 0x05u, &subtype);
++	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio6-apid=%u gpio5-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
++	    keys_version, count, keys_pon_apid, keys_gpio_apid, keys_voldn_apid,
+ 	    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
+ 	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+ 	unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
+ 	    mode & 3u : (mode >> 4) & 7u;
+ 	if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0 && dir != 2)) {
+-		printf("SWEET KEYS: GPIO2 not confirmed enabled as input; volume-up withheld, PMIC unchanged\n");
++		printf("SWEET KEYS: GPIO6 not confirmed enabled as input; volume-up withheld, PMIC unchanged\n");
+ 		keys_gpio_apid = KEYS_NO_APID;
+ 	}
+ 	if (!pok && !gok) {
 diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 new file mode 100644
-index 0000000..f34a5d8
+index 0000000..f13780d
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_touch.c
-@@ -0,0 +1,1975 @@
+@@ -0,0 +1,2557 @@
 +/*
 + * poplar (Sony Xperia XZ1 / MSM8998): Synaptics ClearPad S332U touch on
 + * BLSP1 QUP5 I2C (base 0x0c179000). Active-low IRQ/ATTN on TLMM GPIO 125,
@@ -89,13 +241,29 @@ index 0000000..f34a5d8
 +#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
++#include <vm/memory_types.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +extern kern_return_t thread_terminate(thread_t);
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_cpufreq_touch_boost(void);
 +void sweet_poplar_touch_init(void);
++extern volatile uint32_t sweet_screen_off, sweet_screen_back;    /* sweet_cpufreq.c */
 +bool poplar_rpm_ldoa(unsigned ldo, uint32_t uv);
 +bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
++bool poplar_rpm_mss_proxy_votes(void);
++bool poplar_rpm_ddr(uint32_t khz);
++bool poplar_rpm_scaling(void);
++void poplar_clocks_look(const char *when);
++void poplar_clocks_run_say(void);
++bool poplar_panel_pin(void);
++void poplar_panel_reset(void);
++/* Stage 10C.36, set by rest() in SweetFramebuffer.cpp: the touch part is left alone; it is told to sleep while the screen is off */
++extern volatile uint32_t sweet_touch_hold, sweet_touch_sleeps;
++volatile uint32_t sweet_touch_hold, sweet_touch_sleeps;
++bool poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv);
 +
 +/*
 + * =========================================================================
@@ -434,6 +602,461 @@ index 0000000..f34a5d8
 +	rpm_release();
 +	printf("SWEET RPM: L%u %u uV: %s\n", ldo, uv, acked && !err ? "ok" : "FAILED");
 +	return acked && !err;
++}
++
++/* One request to the RPM (set 0: while the CPUs run, 1: while they sleep), and its answer. The
++ * caller has the channel open. */
++static bool
++rpm_vote(const char *name, uint32_t set, uint32_t resource, uint32_t rsc_id, const uint32_t *kvps, uint32_t size)
++{
++	uint32_t id = ++rpm.msg_id;
++	uint32_t w[20] = {
++		CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
++		0x00716572u, 20u + size, id, set, resource, rsc_id, size,
++	};
++	memcpy(w + 11, kvps, size);
++	rpm.resp_ready = false;
++	if (!rpm_send(w, 44u + size)) {
++		printf("SWEET RPM: %s: send failed\n", name);
++		return false;
++	}
++
++	bool acked = false, error = false;
++	for (unsigned t = 0; t < 1000 && !acked; t++) {
++		while (rpm_rx_one()) {
++			if (!rpm.resp_ready) {
++				continue;
++			}
++			rpm.resp_ready = false;
++			if (rpm.resp_len < 8u) {
++				continue;
++			}
++			uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
++			for (uint32_t i = 2; bytes >= 8u;) {
++				uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
++				if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
++					break;
++				}
++				if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
++					acked = true;
++				} else if (type == 0x00727265u) {
++					error = true;
++				}
++				uint32_t span = 8u + ((len + 3u) & ~3u);
++				i += span / 4u;
++				bytes -= span;
++			}
++			if (acked) {
++				break;
++			}
++			error = false;
++		}
++		if (!acked) {
++			delay(1000);
++		}
++	}
++	printf("SWEET RPM: %s: %s\n", name,
++	    !acked ? "no matching ACK" : error ? "RPM rejected" : "ACK");
++	return acked && !error;
++}
++
++bool
++poplar_rpm_mss_proxy_votes(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t resource, id, size;
++		uint32_t kvps[9];
++	} votes[] = {
++		/* pil_mss_make_proxy_votes() enables MX before the Q6 proxy votes. */
++		{ "MSS proxy MX", 0x786d7772u, 0u, 24u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u } },
++		{ "MSS proxy XO", 0x306b6c63u, 0u, 12u, { 0x62616e45u, 4u, 1u } },
++		/* QDSS is a rate clock: Android RPM handoff rounds INT_MAX Hz up to kHz. */
++		{ "MSS proxy QDSS", 0x306b6c63u, 1u, 12u, { 0x54415453u, 4u, (0x7fffffffu + 999u) / 1000u } },
++		{ "MSS proxy CX", 0x78637772u, 0u, 36u, { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, 0x180u,
++		    0x0000616du, 4u, 100u } },
++	};
++
++	rpm_acquire();
++	if (!poplar_rpm_open()) {
++		rpm_release();
++		return false;
++	}
++
++	for (unsigned v = 0; v < sizeof(votes) / sizeof(votes[0]); v++) {
++		if (!rpm_vote(votes[v].name, 0u, votes[v].resource, votes[v].id, votes[v].kvps, votes[v].size)) {
++			rpm_release();
++			return false;
++		}
++	}
++	rpm_release();
++	return true;
++}
++
++/* The memory's own rate (Sony's bimc_clk: "clk2" 0, key "KHz"). The RPM takes the highest any
++ * processor asks for and sees to the voltage; the modem alone asks for 37000 when idle. */
++bool
++poplar_rpm_ddr(uint32_t khz)
++{
++	const uint32_t kvps[] = { 0x007a484bu, 4u, khz };
++
++	rpm_acquire();
++	bool ok = poplar_rpm_open() && rpm_vote("DDR", 0u, 0x326b6c63u, 0u, kvps, sizeof(kvps));
++	rpm_release();
++	return ok;
++}
++
++/* Have the RPM act on the rates it is asked for: Sony's enable_rpm_scaling(), "clk0" 2, key "Enab".
++ * As Android does, the buses are first asked for at their most, so that none is lowered under a
++ * driver of ours that never asked. */
++bool
++poplar_rpm_scaling(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t resource, id;
++	} buses[] = {
++		{ "SNOC", 0x316b6c63u, 1u },
++		{ "CNOC", 0x316b6c63u, 2u },
++		{ "CNOC periph", 0x316b6c63u, 0u },
++		{ "MMSS AXI", 0x69786d6du, 0u },
++		{ "AGGRE1", 0x72676761u, 1u },
++		{ "AGGRE2", 0x72676761u, 2u },
++	};
++	const uint32_t most[] = { 0x007a484bu, 4u, (0x7fffffffu + 999u) / 1000u };
++	const uint32_t on[] = { 0x62616e45u, 4u, 1u };
++
++	rpm_acquire();
++	bool ok = poplar_rpm_open();
++	for (unsigned b = 0; ok && b < sizeof(buses) / sizeof(buses[0]); b++) {
++		ok = rpm_vote(buses[b].name, 0u, buses[b].resource, buses[b].id, most, sizeof(most));
++	}
++	ok = ok && rpm_vote("clock scaling asleep", 1u, 0x306b6c63u, 2u, on, sizeof(on)) &&
++	    rpm_vote("clock scaling awake", 0u, 0x306b6c63u, 2u, on, sizeof(on));
++	rpm_release();
++	return ok;
++}
++
++/*
++ * Stage 10C.34: with the screen off less is asked of the RPM, in steps (rest() in SweetFramebuffer.cpp makes them):
++ *   1  the memory: 681.6 MHz of 1804.8. What the panel still reads is 0.5 GB/s of the 10 that gives.
++ *   2  the buses, about as they were before we asked for their most (the counter's "before the vote"); the clock
++ *      of the tracing hardware, which only the modem's start wants.
++ *   3  CX at nominal, not turbo. Sony's clock tables (clock-gcc-8998.c, clock-mmss-8998.c) allow at nominal: UFS and
++ *      USB 200 MHz, the display 330; ours has 300. UFS and USB are looked at before, for they are the boot loader's.
++ * MX stays: the GPU and the processors' memories hang on it too. Back up in the other order.
++ */
++static bool
++nominal_enough(void)
++{
++	static const uint32_t rcg[2] = { 0x101cu, 0x3018u };    /* CFG of ufs_axi_clk_src, usb30_master_clk_src */
++	static const uint32_t page[2] = { 0x00174000u, 0x0010c000u };
++	bool good = true;
++
++	for (unsigned i = 0; i < 2u; i++) {
++		vm_offset_t map = ml_io_map_unmappable(page[i], 0x4000u, VM_WIMG_IO);
++		uint32_t cfg = *(volatile uint32_t *)(map + rcg[i]);
++		uint32_t source = cfg >> 8 & 7u, half = (cfg & 0x1fu) + 1u;     /* (the divider, in halves) */
++
++		ml_io_unmap(map, 0x4000u);
++		/* the crystal, or GPLL0's 600 MHz by 3 or more */
++		bool fits = source == 0u || (source == 1u && half >= 6u);
++		printf("SWEET RPM: [10C.34] %s clock %#x: %s\n", i == 0 ? "UFS" : "USB", cfg, fits ? "200 MHz or less" : "MORE than nominal allows");
++		good = good && fits;
++	}
++	return good;
++}
++
++bool
++poplar_rpm_rest(unsigned step, bool low)
++{
++	static const struct {
++		const char *name;
++		uint32_t resource, id, key, khz;
++	} buses[] = {
++		{ "SNOC", 0x316b6c63u, 1u, 0x007a484bu, 150000u },
++		{ "CNOC", 0x316b6c63u, 2u, 0x007a484bu, 75000u },
++		{ "CNOC periph", 0x316b6c63u, 0u, 0x007a484bu, 75000u },
++		{ "MMSS AXI", 0x69786d6du, 0u, 0x007a484bu, 240000u },
++		{ "AGGRE1", 0x72676761u, 1u, 0x007a484bu, 150000u },
++		{ "AGGRE2", 0x72676761u, 2u, 0x007a484bu, 150000u },
++		{ "QDSS", 0x306b6c63u, 1u, 0x54415453u, 0u },
++	};
++	bool ok = true;
++
++	if (step == 1u) {
++		return poplar_rpm_ddr(low ? 681600u : 1804800u);
++	}
++	if (step == 3u && low && !nominal_enough()) {
++		return false;
++	}
++	rpm_acquire();
++	ok = poplar_rpm_open();
++	if (step == 2u) {
++		for (unsigned b = 0; ok && b < sizeof(buses) / sizeof(buses[0]); b++) {
++			const uint32_t kvps[] = { buses[b].key, 4u, low ? buses[b].khz : (0x7fffffffu + 999u) / 1000u };
++
++			ok = rpm_vote(buses[b].name, 0u, buses[b].resource, buses[b].id, kvps, sizeof(kvps));
++		}
++	} else if (step == 3u) {
++		/* as poplar_rpm_mss_proxy_votes() asks for it, but for the level */
++		const uint32_t kvps[] = { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, low ? 0x100u : 0x180u, 0x0000616du, 4u, 100u };
++
++		ok = ok && rpm_vote("CX", 0u, 0x78637772u, 0u, kvps, sizeof(kvps));
++	}
++	rpm_release();
++	return ok;
++}
++
++/* Count a clock against the 4.8 MHz quarter of the crystal (Sony's run_measurement()). */
++static bool
++clock_count(vm_offset_t counter, uint32_t ticks, uint32_t *count)
++{
++	volatile uint32_t *control = (volatile uint32_t *)(counter + 0x2004u);
++	volatile uint32_t *status = (volatile uint32_t *)(counter + 0x2008u);
++
++	for (unsigned run = 0; run < 2u; run++) {
++		unsigned tries = 0;
++
++		*control = run << 20 | ticks;
++		__asm__ volatile("dsb sy" ::: "memory");
++		while ((*status >> 25 & 1u) != run) {
++			if (++tries > 1000u) {
++				return false;
++			}
++			delay(50);
++		}
++	}
++	*count = *status & 0x1ffffffu;
++	return true;
++}
++
++/* The rates the memory and the buses really run at, from the clock controller's own counter. Only the
++ * two pages it is in, and not with ml_io_map(): that takes from 8 MB all the drivers share, never gives
++ * back, and panics when they are gone. */
++void
++poplar_clocks_look(const char *when)
++{
++	static const uint32_t select[] = { 0x14eu, 0x0u, 0xeu };        /* BIMC, SNOC, CNOC */
++	vm_offset_t counter = ml_io_map_unmappable(0x00160000u, 0x4000u, VM_WIMG_IO);
++	vm_offset_t divider = ml_io_map_unmappable(0x00140000u, 0x4000u, VM_WIMG_IO);
++	uint32_t khz[3] = { 0 };
++
++	volatile uint32_t *mux = (volatile uint32_t *)(counter + 0x2000u);
++	volatile uint32_t *crystal = (volatile uint32_t *)(divider + 0x3008u);
++	uint32_t mux_was = *mux, crystal_was = *crystal;
++
++	*crystal = crystal_was | 1u;
++	for (unsigned c = 0; c < 3u; c++) {
++		uint32_t few = 0, many = 0;
++
++		*mux = (mux_was & ~0x1f3ffu) | 1u << 16 | select[c];
++		__asm__ volatile("dsb sy" ::: "memory");
++		delay(10);
++		/* a clock that is off leaves the counter as it was */
++		if (clock_count(counter, 0x1000u, &few) && clock_count(counter, 0x10000u, &many) && few != many) {
++			khz[c] = (uint32_t)((many * 10ULL + 15u) * 4800u / (0x10000u * 10u + 35u));
++		}
++	}
++	*mux = mux_was;
++	*crystal = crystal_was;
++	__asm__ volatile("dsb sy" ::: "memory");
++	ml_io_unmap(counter, 0x4000u);
++	ml_io_unmap(divider, 0x4000u);
++	printf("SWEET RPM: [10C.13] clocks %s: BIMC %u, SNOC %u, CNOC %u kHz\n", when, khz[0], khz[1], khz[2]);
++}
++
++/*
++ * Stage 10C.36: which clocks run, to find what nobody needs with the screen off. Only read: bit 31 of a clock's word is
++ * "it stands still". Names and places: Sony's msm-clocks-hwio-8998.h.
++ */
++struct clock_name {
++	const char *name;
++	uint32_t offset;
++};
++static const struct clock_name gcc_clocks[] = {
++	{ "XO_DIV4", 0x43008u }, { "AGGRE1_UFS_AXI", 0x82028u },
++	{ "AGGRE1_USB3_AXI", 0x82024u }, { "BIMC_MSS_Q6_AXI", 0x4401cu }, { "BLSP1_AHB", 0x17004u },
++	{ "BLSP1_QUP1_SPI_APPS", 0x19004u }, { "BLSP1_QUP1_I2C_APPS", 0x19008u },
++	{ "BLSP1_QUP2_SPI_APPS", 0x1b004u }, { "BLSP1_QUP2_I2C_APPS", 0x1b008u },
++	{ "BLSP1_QUP3_SPI_APPS", 0x1d004u }, { "BLSP1_QUP3_I2C_APPS", 0x1d008u },
++	{ "BLSP1_QUP4_SPI_APPS", 0x1f004u }, { "BLSP1_QUP4_I2C_APPS", 0x1f008u },
++	{ "BLSP1_QUP5_SPI_APPS", 0x21004u }, { "BLSP1_QUP5_I2C_APPS", 0x21008u },
++	{ "BLSP1_QUP6_SPI_APPS", 0x23004u }, { "BLSP1_QUP6_I2C_APPS", 0x23008u }, { "BLSP1_UART1_APPS", 0x1a004u },
++	{ "BLSP1_UART2_APPS", 0x1c004u }, { "BLSP1_UART3_APPS", 0x1e004u }, { "BLSP2_AHB", 0x25004u },
++	{ "BLSP2_QUP1_SPI_APPS", 0x26004u }, { "BLSP2_QUP1_I2C_APPS", 0x26008u },
++	{ "BLSP2_QUP2_I2C_APPS", 0x28008u }, { "BLSP2_QUP2_SPI_APPS", 0x28004u },
++	{ "BLSP2_QUP3_SPI_APPS", 0x2a004u }, { "BLSP2_QUP3_I2C_APPS", 0x2a008u },
++	{ "BLSP2_QUP4_SPI_APPS", 0x2c004u }, { "BLSP2_QUP4_I2C_APPS", 0x2c008u },
++	{ "BLSP2_QUP5_SPI_APPS", 0x2e004u }, { "BLSP2_QUP5_I2C_APPS", 0x2e008u },
++	{ "BLSP2_QUP6_SPI_APPS", 0x30004u }, { "BLSP2_QUP6_I2C_APPS", 0x30008u }, { "BLSP2_UART1_APPS", 0x27004u },
++	{ "BLSP2_UART2_APPS", 0x29004u }, { "BLSP2_UART3_APPS", 0x2b004u }, { "BOOT_ROM_AHB", 0x38004u },
++	{ "CFG_NOC_USB3_AXI", 0x05018u }, { "BIMC_GFX", 0x46040u }, { "GP1", 0x64000u }, { "GP2", 0x65000u },
++	{ "GP3", 0x66000u }, { "GPU_BIMC_GFX", 0x71010u }, { "GPU_CFG_AHB", 0x71004u }, { "HMSS_DVM_BUS", 0x4808cu },
++	{ "HMSS_RBCPR", 0x48008u }, { "MMSS_SYS_NOC_AXI", 0x09000u }, { "MMSS_NOC_CFG_AHB", 0x09004u },
++	{ "PCIE_0_SLV_AXI", 0x6b008u }, { "PCIE_0_MSTR_AXI", 0x6b00cu }, { "PCIE_0_CFG_AHB", 0x6b010u },
++	{ "PCIE_0_AUX", 0x6b014u }, { "PCIE_0_PIPE", 0x6b018u }, { "PCIE_PHY_AUX", 0x6f004u }, { "PDM2", 0x3300cu },
++	{ "PDM_AHB", 0x33004u }, { "PRNG_AHB", 0x34004u }, { "SDCC2_APPS", 0x14004u }, { "SDCC2_AHB", 0x14008u },
++	{ "SDCC4_APPS", 0x16004u }, { "SDCC4_AHB", 0x16008u }, { "TSIF_AHB", 0x36004u }, { "TSIF_REF", 0x36008u },
++	{ "UFS_AXI", 0x75008u }, { "UFS_AHB", 0x7500cu }, { "UFS_TX_SYMBOL_0", 0x75010u },
++	{ "UFS_RX_SYMBOL_0", 0x75014u }, { "UFS_RX_SYMBOL_1", 0x7605cu }, { "UFS_UNIPRO_CORE", 0x76008u },
++	{ "UFS_ICE_CORE", 0x7600cu }, { "UFS_PHY_AUX", 0x76040u }, { "USB30_MASTER", 0x0f008u },
++	{ "USB30_SLEEP", 0x0f00cu }, { "USB30_MOCK_UTMI", 0x0f010u }, { "USB3_PHY_AUX", 0x50000u },
++	{ "USB3_PHY_PIPE", 0x50004u }, { "MSS_CFG_AHB", 0x8a000u }, 
++	{ "MSS_MNOC_BIMC_AXI", 0x8a004u }, { "MSS_SNOC_AXI", 0x8a03cu }, { "DCC_AHB", 0x84004u },
++	{ "HLOS1_VOTE_LPASS_CORE_SMMU", 0x7d010u }, { "HLOS1_VOTE_LPASS_ADSP_SMMU", 0x7d014u },
++	{ "QSPI_AHB", 0x90004u }, { "QSPI_REF", 0x90008u },
++};
++static const struct clock_name mmss_clocks[] = {
++	{ "CAMSS_CSI2PHYTIMER", 0x03084u }, { "BIMC_SMMU_AHB", 0x0e004u }, { "BIMC_SMMU_AXI", 0x0e008u },
++	{ "SNOC_DVM_AXI", 0x0e040u }, { "CAMSS_AHB", 0x0348cu }, { "CAMSS_CCI_AHB", 0x03348u },
++	{ "CAMSS_CCI", 0x03344u }, { "CAMSS_CPP_AHB", 0x036b4u }, { "CAMSS_CPP", 0x036b0u },
++	{ "CAMSS_CPP_AXI", 0x036c4u }, { "CAMSS_CPP_VBIF_AHB", 0x036c8u }, { "CAMSS_CPHY_CSID0", 0x03730u },
++	{ "CAMSS_CSI0_AHB", 0x030bcu }, { "CAMSS_CSI0", 0x030b4u }, { "CAMSS_CSI0PIX", 0x030e4u },
++	{ "CAMSS_CSI0RDI", 0x030d4u }, { "CAMSS_CPHY_CSID1", 0x03734u }, { "CAMSS_CSI1_AHB", 0x03128u },
++	{ "CAMSS_CSI1", 0x03124u }, { "CAMSS_CSI1PIX", 0x03154u }, { "CAMSS_CSI1RDI", 0x03144u },
++	{ "CAMSS_CPHY_CSID2", 0x03738u }, { "CAMSS_CSI2_AHB", 0x03188u }, { "CAMSS_CSI2", 0x03184u },
++	{ "CAMSS_CSI2PIX", 0x031b4u }, { "CAMSS_CSI2RDI", 0x031a4u }, { "CAMSS_CPHY_CSID3", 0x0373cu },
++	{ "CAMSS_CSI3_AHB", 0x031e8u }, { "CAMSS_CSI3", 0x031e4u }, { "CAMSS_CSI3PIX", 0x03214u },
++	{ "CAMSS_CSI3RDI", 0x03204u }, { "CAMSS_CSI_VFE0", 0x03704u }, { "CAMSS_CSI_VFE1", 0x03714u },
++	{ "CAMSS_CSIPHY0", 0x03740u }, { "CAMSS_CSIPHY1", 0x03744u }, { "CAMSS_CSIPHY2", 0x03748u },
++	{ "FD_AHB", 0x03b74u }, { "FD_CORE", 0x03b68u }, { "FD_CORE_UAR", 0x03b6cu }, { "CAMSS_GP0", 0x03444u },
++	{ "CAMSS_GP1", 0x03474u }, { "CAMSS_ISPIF_AHB", 0x03224u }, { "CAMSS_JPEG0", 0x035a8u },
++	{ "CAMSS_JPEG_AHB", 0x035b4u }, { "CAMSS_JPEG_AXI", 0x035b8u }, { "CAMSS_MCLK0", 0x03384u },
++	{ "CAMSS_MCLK1", 0x033b4u }, { "CAMSS_MCLK2", 0x033e4u }, { "CAMSS_MCLK3", 0x03414u },
++	{ "CAMSS_MICRO_AHB", 0x03494u }, { "CAMSS_CSI0PHYTIMER", 0x03024u }, { "CAMSS_CSI1PHYTIMER", 0x03054u },
++	{ "CAMSS_TOP_AHB", 0x03484u }, { "CAMSS_VFE0_AHB", 0x03668u }, { "CAMSS_VFE0", 0x036a8u },
++	{ "CAMSS_VFE0_STREAM", 0x03720u }, { "CAMSS_VFE1_AHB", 0x03678u }, { "CAMSS_VFE1", 0x036acu },
++	{ "CAMSS_VFE1_STREAM", 0x03724u }, { "CAMSS_VFE_VBIF_AHB", 0x036b8u }, { "CAMSS_VFE_VBIF_AXI", 0x036bcu },
++	{ "MDSS_AHB", 0x02308u }, { "MDSS_AXI", 0x02310u }, { "MDSS_BYTE0", 0x0233cu },
++	{ "MDSS_BYTE0_INTF", 0x02374u }, { "MDSS_BYTE1", 0x02340u }, { "MDSS_BYTE1_INTF", 0x02378u },
++	{ "MDSS_DP_AUX", 0x02364u }, { "MDSS_DP_CRYPTO", 0x0235cu }, { "MDSS_DP_GTC", 0x02368u },
++	{ "MDSS_DP_LINK", 0x02354u }, { "MDSS_DP_LINK_INTF", 0x02358u }, { "MDSS_DP_PIXEL", 0x02360u },
++	{ "MDSS_ESC0", 0x02344u }, { "MDSS_ESC1", 0x02348u }, { "MDSS_EXTPCLK", 0x02324u },
++	{ "MDSS_HDMI", 0x02338u }, { "MDSS_HDMI_DP_AHB", 0x0230cu }, { "MDSS_MDP", 0x0231cu },
++	{ "MDSS_MDP_LUT", 0x02320u }, { "MDSS_PCLK0", 0x02314u }, { "MDSS_PCLK1", 0x02318u },
++	{ "MDSS_ROT", 0x02350u }, { "MDSS_VSYNC", 0x02328u }, { "MISC_AHB", 0x00328u }, { "MISC_CXO", 0x00324u },
++	{ "MNOC_AHB", 0x05024u }, { "MNOC_MAXI", 0x0f004u }, { "VIDEO_SUBCORE0", 0x01048u },
++	{ "VIDEO_SUBCORE1", 0x0104cu }, { "VIDEO_AHB", 0x01030u }, { "VIDEO_AXI", 0x01034u },
++	{ "VIDEO_CORE", 0x01028u }, { "VIDEO_MAXI", 0x01038u }, { "VMEM_AHB", 0x0f068u }, { "VMEM_MAXI", 0x0f064u },
++};
++
++static void
++clocks_run_say(const char *who, uint32_t from, uint32_t size, const struct clock_name *clocks, unsigned count)
++{
++	vm_offset_t map = ml_io_map_unmappable(from, size, VM_WIMG_IO);
++	char line[200];
++	size_t at = 0;
++	unsigned run = 0;
++
++	if (map == 0) {
++		return;
++	}
++	for (unsigned i = 0; i < count; i++) {
++		if ((*(volatile uint32_t *)(map + clocks[i].offset) >> 31) != 0) {
++			continue;
++		}
++		run++;
++		if (at + strlen(clocks[i].name) + 2u > sizeof(line)) {
++			printf("SWEET POWER: [10C.36] %s clocks that run:%s\n", who, line);
++			at = 0;
++		}
++		at += (size_t)scnprintf(line + at, sizeof(line) - at, " %s", clocks[i].name);
++	}
++	ml_io_unmap(map, size);
++	printf("SWEET POWER: [10C.36] %s clocks that run:%s (%u of %u)\n", who, at != 0 ? line : "", run, count);
++}
++
++void
++poplar_clocks_run_say(void)
++{
++	clocks_run_say("GCC", 0x00100000u, 0xb0000u, gcc_clocks, sizeof(gcc_clocks) / sizeof(gcc_clocks[0]));
++	clocks_run_say("MMSS", 0x0c8c0000u, 0x10000u, mmss_clocks, sizeof(mmss_clocks) / sizeof(mmss_clocks[0]));
++}
++
++bool
++poplar_rpm_ldoa_hpm(unsigned ldo, uint32_t uv)
++{
++	if (uv == 0u) {
++		return poplar_rpm_ldoa(ldo, 0u);
++	}
++
++	static const struct {
++		const char *tag;
++		uint32_t key;
++		uint32_t val;
++	} attempts[] = {
++		{ "lsmd", 0x646d736cu, 1u },
++		{ "ma",   0x0000616du, 600u },
++	};
++
++	rpm_acquire();
++	if (!poplar_rpm_open()) {
++		rpm_release();
++		return false;
++	}
++
++	for (unsigned pass = 0; pass < sizeof(attempts) / sizeof(attempts[0]); pass++) {
++		uint32_t id = ++rpm.msg_id;
++		uint32_t size = 36u;
++		uint32_t w[20] = {
++			CMD_TX_DATA | (RPM_LCID << 16), 0, 28u + size, 0,
++			0x00716572u, 20u + size, id, 0u, 0x616f646cu, ldo, size,
++			0x6e657773u, 4u, 1u,
++			0x00007675u, 4u, uv,
++			attempts[pass].key, 4u, attempts[pass].val,
++		};
++		rpm.resp_ready = false;
++		if (!rpm_send(w, 44u + size)) {
++			printf("SWEET RPM: L%u (HPM %s): send failed\n", ldo, attempts[pass].tag);
++			continue;
++		}
++
++		bool acked = false, error = false;
++		for (unsigned t = 0; t < 1000 && !acked; t++) {
++			while (rpm_rx_one()) {
++				if (!rpm.resp_ready) {
++					continue;
++				}
++				rpm.resp_ready = false;
++				if (rpm.resp_len < 8u) {
++					continue;
++				}
++				uint32_t bytes = MIN(rpm.resp_len - 8u, rpm.resp[1]);
++				for (uint32_t i = 2; bytes >= 8u;) {
++					uint32_t type = rpm.resp[i], len = rpm.resp[i + 1];
++					if (len > bytes - 8u || ((len + 3u) & ~3u) > bytes - 8u) {
++						break;
++					}
++					if (type == 0x2367736du && len == 4u && rpm.resp[i + 2] == id) {
++						acked = true;
++					} else if (type == 0x00727265u) {
++						error = true;
++					}
++					uint32_t span = 8u + ((len + 3u) & ~3u);
++					i += span / 4u;
++					bytes -= span;
++				}
++				if (acked) {
++					break;
++				}
++				error = false;
++			}
++			if (!acked) {
++				delay(1000);
++			}
++		}
++		if (acked && !error) {
++			rpm_release();
++			printf("SWEET RPM: L%u %u uV (HPM %s): ok\n", ldo, uv, attempts[pass].tag);
++			return true;
++		}
++		printf("SWEET RPM: L%u %u uV (HPM %s): %s\n", ldo, uv, attempts[pass].tag,
++		    !acked ? "no matching ACK" : "RPM rejected");
++	}
++
++	rpm_release();
++	return poplar_rpm_ldoa(ldo, uv);
 +}
 +
 +bool
@@ -1844,6 +2467,9 @@ index 0000000..f34a5d8
 +			st.y[i] = y;
 +			st.hid_x[i] = x_hid;
 +			st.hid_y[i] = y_hid;
++			if (down) {
++				sweet_cpufreq_touch_boost();
++			}
 +			sweet_hid_touch((int)i, down ? 1 : 0, x_hid, y_hid);
 +		}
 +	}
@@ -1865,6 +2491,94 @@ index 0000000..f34a5d8
 +			    report[4], report[5], report[6], report[7]);
 +		}
 +	}
++}
++
++/*
++ * Stage 10C.36: the panel's reset (GPIO 94, active low, as the touch part's 89). Sony's driver resets both each time the
++ * screen comes on, also when the panel kept its power (mdss_dsi_panel_driver_ewu_seq(), "ewu-rst-seq"); a panel that was
++ * only told to wake took no more pictures after a long sleep (Stage 10C.35). The boot loader leaves the pin an output, high.
++ */
++#define PANEL_PIN_PA            (TLMM_EAST_PA + 94u * 0x1000u)
++static volatile uint32_t *panel_pin, *touch_pin;
++
++bool
++poplar_panel_pin(void)
++{
++	if (panel_pin == NULL) {
++		panel_pin = (volatile uint32_t *)ml_io_map_unmappable(PANEL_PIN_PA, 0x1000, VM_WIMG_IO);
++		touch_pin = (volatile uint32_t *)ml_io_map_unmappable(TLMM_EAST_PA + TOUCH_PIN_RESET * 0x1000u, 0x1000, VM_WIMG_IO);
++	}
++	if (panel_pin == NULL || touch_pin == NULL) {
++		return false;
++	}
++	/* a plain pin (bits 2-5: 0), an output (bit 9), high */
++	bool good = (panel_pin[0] & 0x23cu) == 0x200u && (panel_pin[1] & 2u) != 0;
++	printf("SWEET TOUCH: [10C.36] the panel's reset: pin %#x level %#x, the touch part's %#x %#x: %s\n", panel_pin[0], panel_pin[1],
++	    touch_pin[0], touch_pin[1], good ? "good" : "NOT as expected, left alone");
++	return good;
++}
++
++static void
++reset_pin(volatile uint32_t *pin, bool high)
++{
++	pin[1] = (pin[1] & ~2u) | (high ? 2u : 0u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	(void)pin[1];
++}
++
++/* Only after poplar_panel_pin() said yes, and with sweet_touch_hold set. */
++void
++poplar_panel_reset(void)
++{
++	bool touch = (touch_pin[0] & 0x23cu) == 0x200u && (touch_pin[1] & 2u) != 0;
++
++	if (touch) {
++		reset_pin(touch_pin, false);
++	}
++	reset_pin(panel_pin, false);
++	touch_wait(15);
++	reset_pin(panel_pin, true);
++	touch_wait(20);
++	if (touch) {
++		reset_pin(touch_pin, true);
++	}
++}
++
++/* Both were reset: wait for the touch part to answer; if it does not, its own long reset and all of the start again. */
++static void
++touch_return(void)
++{
++	uint64_t from = touch_uptime_ms();
++	unsigned good = 0;
++	uint8_t state = 0;
++
++	while (good < 2u && touch_uptime_ms() - from < 1500u) {
++		touch_wait(30);
++		good = qup_i2c_read(st.i2c_addr, st.f01_data_base, &state, 1) == 0 && (state & 0x40u) == 0 ? good + 1u : 0;
++	}
++	printf("SWEET TOUCH: [10C.36] after the reset it %s after %llu ms (state %#x)\n", good >= 2u ? "answers" : "does NOT answer",
++	    (unsigned long long)(touch_uptime_ms() - from), state);
++	if (good < 2u) {
++		touch_gpio(TOUCH_PIN_RESET, 0, 0, 0, true, false);
++		touch_wait(220);
++		touch_gpio(TOUCH_PIN_RESET, 0, 0, 0, true, true);
++		touch_wait(1000);
++		if (synaptics_scan_pdt()) {
++			synaptics_query_f12_regs();
++		}
++	}
++}
++
++/* Told to sleep, as Sony's clearpad_set_suspend_mode() does; synaptics_config_f01() wakes it. */
++static bool
++touch_sleep(void)
++{
++	uint8_t control = 0;
++	bool good = qup_i2c_read(st.i2c_addr, st.f01_ctrl_base, &control, 1) == 0 &&
++	    qup_i2c_write_reg(st.i2c_addr, st.f01_ctrl_base, (uint8_t)((control & ~3u) | 1u)) == 0;
++
++	printf("SWEET TOUCH: [10C.36] it %s (control %#x)\n", good ? "sleeps" : "does NOT sleep", control);
++	return good;
 +}
 +
 +static void
@@ -1988,6 +2702,8 @@ index 0000000..f34a5d8
 +
 +	unsigned ticks = 0;
 +	unsigned irq_edge_logs = 0;
++	uint32_t back = sweet_screen_back;
++	bool told = false;              /* to sleep */
 +	while (!st.dead) {
 +		uint32_t pin_in = touch_irq_level();
 +		if (pin_in != st.last_irq_lvl) {
@@ -2005,6 +2721,24 @@ index 0000000..f34a5d8
 +				any_down = true;
 +				break;
 +			}
++		}
++
++		/* Stage 10C.31: nobody touches a dark screen; and a panel that slept may have taken the settings along */
++		if (sweet_touch_hold != 0u || (sweet_screen_off != 0u && !any_down)) {
++			if (sweet_touch_hold == 0u && sweet_touch_sleeps != 0u && !told) {
++				told = true;
++				(void)touch_sleep();
++			}
++			touch_wait(sweet_touch_hold != 0u ? 10 : 100);
++			continue;
++		}
++		if (back != sweet_screen_back || told) {
++			if (back != sweet_screen_back) {
++				touch_return();
++			}
++			back = sweet_screen_back;
++			told = false;
++			synaptics_config_f01();
 +		}
 +
 +		ticks++;
@@ -2039,3 +2773,49 @@ index 0000000..f34a5d8
 +	thread_deallocate(th);
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..f148b5e 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -434,10 +434,20 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2400 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2400) / 2;
++	int scale = 1;
++	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	if (native || scale) {
++		/* The scaled display covers [0.0..1.0] across 1080x1920. */
++		fLogicalW = 1080;
++		fLogicalH = 1920;
++		fOffX = 0;
++		fOffY = 0;
++	} else {
++		fLogicalW = 1125;
++		fLogicalH = 2436;
++		fOffX = (fLogicalW - 1080) / 2;
++		fOffY = (fLogicalH - 1920) / 2;
++	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -472,8 +482,14 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		static int edge_px = 80;
++		static bool edge_inited = false;
++		if (!edge_inited) {
++			(void)PE_parse_boot_argn("sweettouch_edge", &edge_px, sizeof(edge_px));
++			edge_inited = true;
++		}
++		fEdge[finger] = x < edge_px || x > (fLogicalW - 1) - edge_px ||
++		    y < edge_px || y > (fLogicalH - 1) - edge_px;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

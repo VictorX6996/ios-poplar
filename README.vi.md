@@ -31,7 +31,7 @@ Tính đến **26/12/2026**, máy khởi động được vào **màn hình chí
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
 | Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Phím âm lượng theo đúng đường cong âm lượng của Android, độ khuếch đại chỉ kém Android khoảng 1 dB |
-| Tweak | Bộ nạp tweak đầu tiên cùng [ElleKit](https://github.com/tealbathingsuit/ellekit), mới chỉ trong Cài đặt: một tweak thử đã hook được hàm và phương thức ở đó. Chưa có trình quản lý gói |
+| Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus đã được cài và tải được nguồn |
 
 ## Những gì chưa chạy
 
@@ -270,7 +270,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, ~~đường cong âm lượng của Android~~, ~~âm ngắn không còn bị mất~~, tiếp theo là tinh chỉnh âm thanh và bảo vệ loa như Android.
 2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
 3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, tiếp theo là không đọc lại những hình chưa thay đổi (đã viết, chưa thử trên máy), làm nhẹ các lớp phủ cả màn hình trong hiệu ứng ứng dụng, và chạy CoreAnimation trên Metal.
-4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, tiếp theo là Sileo cùng các gói Procursus, và tweak trong màn hình chính và các ứng dụng.
+4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, ~~Sileo cùng các gói Procursus~~, ~~tweak trong màn hình chính và các ứng dụng~~.
 5. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
 
 ## Ghi công

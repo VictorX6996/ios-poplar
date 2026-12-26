@@ -50,6 +50,7 @@ void	 lx_os_wakeup(const void *address);			/* everyone asleep on it */
 
 /* ---- the rest of the machine ---- */
 void	 lx_os_random(void *buffer, unsigned long size);	/* bytes nobody can guess */
+int	 lx_os_resting(void);				/* the screen is off: 1, and what can wait may wait longer */
 /* a number given to the kernel when it was started ("wifi_lx=2"); 0 if it was not */
 unsigned lx_os_option(const char *name);
 /* a file the driver asks for by the name Linux has for it, in place: 0, or an errno (ENOENT) */

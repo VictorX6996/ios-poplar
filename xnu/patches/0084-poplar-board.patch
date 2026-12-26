@@ -153,10 +153,30 @@ index 5d1d922..a36b956 100644
  	rpc.reply     = (IORPCMessageMach *) (p + inSize);
  	rpc.replySize = ((uint32_t) (sizeof(buffer.buffer) - inSize));    // inSize was checked
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index 96c557b..1000414 100644
+index 96c557b..48cdbe3 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -82,7 +82,7 @@ SweetCPU::start(IOService *provider)
+@@ -25,6 +25,19 @@ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+ static uint32_t sweet_cpus_registered;
+ 
++/* PSCI AFFINITY_INFO of one core: 0 on, 1 off, 2 on its way, below 0 an error. */
++static int32_t
++sweet_psci_affinity(uint64_t target)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000004ULL;
++	register uint64_t x1 __asm__("x1") = target;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
++	return (int32_t)x0;
++}
++
+ /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
+ static int32_t
+ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+@@ -82,7 +95,7 @@ SweetCPU::start(IOService *provider)
  	if (!IOCPU::start(provider)) {
  		return false;
  	}
@@ -165,6 +185,16 @@ index 96c557b..1000414 100644
  	if (cpuName == NULL) {
  		return false;
  	}
+@@ -179,6 +192,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
++	int32_t small = sweet_psci_affinity(0);
++	IOLog("SWEET CPU: [10C.41] the small core that began the boot is %s (%d)\n", small == 1 ? "off" : small == 0 ? "ON" :
++	    small == 2 ? "going on" : "not known", small);
+ 	thread_terminate(current_thread());
+ }
+ 
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 index 0631685..c2d76a1 100644
 --- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
@@ -415,10 +445,58 @@ index 06bb568..0bee361 100644
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
  
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index b082a10..67b6fdc 100644
+index b082a10..a766b3d 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -568,7 +568,11 @@ cpu_idle(void)
+@@ -477,6 +477,47 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+ 	return ipending || (nirqc != irqc);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * Stage 10C.41: how often each processor wakes, and how much of its idle time lies in waits long enough for more than
++ * WFI: Sony's table (msm8998-pm.dtsi) wants 861 us for a Gold core's power-down to pay, 2751 us for their L2's.
++ */
++#define SWEET_IDLE_CPUS 8
++struct sweet_idle {
++	uint64_t        wakes, all, core, l2;   /* times, and ticks in all waits, in those over 861 us, over 2751 us */
++};
++static struct sweet_idle sweet_idles[SWEET_IDLE_CPUS];
++void sweet_idle_look(struct sweet_idle *sum);
++
++void
++sweet_idle_look(struct sweet_idle *sum)
++{
++	bzero(sum, sizeof(*sum));
++	for (unsigned i = 0; i < SWEET_IDLE_CPUS; i++) {
++		sum->wakes += sweet_idles[i].wakes;
++		sum->all += sweet_idles[i].all;
++		sum->core += sweet_idles[i].core;
++		sum->l2 += sweet_idles[i].l2;
++	}
++}
++
++/* (interrupts are off, and each processor writes only its own) */
++static void
++sweet_idle_count(int cpu, uint64_t began)
++{
++	uint64_t waited = mach_absolute_time() - began;
++
++	if (cpu >= 0 && cpu < SWEET_IDLE_CPUS) {
++		struct sweet_idle *one = &sweet_idles[cpu];
++
++		one->wakes++;
++		one->all += waited;
++		one->core += waited >= 16531u ? waited : 0;     /* (19.2 MHz) */
++		one->l2 += waited >= 52819u ? waited : 0;
++	}
++}
++#endif
++
+ /*
+  *	Routine:	cpu_idle
+  *	Function:
+@@ -568,7 +609,11 @@ cpu_idle(void)
  #endif /* MONOTONIC */
  
  	if (wfi) {
@@ -431,6 +509,26 @@ index b082a10..67b6fdc 100644
  		platform_cache_idle_enter();
  #endif
  
+@@ -583,6 +628,9 @@ cpu_idle(void)
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		uint64_t wait_began = mach_absolute_time();
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+@@ -590,6 +638,9 @@ cpu_idle(void)
+ #else
+ 		__builtin_arm_wfi();
+ #endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_idle_count(cpu_data_ptr->cpu_number, wait_began);
++#endif
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
 diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
 index 9faf940..9488199 100644
 --- a/osfmk/arm64/machine_routines_asm.s

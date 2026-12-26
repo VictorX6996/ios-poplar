@@ -16,10 +16,10 @@ index f2d8bf8..b5c4b50 100644
  #
 diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe.c
 new file mode 100644
-index 0000000..ab946da
+index 0000000..7617212
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,11632 @@
+@@ -0,0 +1,11646 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -9275,9 +9275,17 @@ index 0000000..ab946da
 +	.close = poplar_qrtr_close,
 +};
 +
++/*
++ * Stage 10C.41: nothing tells us of a message from the modem, it is looked for: each millisecond for a second after the
++ * last one (or after one of ours), then each 5 ms, and each 20 ms with the screen off.
++ */
++extern volatile uint32_t sweet_screen_off;
++
 +static void
 +s5b_qrtr_thread(__unused void *parameter, __unused wait_result_t result)
 +{
++	unsigned quiet = 0u;
++
 +	for (;;) {
 +		uint32_t seen = s5b_qrtr_rx_seen;
 +		bool busy = false;
@@ -9323,10 +9331,16 @@ index 0000000..ab946da
 +		}
 +		lck_mtx_unlock(&s5b_qrtr_mtx);
 +		if (busy || seen != s5b_qrtr_rx_seen) {
++			quiet = 0u;
 +			delay(100);
 +		} else {
-+			(void)assert_wait_timeout((event_t)&s5b_qrtr_wakeup, THREAD_UNINT, 1, NSEC_PER_MSEC);
-+			(void)thread_block(THREAD_CONTINUE_NULL);
++			unsigned ms = quiet < 1000u ? 1u : sweet_screen_off != 0u ? 20u : 5u;
++
++			quiet += quiet < 1000u ? 1u : 0u;
++			(void)assert_wait_timeout((event_t)&s5b_qrtr_wakeup, THREAD_UNINT, ms, NSEC_PER_MSEC);
++			if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
++				quiet = 0u;
++			}
 +		}
 +	}
 +}

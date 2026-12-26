@@ -30,12 +30,12 @@ Tính đến **26/12/2026**, máy khởi động được vào **màn hình chí
 | Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V |
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
-| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Nhỏ hơn Android |
+| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Phím âm lượng theo đúng đường cong âm lượng của Android, độ khuếch đại chỉ kém Android khoảng 1 dB |
 | Tweak | Bộ nạp tweak đầu tiên cùng [ElleKit](https://github.com/tealbathingsuit/ellekit), mới chỉ trong Cài đặt: một tweak thử đã hook được hàm và phương thức ở đó. Chưa có trình quản lý gói |
 
 ## Những gì chưa chạy
 
-- **Âm thanh nhỏ hơn Android**, vì không có phần bảo vệ loa của Android mà chỉ có bộ giới hạn thay thế. Có lần khởi động chip âm thanh cần thử lại lần thứ hai, và giờ máy tự làm việc đó. Chưa có tai nghe, loa thoại và micro.
+- **Âm thanh chỉ phát ra loa ngoài**: chưa có tai nghe, loa thoại và micro. Độ to gần bằng Android nhưng chất âm chưa giống hẳn, vì phần bảo vệ loa và tinh chỉnh âm thanh của Android chạy trong DSP âm thanh và chưa được dùng ở đây; thay vào đó có bộ giới hạn để bảo vệ loa. Có lần khởi động chip âm thanh chạy lỗi; driver tự nhận ra và khởi động lại chip, tối đa năm lần.
 - **Chưa có Bluetooth, mạng di động, camera, cảm biến, GPS và Secure Enclave.** `bluetoothd` và `fairplayd` liên tục tự khởi động lại.
 - **Tốc độ**: khi vuốt màn hình chính, máy vẽ được khoảng 36 đến 47 hình mỗi giây. Mở, đóng ứng dụng và trình chuyển ứng dụng vẫn hơi giật vì cả CPU lẫn GPU đều gần hết sức, còn Bản đồ thì chậm.
 - **Chỉ dùng 4 trên 8 nhân.**
@@ -267,7 +267,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Kế hoạch
 
-1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, tiếp theo là những bước cuối để to gần bằng Android.
+1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, ~~đường cong âm lượng của Android~~, ~~âm ngắn không còn bị mất~~, tiếp theo là tinh chỉnh âm thanh và bảo vệ loa như Android.
 2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
 3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, tiếp theo là không đọc lại những hình chưa thay đổi (đã viết, chưa thử trên máy), làm nhẹ các lớp phủ cả màn hình trong hiệu ứng ứng dụng, và chạy CoreAnimation trên Metal.
 4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, tiếp theo là Sileo cùng các gói Procursus, và tweak trong màn hình chính và các ứng dụng.

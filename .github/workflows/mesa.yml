@@ -99,6 +99,7 @@ jobs:
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'objc_setExceptionPreprocessor'
           strings userland/.dist/libpoplar-inject.dylib | grep -q '__NSPlaceholderDictionary'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL trace'
+          strings userland/.dist/libpoplar-inject.dylib | grep -q 'no stand-in for the file'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'handleDisplayBrightnessUpdate:'
           strings userland/.dist/libpoplar-inject.dylib | grep -q 'BL callbacks'
           strings userland/.dist/libpoplar-gl.dylib | grep -q 'gllayers=1'

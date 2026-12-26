@@ -1955,6 +1955,8 @@ springboard_fixes(void)
 	}
 }
 
+extern void poplar_downloads_fixes(void);               /* poplar_downloads.m */
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -1970,6 +1972,10 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "com.apple.DocumentManagerCore.Downloads") == 0) {
+		poplar_downloads_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "locationd") == 0) {

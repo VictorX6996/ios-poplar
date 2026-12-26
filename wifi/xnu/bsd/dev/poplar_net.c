@@ -307,6 +307,8 @@ hakios_net_link_state(bool up)
 	hakios_net_link_state_unit(0, up);
 }
 
+extern volatile uint32_t sweet_screen_off;
+
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
 static void
 net_thread(void *parameter, __unused wait_result_t result)
@@ -315,17 +317,23 @@ net_thread(void *parameter, __unused wait_result_t result)
 	uint64_t said = 0, total;
 	unsigned quiet = 0;
 
-	for (unsigned tick = 1;; tick++) {
+	uint64_t line = 0, now, minute;
+
+	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
+	for (;;) {
 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
-		if (tick % 8192 == 0 && total != said) {
+		now = mach_absolute_time();
+		if (now - line >= minute && total != said) {
 			said = total;
+			line = now;
 			printf("net: en%u so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
 			    n->unit, n->count.sent, n->count.sent_bytes, n->count.received, n->count.received_bytes,
 			    n->count.dropped_out, n->count.dropped_in);
 		}
-		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
+		/* Stage 10C.41: less often where nothing is to be asked, or nobody looks */
+		delay_for_interval(n->link->poll == NULL ? 1000 : quiet < 100 ? 2 : sweet_screen_off != 0 ? 50 : 10, NSEC_PER_MSEC);
 	}
 }
 

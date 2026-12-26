@@ -445,6 +445,8 @@ void shim_main(uintptr_t dtb)
 			for (int i = 0; i < 3000 && !gold_alive; i++)
 				delay_ms(1);
 			if (gold_alive) {
+				/* off, so that the small cores' cluster can go off too; it is not wanted again */
+				smc_call(PSCI_CPU_OFF, 0, 0, 0);
 				for (;;)
 					__asm__ volatile("wfe");
 			}

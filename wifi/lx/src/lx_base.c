@@ -229,7 +229,13 @@ linux_synchronize_rcu(unsigned type)
 	}
 }
 
-/* A thousand ticks a second, counted by a thread that also runs the timers that have come due. */
+/*
+ * A thousand ticks a second, counted by a thread that also runs the timers that have come due. Stage 10C.41: it no longer
+ * wakes each 2 ms for that. It sleeps to the next thing that is due, but no longer than TICKS_BEHIND (with the screen off
+ * TICKS_BEHIND_RESTING), for that is how far behind the count may be where the driver reads it.
+ */
+#define TICKS_BEHIND            10
+#define TICKS_BEHIND_RESTING    50
 int hz = 1000;
 unsigned long jiffies;
 uint64_t lkpi_msec2hz_rem = 1, lkpi_msec2hz_div = 1, lkpi_msec2hz_max = 0x7fffffff;
@@ -252,20 +258,56 @@ static struct {
 	unsigned long when;
 } later[16];
 
+static unsigned long long ticks_began;
+
+/* With lx_os_lock() held: the count as it is now. */
+static void
+ticks_now(void)
+{
+	if (ticks_began != 0) {
+		jiffies = (unsigned long)((lx_os_nanoseconds() - ticks_began) / 1000000ull);
+	}
+}
+
+/* With lx_os_lock() held: how many ticks from now something is due, 0: now. */
+static unsigned long
+ticks_to_wait(void)
+{
+	long wait = lx_os_resting() ? TICKS_BEHIND_RESTING : TICKS_BEHIND;
+
+	for (unsigned i = 0; i < nitems(armed); i++) {
+		if (armed[i] != NULL && (long)(armed[i]->expires - jiffies) < wait) {
+			wait = (long)(armed[i]->expires - jiffies);
+		}
+	}
+	for (unsigned i = 0; i < nitems(later); i++) {
+		if (later[i].work != NULL && (long)(later[i].when - jiffies) < wait) {
+			wait = (long)(later[i].when - jiffies);
+		}
+	}
+	return (wait > 0 ? (unsigned long)wait : 0);
+}
+
 static void
 ticker(void *argument)
 {
-	unsigned long long began = lx_os_nanoseconds();
-
+	lx_os_lock();
+	ticks_began = lx_os_nanoseconds();
+	lx_os_unlock();
 	ticker_self = lx_os_thread_self();
 	for (;;) {
 		struct timer_list *due = NULL;
 		struct delayed_work *work = NULL;
 		struct workqueue_struct *queue = NULL;
 
+		unsigned long wait;
+
 		lx_os_lock();
-		lx_os_sleep(&jiffies, 2 * 1000000ull);
-		jiffies = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
+		ticks_now();
+		if ((wait = ticks_to_wait()) != 0) {
+			lx_os_sleep(&jiffies, ticks_to_ns(wait));
+			ticks_now();
+		}
 		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
 			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
 				due = armed[i];
@@ -340,7 +382,9 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 	if (slot >= 0) {
 		later[slot].work = dwork;
 		later[slot].queue = wq;
+		ticks_now();
 		later[slot].when = jiffies + delay;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -439,6 +483,7 @@ mod_timer(struct timer_list *timer, unsigned long expires)
 	timer->expires = expires;
 	if (slot >= 0) {
 		armed[slot] = timer;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -652,8 +697,9 @@ worker(void *argument)
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, SLICE_NS);
+			lx_os_sleep(queue, 1000 * 1000000ull);  /* (queue_work_locked() wakes it: a second is for safety only) */
 		}
+		ticks_now();                    /* (work often arms a timer) */
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);
 		queue->count--;

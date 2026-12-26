@@ -306,6 +306,10 @@ jobs:
           grep -q 'AppleCLCD::panelStart(void)' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '"screen_rest", 43' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '"var_apfs", 1' xnu/bsd/vfs/vfs_syscalls.c
+          grep -q 'sweet_idle_count(cpu_data_ptr->cpu_number, wait_began)' xnu/osfmk/arm64/cpu.c
+          grep -q 'define LOW_STEPS               4u' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '" com.apple.DocumentManagerCore.Downloads"' xnu/bsd/kern/kern_exec.c
+          grep -q '"poplar-why:"' xnu/bsd/dev/mem.c
           grep -q 'hakios_wifi_radio_power(bool on)' xnu/bsd/dev/sweet_poplar_wifi_probe.c
           if grep -rq 'clocks_run_say' xnu/bsd/dev xnu/iokit/Kernel/arm; then exit 1; fi
           grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c

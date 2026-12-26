@@ -212,10 +212,10 @@ index a148608..a1b5992 100644
  	if (!pok && !gok) {
 diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 new file mode 100644
-index 0000000..54f97e8
+index 0000000..b18fbf2
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_touch.c
-@@ -0,0 +1,2449 @@
+@@ -0,0 +1,2455 @@
 +/*
 + * poplar (Sony Xperia XZ1 / MSM8998): Synaptics ClearPad S332U touch on
 + * BLSP1 QUP5 I2C (base 0x0c179000). Active-low IRQ/ATTN on TLMM GPIO 125,
@@ -743,7 +743,9 @@ index 0000000..54f97e8
 + *      of the tracing hardware, which only the modem's start wants.
 + *   3  CX at nominal, not turbo. Sony's clock tables (clock-gcc-8998.c, clock-mmss-8998.c) allow at nominal: UFS and
 + *      USB 200 MHz, the display 330; ours has 300. UFS and USB are looked at before, for they are the boot loader's.
-+ * MX stays: the GPU and the processors' memories hang on it too. Back up in the other order.
++ *   4  (10C.41) MX at nominal as well: turbo is what Sony asks for only while the modem starts, and takes back. The GPU's
++ *      table (msm8998-v2.dtsi, gfxfreq-mx-speedbin0) wants nominal at our 596 MHz, turbo only from 670.
++ * Back up in the other order. The tracing hardware's clock stays off after the first time: that, too, only the start wants.
 + */
 +static bool
 +nominal_enough(void)
@@ -793,7 +795,7 @@ index 0000000..54f97e8
 +	ok = poplar_rpm_open();
 +	if (step == 2u) {
 +		for (unsigned b = 0; ok && b < sizeof(buses) / sizeof(buses[0]); b++) {
-+			const uint32_t kvps[] = { buses[b].key, 4u, low ? buses[b].khz : (0x7fffffffu + 999u) / 1000u };
++			const uint32_t kvps[] = { buses[b].key, 4u, low || buses[b].khz == 0u ? buses[b].khz : (0x7fffffffu + 999u) / 1000u };
 +
 +			ok = rpm_vote(buses[b].name, 0u, buses[b].resource, buses[b].id, kvps, sizeof(kvps));
 +		}
@@ -802,6 +804,10 @@ index 0000000..54f97e8
 +		const uint32_t kvps[] = { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, low ? 0x100u : 0x180u, 0x0000616du, 4u, 100u };
 +
 +		ok = ok && rpm_vote("CX", 0u, 0x78637772u, 0u, kvps, sizeof(kvps));
++	} else if (step == 4u) {
++		const uint32_t kvps[] = { 0x6e657773u, 4u, 1u, 0x6c766c76u, 4u, low ? 0x100u : 0x180u };
++
++		ok = ok && rpm_vote("MX", 0u, 0x786d7772u, 0u, kvps, sizeof(kvps));
 +	}
 +	rpm_release();
 +	return ok;

@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..c311af6 100644
+index a62416c..793cc5a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -2273,7 +2273,7 @@ index a62416c..c311af6 100644
 + * Stage 10C.34, the steps down (poplar_rpm_rest()). The first time each is two minutes long, and two before the first,
 + * for the battery's line a minute to say what it gave; after that, as soon as the screen has been off for some seconds.
 + */
-+#define LOW_STEPS               3u
++#define LOW_STEPS               4u
 +#define LOW_FIRST_S             120u
 +#define LOW_LATER_S             5u
 +static unsigned gLow;                   /* how many steps down we are; rest()'s thread alone uses these */
@@ -2308,7 +2308,7 @@ index a62416c..c311af6 100644
 +	gLow++;                 /* (also if it fails: part of it may have been taken) */
 +	bool good = poplar_rpm_rest(gLow, true);
 +	if (!gLowKnown || !good) {
-+		IOLog("SWEET FB: [10C.34] step %u down after %u s with the screen off (1 memory, 2 buses, 3 CX): %s\n", gLow, seconds,
++		IOLog("SWEET FB: [10C.34] step %u down after %u s with the screen off (1 memory, 2 buses, 3 CX, 4 MX): %s\n", gLow, seconds,
 +		    good ? "taken" : "REFUSED, taken back");
 +		poplar_clocks_look("with the screen off");
 +	}

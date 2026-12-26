@@ -42,6 +42,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 extern bool hakios_wifi_dsp_is_up(void);
 extern bool hakios_wifi_icnss_ready(void);
 extern bool hakios_wifi_radio_power(bool on);
+extern volatile uint32_t sweet_screen_off;
 extern const uint8_t *hakios_wifi_driver_file(const char *name, uint64_t *size);
 extern bool hakios_wifi_radio_address(uint8_t *address);
 extern bool hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
@@ -214,6 +215,12 @@ void
 lx_os_random(void *buffer, unsigned long size)
 {
 	read_random(buffer, (u_int)size);
+}
+
+int
+lx_os_resting(void)
+{
+	return sweet_screen_off != 0;
 }
 
 unsigned

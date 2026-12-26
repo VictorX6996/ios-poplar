@@ -3490,6 +3490,25 @@ poplar_gl_function_values(void *context, unsigned function, unsigned index, size
 	if (function >= 90 || index != 0 || components * count > 20) {
 		return;
 	}
+	if (function == FUNCTION_VIBRANT_MATRIX && components * count == 20) {
+		/* Stage 10C.41: each other matrix once, for the menus' shadow, which seems too dark */
+		static float seen[12][20];
+		static unsigned seen_count;
+		unsigned i = 0;
+
+		while (i < seen_count && memcmp(seen[i], values, sizeof(seen[i])) != 0) {
+			i++;
+		}
+		if (i == seen_count && i < 12) {
+			memcpy(seen[seen_count++], values, sizeof(seen[i]));
+			say("poplar-gl: [10C.41] vibrant matrix %u, columns r %.3g %.3g %.3g %.3g g %.3g %.3g %.3g %.3g b %.3g %.3g %.3g %.3g "
+			    "a %.3g %.3g %.3g %.3g and %.3g %.3g %.3g %.3g\n", i, (double)values[0], (double)values[1], (double)values[2],
+			    (double)values[3], (double)values[4], (double)values[5], (double)values[6], (double)values[7], (double)values[8],
+			    (double)values[9], (double)values[10], (double)values[11], (double)values[12], (double)values[13],
+			    (double)values[14], (double)values[15], (double)values[16], (double)values[17], (double)values[18],
+			    (double)values[19]);
+		}
+	}
 	memcpy(function_values[function], values, components * count * sizeof(values[0]));
 	function_given[function] = (uint8_t)(components * count);
 	if (!said[function]) {
@@ -6031,6 +6050,38 @@ static const char vertex_start[] =
     "#define texture2DLod textureLod\n"
     "#line 1\n";
 
+/*
+ * Stage 10C.41: a shader of CoreAnimation's own that no compiler takes. Where a menu's corners are cut, what was
+ * behind them is put back with "color * s0 * (1.0 - s1.a)", and the text that is made for it keeps the second picture's
+ * coordinates within coord_arg without ever declaring that. The program did not link, nothing was put back, and the
+ * corners stayed black. It is declared here; if CoreAnimation gives it no value (all 0), it keeps them within the picture.
+ */
+static const char coord_arg_missing[] =
+    "uniform highp vec4 coord_arg;\n"
+    "highp vec4 poplar_coord_arg() { return coord_arg == vec4(0.) ? vec4(0., 0., 1., 1.) : coord_arg; }\n"
+    "#define coord_arg poplar_coord_arg()\n";
+
+/* Does the text use the name without a "uniform" line that has it? */
+static bool
+undeclared(const char *text, const char *name)
+{
+	bool used = false;
+
+	for (const char *at = text; (at = strstr(at, name)) != NULL; at++) {
+		const char *line = at;
+
+		while (line > text && line[-1] != '\n' && line[-1] != ';') {
+			line--;
+		}
+		line += strspn(line, " \t");
+		if (strncmp(line, "uniform", 7) == 0) {
+			return false;
+		}
+		used = true;
+	}
+	return used;
+}
+
 static GLuint
 my_glCreateShader(void *context, GLenum type)
 {
@@ -6089,7 +6140,8 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 	}
 	free((void *)e->sources[shader % 64]);
 	e->sources[shader % 64] = text;
-	glShaderSource(shader, 6, (const GLchar *const[6]){ parts[0], parts[5], parts[1], parts[2], parts[3], parts[4] }, NULL);
+	glShaderSource(shader, 7, (const GLchar *const[7]){ parts[0], parts[5], parts[1],
+	    fragment && undeclared(text, "coord_arg") ? coord_arg_missing : "", parts[2], parts[3], parts[4] }, NULL);
 	EAGL_LEAVE(e, 0x12a0);
 }
 

@@ -6,7 +6,7 @@
 
 Đây là bản port của [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (nhân XNU mã nguồn mở của Apple, xnu-8796, trên Redmi Note 10 Pro) sang Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), dựa trên [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). Phía trên nhân là **phần hệ thống iOS 16.7.16 (20H392) của iPhone X**: launchd, các tiến trình nền, backboardd và SpringBoard.
 
-Tính đến **25/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
+Tính đến **26/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
 
 **Muốn thử?** Xem phần [Cài đặt dễ dàng](#cài-đặt-dễ-dàng-windows): chỉ cần một máy tính Windows, GitHub sẽ lo phần biên dịch.
 
@@ -20,7 +20,7 @@ Tính đến **25/12/2026**, máy khởi động được vào **màn hình chí
 | --- | --- |
 | Khởi động | Bootloader của Sony → `fastboot boot` shim của dự án → XNU → iOS |
 | CPU | Bốn nhân Kryo 280 Gold (MPIDR `0x100`–`0x103`), trang nhớ 16K, từ 300 MHz đến 2,36 GHz, có giới hạn theo nhiệt độ. Các nhân Silver được cho nghỉ ([lý do](#vì-sao-chỉ-dùng-nhân-gold)) |
-| Bộ nhớ trong | Driver UFS; phân vùng gốc iOS là HFS+ có journal nằm trong `userdata`, đọc và ghi được |
+| Bộ nhớ trong | Driver UFS; phân vùng gốc iOS là HFS+ có journal nằm trong `userdata`, đọc và ghi được, tự mở rộng lên 48 GB |
 | Màn hình | Tấm nền 1080×1920 kiểu command mode, qua MDP5. iOS thấy 1125×2001: bề ngang của iPhone X theo đúng tỉ lệ màn hình máy, rồi thu lại cho vừa. Hình được gửi khớp với nhịp 60 Hz của tấm nền, không bị xé hình |
 | Giao diện | Màn hình khoá, màn hình chính, hình nền, Cài đặt, Safari, Bản đồ và các ứng dụng khác |
 | GPU | Adreno 540: phần vẽ OpenGL ES của CoreAnimation chạy trên Mesa freedreno, và thiết bị Metal cho Bản đồ và WebKit. GPU bị treo sẽ được khởi động lại và chạy tiếp |
@@ -31,12 +31,13 @@ Tính đến **25/12/2026**, máy khởi động được vào **màn hình chí
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
 | Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Nhỏ hơn Android |
+| Tweak | Bộ nạp tweak đầu tiên cùng [ElleKit](https://github.com/tealbathingsuit/ellekit), mới chỉ trong Cài đặt: một tweak thử đã hook được hàm và phương thức ở đó. Chưa có trình quản lý gói |
 
 ## Những gì chưa chạy
 
-- **Âm thanh nhỏ hơn Android**, vì không có phần bảo vệ loa của Android mà chỉ có bộ giới hạn thay thế. Có lần khởi động loa trên bị câm; mã đã có bản sửa nhưng chưa thử trên máy. Chưa có tai nghe, loa thoại và micro.
+- **Âm thanh nhỏ hơn Android**, vì không có phần bảo vệ loa của Android mà chỉ có bộ giới hạn thay thế. Có lần khởi động chip âm thanh cần thử lại lần thứ hai, và giờ máy tự làm việc đó. Chưa có tai nghe, loa thoại và micro.
 - **Chưa có Bluetooth, mạng di động, camera, cảm biến, GPS và Secure Enclave.** `bluetoothd` và `fairplayd` liên tục tự khởi động lại.
-- **Tốc độ**: khi vuốt màn hình chính, máy chỉ vẽ được khoảng 10 đến 20 hình mỗi giây, do phần việc của CPU chứ không phải do GPU. Video trong Safari đạt khoảng 53, còn Bản đồ thì chậm.
+- **Tốc độ**: khi vuốt màn hình chính, máy vẽ được khoảng 36 đến 47 hình mỗi giây. Mở, đóng ứng dụng và trình chuyển ứng dụng vẫn hơi giật vì cả CPU lẫn GPU đều gần hết sức, còn Bản đồ thì chậm.
 - **Chỉ dùng 4 trên 8 nhân.**
 - **Bảo mật đang tắt**: không kiểm tra chặt chữ ký mã và sandbox, không mã hoá dữ liệu.
 
@@ -266,10 +267,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Kế hoạch
 
-1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, tiếp theo là cả hai loa chạy ở mọi lần khởi động và những bước cuối để to gần bằng Android.
+1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, tiếp theo là những bước cuối để to gần bằng Android.
 2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
-3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, tiếp theo là bỏ các lời gọi thừa vào nhân, giảm việc của CPU mỗi lần đổi đích vẽ, và chạy CoreAnimation trên Metal.
-4. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
+3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, tiếp theo là không đọc lại những hình chưa thay đổi (đã viết, chưa thử trên máy), làm nhẹ các lớp phủ cả màn hình trong hiệu ứng ứng dụng, và chạy CoreAnimation trên Metal.
+4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, tiếp theo là Sileo cùng các gói Procursus, và tweak trong màn hình chính và các ứng dụng.
+5. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
 
 ## Ghi công
 

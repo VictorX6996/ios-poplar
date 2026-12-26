@@ -6,7 +6,7 @@
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
+As of **2026-12-26** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
 
 **Want to try it?** Go to [Easy install](#easy-install-windows): a Windows PC is enough, and GitHub does the building.
 
@@ -20,7 +20,7 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | --- | --- |
 | Boot | Sony's bootloader → `fastboot boot` of our shim → XNU → iOS |
 | CPU | The four Kryo 280 Gold cores (MPIDR `0x100`–`0x103`), 16K pages, 300 MHz to 2.36 GHz with thermal limits. The Silver cores are parked ([why](#why-only-the-gold-cores)) |
-| Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
+| Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write. It grows by itself to 48 GB |
 | Display | 1080×1920 command-mode panel through MDP5. iOS sees 1125×2001, an iPhone X's width in the panel's own shape, scaled to fit. Pictures are sent in step with the panel's 60 Hz pulse, without tearing |
 | GUI | Lock screen, home screen, wallpaper, Settings, Safari, Maps and other apps |
 | GPU | Adreno 540: CoreAnimation's OpenGL ES renderer on Mesa freedreno, and a Metal device for Maps and WebKit. A hung GPU is reset and carries on |
@@ -31,12 +31,13 @@ As of **2026-12-25** the phone boots to the **iOS home screen** on its four Gold
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
 | Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). Quieter than Android |
+| Tweaks | A first tweak loader with [ElleKit](https://github.com/tealbathingsuit/ellekit), in Settings only: a test tweak hooks functions and methods there. No package manager yet |
 
 ## What does not work (yet)
 
-- **Sound is quieter than Android's**, because Android's speaker protection isn't there and a limiter stands in for it. On some boots the top speaker stayed silent; a fix is in the code but not tested on the phone yet. No headphones, earpiece or microphone.
+- **Sound is quieter than Android's**, because Android's speaker protection isn't there and a limiter stands in for it. On some boots the audio chip needs a second try, which it now gets by itself. No headphones, earpiece or microphone.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
-- **Speed**: swiping the home screen draws roughly 10 to 20 pictures a second, held back by the CPU's share of drawing and not by the GPU. Safari video reaches about 53, and Maps is slow.
+- **Speed**: swiping the home screen draws about 36 to 47 pictures a second. Opening and closing apps and the app switcher still lag a little, with both the CPU and the GPU near their limit, and Maps is slow.
 - **Only 4 of 8 cores.**
 - **Security is off**: permissive code signing and sandbox, no data protection.
 
@@ -266,10 +267,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, then both speakers on every boot and the last steps towards Android's loudness.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, ~~both speakers on every boot~~, then the last steps towards Android's loudness.
 2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
-3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, then no needless calls into the kernel, less CPU work for each change of drawing target, and CoreAnimation on Metal.
-4. **All eight cores**: an XNU with 4K pages, as an experiment.
+3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, then no re-reading of pictures that have not changed (written, not tested on the phone yet), cheaper full-screen layers for the app animations, and CoreAnimation on Metal.
+4. **Tweaks**: ~~a loader~~, ~~ElleKit~~, then Sileo with the Procursus packages, and tweaks in the home screen and in apps.
+5. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits
 

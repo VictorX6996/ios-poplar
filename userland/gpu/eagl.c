@@ -406,7 +406,7 @@ static uint64_t slot_us[SLOTS];         /* topaz: time spent in each entry */
  */
 struct eagl;
 static void cost_say(const struct eagl *e);
-static struct {
+static struct cost {
 	uint64_t us[3], sampled[3], processor[3], around;
 	unsigned draws[3], slow[3];
 	GLuint target, program;
@@ -1182,6 +1182,46 @@ cost_say(const struct eagl *e)
 }
 
 /*
+ * Stage 10C.29: a line for every picture that took the processor more than 20 ms, with what it went to. The
+ * thread's own time beside it: what is missing of that was waiting. (The kernel says it of the GPU.)
+ */
+#define SLOW_PICTURE_US 20000
+
+static __thread struct {
+	struct cost cost;
+	uint64_t processor;
+} at_begin;
+
+static void
+picture_begins(void)
+{
+	at_begin.cost = cost;
+	at_begin.processor = thread_us();
+}
+
+static void
+picture_ends(const struct eagl *e, uint64_t after, uint64_t finishing)
+{
+	static __thread unsigned slow;
+	const struct cost *was = &at_begin.cost;
+	uint64_t took = after - e->began;
+
+	if (took <= SLOW_PICTURE_US || (++slow > 400 && slow % 32 != 0)) {
+		return;
+	}
+	/* (two lines: the kernel's log takes 256 bytes of each) */
+	say("poplar-gl: [10C.29] slow picture %u, frame %u at %llu ms: %llu us, processor %llu, idle before %llu; draws: %u with a new "
+	    "target %llu us, %u with a new program %llu, %u others %llu\n", slow, e->frames, after / 1000, took,
+	    thread_us() - at_begin.processor, e->last_end != 0 && e->began > e->last_end ? e->began - e->last_end : 0,
+	    cost.draws[0] - was->draws[0], cost.us[0] - was->us[0], cost.draws[1] - was->draws[1], cost.us[1] - was->us[1],
+	    cost.draws[2] - was->draws[2], cost.us[2] - was->us[2]);
+	say("poplar-gl: [10C.29] ... frame %u: %llu us before draws; %u surfaces added up %llu us, %llu KB; asked %llu; filled %llu; "
+	    "handing on %llu; end %llu; %u clears\n", e->frames, cost.around - was->around, cost.looks - was->looks,
+	    cost.looked_us - was->looked_us, (cost.looked_bytes - was->looked_bytes) / 1024, cost.asked_us - was->asked_us,
+	    cost.filled_us - was->filled_us, e->flushing, finishing, e->clears);
+}
+
+/*
  * A sum of a memory: 64 bytes at a time in 16 lanes, which NEON does several times as fast as 8 bytes one after the
  * other (Stage 10C.20). Each step can be undone, so one changed word always changes the sum; the totals are there
  * because a change of a high bit can be taken back by another 64 bytes on.
@@ -1790,6 +1830,7 @@ frame_begin(struct eagl *e)
 		}
 	}
 	e->began = now_us();
+	picture_begins();
 	eagl_tracing = e->frames + 1 >= trace_first && e->frames + 1 <= trace_last;
 	if ((trace_at != 0 && e->began >= trace_at) || (trace_draws != 0 && e->last_draws == trace_draws) || trace_function_met) {
 		trace_left = trace_frames;      /* (once) */
@@ -1901,6 +1942,7 @@ frame_end(struct eagl *e, bool finished)
 	e->in_frame = false;
 	e->frames++;
 	bar_frame(e);
+	picture_ends(e, after, after - before);
 	asked_for(e, target, after - e->began);
 	static __thread unsigned slow_reports;
 	if (layer_probe && (e->frames <= 16 || e->frames % 120 == 0 ||

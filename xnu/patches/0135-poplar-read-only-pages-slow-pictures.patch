@@ -1,0 +1,262 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -174,7 +174,7 @@
+ static bool
+ sweet_null_kept(struct uio *uio)
+ {
+-	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-tweaks:" };
++	static const char *const begins[] = { "poplar-gl: [10C.27]", "poplar-gl: [10C.29]", "poplar-tweaks:" };
+ 	char start[20] = "";
+ 	user_size_t length = uio_curriovlen(uio);
+ 
+diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
+--- a/iokit/Kernel/arm/PoplarAdreno.cpp
++++ b/iokit/Kernel/arm/PoplarAdreno.cpp
+@@ -2629,6 +2629,57 @@
+ 	ring_emit(0u);
+ }
+ 
++/*
++ * Stage 10C.29: a line for every picture that kept the GPU for longer than the display shows one, with the
++ * renders that took the most. A picture ends with the render into a buffer of the panel's size.
++ */
++#define SLOW_TICKS      (16u * 19200u)
++#define SLOW_MOST       6u
++static void
++picture_take(uint32_t what, uint64_t ticks, int pid)
++{
++	static struct { uint32_t what; int pid; uint64_t ticks; } most[SLOW_MOST];
++	static uint64_t all;
++	static uint32_t renders, pictures, slow;
++	uint32_t at = SLOW_MOST;
++
++	all += ticks;
++	renders++;
++	while (at > 0u && ticks > most[at - 1u].ticks) {
++		if (at < SLOW_MOST) {
++			most[at] = most[at - 1u];
++		}
++		at--;
++	}
++	if (at < SLOW_MOST) {
++		most[at].what = what;
++		most[at].pid = pid;
++		most[at].ticks = ticks;
++	}
++	if (GPU_WHAT_WIDTH(what) != 1080u || GPU_WHAT_HEIGHT(what) != 1920u) {
++		return;
++	}
++	pictures++;
++	if (all > SLOW_TICKS && (++slow <= 400u || slow % 32u == 0u)) {
++		char text[400] = "";
++		size_t used = 0;
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		for (uint32_t i = 0; i < SLOW_MOST && most[i].ticks != 0u && used < sizeof(text) - 64u; i++) {
++			used += (size_t)scnprintf(text + used, sizeof(text) - used, "; %ux%u tiles %u%s [%d] %u draws %llu us",
++			    GPU_WHAT_WIDTH(most[i].what), GPU_WHAT_HEIGHT(most[i].what), GPU_WHAT_TILES(most[i].what),
++			    (most[i].what & GPU_WHAT_LOAD) != 0u ? " READ BACK" : "", most[i].pid, GPU_WHAT_DRAWS(most[i].what),
++			    most[i].ticks * 10u / 192u);
++		}
++		IOLog("SWEET GPU: [10C.29] slow picture %u of %u at %llu ms: %llu us in %u renders%s\n", slow, pictures,
++		    ns / NSEC_PER_MSEC, all * 10u / 192u, renders, text);
++	}
++	bzero(most, sizeof(most));
++	all = 0;
++	renders = 0;
++}
++
+ /* Takes in the submissions that are done (g_hw_lock held). */
+ static void
+ times_take(void)
+@@ -2662,6 +2713,7 @@
+ 			g_kinds[k].draws += GPU_WHAT_DRAWS(what);
+ 			g_kinds[k].area += GPU_WHAT_AREA(what);
+ 			g_kinds[k].ticks += to - from;
++			picture_take(what, to - from, t.pid);
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
+--- a/iokit/Kernel/arm/PoplarGPU.cpp
++++ b/iokit/Kernel/arm/PoplarGPU.cpp
+@@ -140,7 +140,7 @@
+ struct poplar_written {
+ 	uint32_t surface;
+ 	uint32_t written;       /* sweet_surface_written() */
+-	uint32_t drawn;         /* the last submission with the surface in it, which is over */
++	uint32_t drawn;         /* the last submission that writes the surface, which is over */
+ 	uint32_t known;         /* 0: neither says anything */
+ };
+ struct poplar_show {
+@@ -1538,9 +1538,20 @@
+ 			break;
+ 		}
+ 		/* (first what the GPU does: a submission that is still running has yet to write) */
+-		r.written.drawn = asked->drawn;
+-		r.written.known = (r.written.drawn == 0u || poplar_gpu_done(r.written.drawn)) &&
+-		    sweet_surface_written(asked, &r.written.written);
++		/* (not of one that only reads it: a picture that is shown is in every one, and was never known) */
++		{
++			static uint32_t asks, running, untold;
++			bool over = asked->wrote == 0u || poplar_gpu_done(asked->wrote);
++
++			r.written.drawn = asked->wrote;
++			r.written.known = over && sweet_surface_written(asked, &r.written.written);
++			running += !over;
++			untold += over && !r.written.known;
++			if (++asks % 16384u == 0u) {
++				IOLog("SWEET GPU: [10C.29] asked %u times whether a surface was written: %u times the GPU was still "
++				    "at it, %u times it could not be told\n", asks, running, untold);
++			}
++		}
+ 		asked->release();
+ 		break;
+ 	case kPoplarSurface:
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -51,6 +51,7 @@
+ extern "C" uint32_t sweet_pmap_pages(void);
+ extern "C" uint32_t sweet_pmap_index(ppnum_t page);
+ extern "C" int sweet_pmap_written(ppnum_t page, bool take);
++extern "C" uint8_t *sweet_pmap_watched;
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -153,7 +154,7 @@
+ bool
+ sweet_surface_written(SweetSurface *s, uint32_t *stamp)
+ {
+-	static uint32_t *numbers, count, newest, first;
++	static uint32_t *numbers, count, newest, first, unknown;
+ 	IOMemoryDescriptor *memory = s->memory;
+ 	bool buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL;
+ 	bool take = buffer || (memory != NULL && memory->getDirection() != kIODirectionOut), known = true;
+@@ -167,6 +168,7 @@
+ 	if (numbers == NULL) {
+ 		count = sweet_pmap_pages();
+ 		numbers = (uint32_t *)IOMallocZeroData(count * sizeof(*numbers));
++		sweet_pmap_watched = (uint8_t *)IOMallocZeroData(count);
+ 	}
+ 	if (s->pages == NULL && numbers != NULL) {
+ 		uint64_t size = buffer ? round_page_64(s->allocSize) : (uint64_t)memory->getLength();
+@@ -184,12 +186,14 @@
+ 		}
+ 	}
+ 	known = s->pages != NULL;
++	uint32_t stopped = 0;
+ 	for (uint32_t i = 0; known && i < s->pageCount; i++) {
+ 		uint32_t at = sweet_pmap_index(s->pages[i]);
+ 		int written = at < count ? sweet_pmap_written(s->pages[i], take) : -1;
+ 
+ 		if (written < 0) {
+ 			known = false;
++			stopped = i;
+ 			break;
+ 		}
+ 		if (written > 0) {
+@@ -197,10 +201,15 @@
+ 		}
+ 		highest = numbers[at] > highest ? numbers[at] : highest;
+ 	}
+-	bool say = known && first++ == 0;
++	bool say = known && first++ == 0, tell = !known && unknown++ < 24u;
+ 	IOLockUnlock(sweet_surface_lock);
+ 	if (say) {
+ 		IOLog("SWEET SURF: [10C.22] writes are noticed by page: %u pages of %lu bytes\n", count, (unsigned long)PAGE_SIZE);
++	}
++	if (tell) {
++		IOLog("SWEET SURF: [10C.29] writes to surface %u (%ux%u, %s%s) cannot be told: %s, page %u of %u\n", s->id,
++		    s->width, s->height, s->wrapped ? "a task's memory" : "our own", take ? "" : ", read only",
++		    s->pages == NULL ? "its pages are not known" : "a page's mark", stopped, s->pageCount);
+ 	}
+ 	*stamp = highest;
+ 	return known;
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -883,6 +883,24 @@
+ #define PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE                    4
+ 
+ static_assert(sizeof(batch_set_cache_attr_state_t) == sizeof(uint64_t));
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * A byte a page: 1 from when sweet_pmap_written() took all write access to it away, until some mapping gets it
++ * back. Read and written with the page's lock held, and wherever a mapping is made writable.
++ */
++uint8_t *sweet_pmap_watched;
++
++static inline void
++sweet_pmap_writable(unsigned int pai)
++{
++	if (__improbable(sweet_pmap_watched != NULL)) {
++		sweet_pmap_watched[pai] = 0;
++	}
++}
++#else
++#define sweet_pmap_writable(pai)        do { } while (0)
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ PMAP_SUPPORT_PROTOTYPES(
+ 	batch_set_cache_attr_state_t,
+@@ -5345,6 +5363,7 @@
+ 					 * referenced.
+ 					 */
+ 					ppattr_pa_set_bits(pa, PP_ATTR_REFERENCED | PP_ATTR_MODIFIED);
++					sweet_pmap_writable(pai);
+ 					tmplate |= ARM_PTE_AF;
+ 
+ 					if (ppattr_test_reffault(pai)) {
+@@ -6137,6 +6156,9 @@
+ 			if (!committed) {
+ 				pvh_unlock(pai);
+ 				continue;
++			}
++			if ((prot & VM_PROT_WRITE) || (options & PMAP_OPTIONS_MAP_TPRO)) {
++				sweet_pmap_writable(pai);
+ 			}
+ 			had_valid_mapping = (spte & ARM_PTE_TYPE_VALID) == ARM_PTE_TYPE;
+ 			/* End of transaction. Commit pv changes, pa bits, and memory accounting. */
+@@ -8061,6 +8083,7 @@
+ 
+ 			pte_set_was_writeable(tmplate, false);
+ 			ppattr_pa_set_bits(pa, PP_ATTR_REFERENCED | PP_ATTR_MODIFIED);
++			sweet_pmap_writable(pai);
+ 		} else if ((fault_type & VM_PROT_READ) && ((spte & ARM_PTE_AF) != ARM_PTE_AF)) {
+ 			tmplate = spte | ARM_PTE_AF;
+ 
+@@ -14349,6 +14372,10 @@
+  * next write is noticed (it faults once, in arm_fast_fault()); -1: it cannot be told. With `take` false
+  * the mark stays: for memory the VM may have to write back, which looks at the same mark. The mark is set
+  * with the page's lock held, so that with it held here no write gets lost between the two steps.
++ *
++ * Stage 10C.29: a mark that stays said -1 for good of a picture that was drawn and then made read-only.
++ * Such a page is asked in another way: write access is taken from all its mappings, and as long as none
++ * has got it back (sweet_pmap_watched) nobody has written.
+  */
+ extern int sweet_pmap_written(ppnum_t page, bool take);
+ int
+@@ -14362,8 +14389,18 @@
+ 	}
+ 	pvh_lock(pa_index(pa));
+ 	if (ppattr_pa_test_bits(pa, PP_ATTR_MODIFIED)) {
++		uint8_t *watched = sweet_pmap_watched;
++
+ 		written = -1;
+-		if (take && arm_force_fast_fault_with_flush_range(page, VM_PROT_ALL & ~VM_PROT_WRITE,
++		if (!take && watched != NULL) {
++			if (watched[pa_index(pa)] != 0) {
++				written = 0;
++			} else if (arm_force_fast_fault_with_flush_range(page, VM_PROT_ALL & ~VM_PROT_WRITE,
++			    PMAP_OPTIONS_FF_LOCKED | PMAP_OPTIONS_FF_WIRED, NULL)) {
++				watched[pa_index(pa)] = 1;
++				written = 1;
++			}
++		} else if (take && arm_force_fast_fault_with_flush_range(page, VM_PROT_ALL & ~VM_PROT_WRITE,
+ 		    PMAP_OPTIONS_FF_LOCKED | PMAP_OPTIONS_FF_WIRED, NULL)) {
+ 			ppattr_pa_clear_bits(pa, PP_ATTR_MODIFIED);
+ 			written = 1;

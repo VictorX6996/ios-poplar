@@ -285,6 +285,10 @@ jobs:
           grep -q '\[10C.26\] the core' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q '\[10C.27\] right edge' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '\[10C.27\] %u command buffers took' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
+          grep -q 'sweet_pmap_watched' xnu/osfmk/arm/pmap/pmap.c
+          grep -q '\[10C.29\] writes to surface' xnu/iokit/Kernel/arm/SweetSurface.cpp
+          grep -q '\[10C.29\] asked' xnu/iokit/Kernel/arm/PoplarGPU.cpp
+          grep -q '\[10C.29\] slow picture' xnu/iokit/Kernel/arm/PoplarAdreno.cpp
           grep -q 'libpoplar-tweaks.dylib Preferences' xnu/bsd/kern/kern_exec.c
           grep -q '\[10C.26\] the codec starts over' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp

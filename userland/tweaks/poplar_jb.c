@@ -31,7 +31,8 @@
 #define PACK            "/poplar/jb.pack"
 #define PLACE           "/private/var/jb"
 #define UNFINISHED      "/private/var/jb.unfinished"
-#define SETTLED         PLACE "/.poplar_settled"
+#define SETTLED         PLACE "/.poplar_settled2"       /* (the first time no script could run) */
+#define KNOWN           PLACE "/.installed_dopamine"
 #define LOCK            "/private/var/tmp/.poplar_jb.%s"
 #define MAGIC           "POPLARJB"
 #define HEADER          (8 + 8 + CC_SHA256_DIGEST_LENGTH)
@@ -366,6 +367,21 @@ settle(void)
 	}
 }
 
+/*
+ * Sileo tells by files like this one that /var/jb is Procursus. Without one it looks for mkdir, mv and rm in /bin,
+ * where iOS has none, and no source is ever loaded.
+ */
+static void
+make_known(void)
+{
+	int file = open(KNOWN, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+
+	say("%s: %s\n", KNOWN, file >= 0 ? "there" : strerror(errno));
+	if (file >= 0) {
+		close(file);
+	}
+}
+
 /* Tells LaunchServices of the applications in /var/jb; right after a start it may not listen yet. */
 static void
 register_applications(void)
@@ -432,6 +448,7 @@ main(int argc, char *argv[])
 	if (!install()) {
 		return 1;
 	}
+	make_known();
 	/* writes the package "firmware", which others depend on, into the database */
 	(void)run((const char *const[]){ "/var/jb/usr/libexec/firmware", NULL });
 	if (access(SETTLED, F_OK) != 0) {

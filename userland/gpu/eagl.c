@@ -3873,6 +3873,48 @@ poplar_gl_function_refused(unsigned function)
 	}
 }
 
+/*
+ * Stage 10C.32: App Library's boxes, and perhaps the tabs of Sileo, are draws that are left out. Each sort of them is
+ * said once, also without the census: by its function, its size in steps of 16, whether it has a picture, and into what.
+ */
+static bool
+missing_known(struct eagl *e, unsigned function)
+{
+	static uint64_t known[64];
+	static unsigned count;
+	const uint8_t *corners = e->arrays[0].pointer, *colour = e->arrays[1].pointer;
+	GLint viewport[4] = { 0, 0, 0, 0 };
+	float size[2] = { 0, 0 };
+	uint64_t sort;
+
+	if (count == sizeof(known) / sizeof(known[0])) {
+		return true;
+	}
+	if (corners != NULL && e->arrays[0].type == GL_FLOAT && e->arrays[0].size >= 2) {
+		float first[2], third[2];
+
+		memcpy(first, corners, sizeof(first));
+		memcpy(third, corners + 2 * (size_t)(e->arrays[0].stride ? e->arrays[0].stride : 4 * e->arrays[0].size), sizeof(third));
+		size[0] = third[0] > first[0] ? third[0] - first[0] : first[0] - third[0];
+		size[1] = third[1] > first[1] ? third[1] - first[1] : first[1] - third[1];
+	}
+	glGetIntegerv(GL_VIEWPORT, viewport);
+	sort = (uint64_t)function | (uint64_t)(e->bound[0] != 0) << 8 | (uint64_t)(e->colour != 0 && e->colour == e->bound[0]) << 9 |
+	    ((uint64_t)(size[0] < 4096 ? size[0] : 4096) >> 4) << 16 | ((uint64_t)(size[1] < 4096 ? size[1] : 4096) >> 4) << 28 |
+	    (uint64_t)((unsigned)viewport[2] & 0xfffu) << 40 | (uint64_t)((unsigned)viewport[3] & 0xfffu) << 52;
+	for (unsigned i = 0; i < count; i++) {
+		if (known[i] == sort) {
+			return true;
+		}
+	}
+	known[count++] = sort;
+	say("poplar-gl: [10C.32] a draw is left out, sort %u: function %u, picture %u%s, into picture %u, frame %u; colour (%#x, %d) "
+	    "%02x %02x %02x %02x\n", count, function, e->bound[0], e->colour != 0 && e->colour == e->bound[0] ? " (the one drawn into)" : "",
+	    e->colour, e->frames, (unsigned)e->arrays[1].type, (int)e->arrays[1].size, colour != NULL ? colour[0] : 0,
+	    colour != NULL ? colour[1] : 0, colour != NULL ? colour[2] : 0, colour != NULL ? colour[3] : 0);
+	return false;
+}
+
 static void
 census_draw(struct eagl *e, unsigned function, unsigned kind)
 {
@@ -3884,15 +3926,19 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 	if (frame_lines && function < 90) {
 		frame_noprog[function][kind]++;
 	}
-	if (!census_on || function >= 90) {
+	if (function >= 90 || (!census_on && kind != CENSUS_NOT_DRAWN)) {
 		return;
 	}
-	census[function].draws[kind]++;
-	census[function].lately[kind]++;
-	if (census[function].said & (1u << kind)) {
+	if (census_on) {
+		census[function].draws[kind]++;
+		census[function].lately[kind]++;
+		if (census[function].said & (1u << kind)) {
+			return;
+		}
+		census[function].said |= (uint8_t)(1u << kind);
+	} else if (missing_known(e, function)) {
 		return;
 	}
-	census[function].said |= (uint8_t)(1u << kind);
 	for (unsigned unit = 0; unit < 4; unit++) {
 		GLint width = 0, height = 0, format = 0;
 

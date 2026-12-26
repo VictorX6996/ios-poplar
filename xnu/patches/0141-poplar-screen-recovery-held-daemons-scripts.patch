@@ -1,0 +1,420 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b10a093..8a89430 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -667,12 +667,43 @@ exec_shell_imgact(struct image_params *imgp)
+ 	}
+ 	*interp = '\0';
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * poplar, Stage 10C.32: the scripts of Procursus' packages ask for /bin/sh and /usr/bin/env, which iOS has not.
++	 * If /var/jb has the one that is missing, it is that one.
++	 */
++	static const char elsewhere[] = "/var/jb";
++	const size_t more = sizeof(elsewhere) - 1;
++	size_t moved = 0;
++	const size_t named = strlen(imgp->ip_interp_buffer);
++	vnode_t there = NULLVP;
++
++	if (imgp->ip_interp_buffer[0] == '/' && strncmp(imgp->ip_interp_buffer, elsewhere, more) != 0 &&
++	    (size_t)(line_endp - line_startp) + more + 1 < sizeof(imgp->ip_interp_buffer)) {
++		if (vnode_lookup(imgp->ip_interp_buffer, 0, &there, imgp->ip_vfs_context) == 0) {
++			vnode_put(there);
++		} else {
++			memmove(imgp->ip_interp_buffer + more, imgp->ip_interp_buffer, named + 1);
++			memcpy(imgp->ip_interp_buffer, elsewhere, more);
++			if (vnode_lookup(imgp->ip_interp_buffer, 0, &there, imgp->ip_vfs_context) == 0) {
++				vnode_put(there);
++				moved = more;
++			} else {
++				memmove(imgp->ip_interp_buffer, imgp->ip_interp_buffer + more, named + 1);
++			}
++		}
++	}
++#endif
++
+ 	exec_reset_save_path(imgp);
+ 	exec_save_path(imgp, CAST_USER_ADDR_T(imgp->ip_interp_buffer),
+ 	    UIO_SYSSPACE, NULL);
+ 
+ 	/* Copy the entire interpreter + args for later processing into argv[] */
+ 	interp = imgp->ip_interp_buffer;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	interp += moved;
++#endif
+ 	for (ihp = line_startp; (ihp < line_endp); ihp++) {
+ 		*interp++ = *ihp;
+ 	}
+@@ -3397,6 +3428,52 @@ spawn_posix_cred_adopt(proc_t p,
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern volatile uint32_t sweet_screen_off;      /* bsd/dev/sweet_cpufreq.c */
++
++/*
++ * poplar, Stage 10C.32: these have no hardware to work with, end at once and are started again without end (lskdd
++ * every second or two). With the screen off that keeps the processors awake, so launchd's helper waits here before
++ * it becomes one of them: until the screen is on, but no longer than half a minute, for others may wait for them.
++ */
++#define SWEET_HOLD_SECONDS      30
++
++static void
++sweet_hold_start(proc_t p, user_addr_t path)
++{
++	static const char *const held[] = {
++		"/usr/libexec/lskdd", "/usr/sbin/fairplayd.H2", "/usr/sbin/bluetoothd", "/usr/libexec/driverkitd"
++	};
++	static uint32_t holds;
++	char name[32];
++	size_t length = 0;
++	int seconds = 0;
++
++	if (sweet_screen_off == 0 || strcmp(p->p_comm, "xpcproxy") != 0 ||
++	    copyinstr(path, name, sizeof(name), &length) != 0) {
++		return;
++	}
++	for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
++		if (strcmp(name, held[i]) != 0) {
++			continue;
++		}
++		while (sweet_screen_off != 0 && seconds < SWEET_HOLD_SECONDS) {
++			int error = tsleep(&holds, PWAIT | PCATCH, "sweethold", hz);
++
++			if (error != 0 && error != EWOULDBLOCK) {
++				break;          /* it is to end */
++			}
++			seconds++;
++		}
++		uint32_t n = os_atomic_inc(&holds, relaxed);
++		if (n <= 8 || n % 50 == 0) {
++			printf("SWEET: [10C.32] %s held back for %d s, the %u. time\n", name, seconds, n);
++		}
++		return;
++	}
++}
++#endif
++
+ /*
+  * posix_spawn
+  *
+@@ -3469,6 +3546,10 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 		struct vnode_attr origva;
+ 	} *__spawn_data;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_hold_start(p, uap->path);
++#endif
++
+ 	/*
+ 	 * Allocate a big chunk for locals instead of using stack since these
+ 	 * structures are pretty big.
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 950f6f8..473361a 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2371,6 +2371,7 @@ sweet_memfloor_apply(const char *name, int32_t *active, int32_t *inactive)
+ 	    strcmp(name, "installd") != 0 &&
+ 	    strcmp(name, "pkd") != 0 &&
+ 	    strcmp(name, "fileproviderd") != 0 &&
++	    strcmp(name, "driverkitd") != 0 &&          /* killed 70-250 ms after each start */
+ 	    strncmp(name, "containermanager", 16) != 0) {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bd36514..2bdc296 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -290,7 +290,11 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	bool restMap(void);
+ 	bool dsiCommand(uint8_t command, int parameter, bool lowPower);
+ 	bool picturesDone(void);
++	bool picturesMove(void);
++	void picturesReset(bool display);
++	bool picturesRecover(const char *when);
+ 	void picturesOn(void);
++	void picturesWatch(void);
+ 	bool panelSleep(void);
+ 	void panelWake(void);
+ 	void presenter(void);
+@@ -343,6 +347,7 @@ public:
+ 	IOBufferMemoryDescriptor *fDsiMem;
+ 	uint32_t      fDsiPhys;
+ 	uint32_t      fSyncWas, fRefreshWas;
++	uint32_t      fStuck;         /* looks in a row that could not get the pictures going again */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	bool          fWledReady;
+ 	uint16_t      fWledLevel;
+@@ -735,6 +740,7 @@ AppleCLCD::start(IOService *provider)
+ 	fLastTick = 0;
+ 	fPresenting = false;
+ 	fPresenterOn = false;
++	fStuck = 0;
+ 	fResting = false;
+ 	if (!(PE_parse_boot_argn("sweetfb_sync", &sync, sizeof(sync)) && sync != 0)) {
+ 		thread_t thread = THREAD_NULL;
+@@ -1834,16 +1840,31 @@ sweet_sync_thread(__unused void *parameter, __unused wait_result_t result)
+ #define SWEET_DSI0_PA           0x0c994000ULL
+ #define DSI_CTRL                (0x004 / 4)     /* bit 0: on, bit 2: command mode */
+ #define DSI_STATUS              (0x008 / 4)     /* bit 2: a picture is on its way */
++#define DSI_FIFO                (0x00c / 4)
+ #define DSI_DMA_CTRL            (0x03c / 4)     /* bit 28: the command is in memory, bit 26: at low speed */
+ #define DSI_DMA_BASE            (0x048 / 4)
+ #define DSI_DMA_LENGTH          (0x04c / 4)
++#define DSI_PANEL_ERRORS        (0x068 / 4)     /* what the panel complained of */
+ #define DSI_TRIG_CTRL           (0x084 / 4)     /* bits 0-2: who starts a command, 4: we do */
+ #define DSI_DMA_TRIGGER         (0x090 / 4)
++#define DSI_LANES               (0x0a8 / 4)
++#define DSI_WIRE_ERRORS         (0x0b4 / 4)
++#define DSI_TIMEOUTS            (0x0c0 / 4)
+ #define DSI_INT_CTRL            (0x110 / 4)     /* bit 0: the command is sent */
++#define DSI_INT_PICTURE         0x500u          /* a picture is sent */
+ #define DSI_INT_STATUS          0x51115501u     /* its bits that are cleared by writing them */
++#define DSI_RESET               (0x118 / 4)
++#define DSI_CLOCKS              (0x11c / 4)
++#define DSI_CLOCKS_ALL          0x23fu
++#define DSI_CLOCKS_RUN          (0x120 / 4)
+ #define DSI_TPG_CTRL            (0x15c / 4)
++#define CTL_FLUSH               (0x018 / 4)
++#define CTL_START               (0x01c / 4)
++#define CTL_RESET               (0x030 / 4)
++#define CTL_FLUSH_ALL           0x20041u        /* VIG_0, the mixer and the CTL itself */
+ #define PP_REFRESH              (0x030 / 4)     /* bit 31: the last picture is sent again and again */
+ #define REST_AFTER_MS           1500u
++#define WATCH_EVERY_MS          2000u
+ #define REST_NOT_BEFORE_MS      90000u          /* the panel's pulse is still being looked at (sweet_sync_thread) */
+ 
+ static inline void
+@@ -1926,25 +1947,126 @@ AppleCLCD::picturesDone(void)
+ 	return quiet >= 5;
+ }
+ 
++/*
++ * Are pictures sent, one after another? "Busy" alone does not say so: in Stage 10C.31 the DSI stayed busy with one
++ * picture for good, and the panel went on showing an old one while iOS ran. Two have to end within 100 ms (six are due).
++ */
++bool
++AppleCLCD::picturesMove(void)
++{
++	uint32_t rest = fDsi[DSI_INT_CTRL] & ~DSI_INT_STATUS, ended = 0;
++	bool busy = false;
++
++	sweet_put(&fDsi[DSI_INT_CTRL], rest | DSI_INT_PICTURE);
++	for (int i = 0; i < 100 && ended < 2; i++) {
++		IOSleep(1);
++		bool now = (fDsi[DSI_STATUS] & 4u) != 0, said = (fDsi[DSI_INT_CTRL] & 0x100u) != 0;
++		if (said) {
++			sweet_put(&fDsi[DSI_INT_CTRL], rest | DSI_INT_PICTURE);
++		}
++		ended += said || (busy && !now) ? 1 : 0;
++		busy = now;
++	}
++	return ended >= 2;
++}
++
++/* The DSI forgets the picture it is stuck in, and the display too if asked; their settings stay. Nothing is sent after it. */
++void
++AppleCLCD::picturesReset(bool display)
++{
++	uint32_t control = fDsi[DSI_CTRL], clocks = fDsi[DSI_CLOCKS];
++
++	sweet_put(&fPingpong[PP_REFRESH], 0);
++	if (display) {
++		sweet_put(&fCtl0[CTL_RESET], 1);
++		for (int i = 0; i < 20 && (fCtl0[CTL_RESET] & 1u) != 0; i++) {
++			IOSleep(1);
++		}
++	}
++	sweet_put(&fDsi[DSI_CTRL], control & ~1u);
++	sweet_put(&fDsi[DSI_CLOCKS], clocks | DSI_CLOCKS_ALL);  /* it is only reset while they run */
++	sweet_put(&fDsi[DSI_RESET], 1);
++	IOSleep(20);
++	sweet_put(&fDsi[DSI_RESET], 0);
++	sweet_put(&fDsi[DSI_CLOCKS], clocks);
++	sweet_put(&fDsi[DSI_CTRL], control);
++	if (display) {
++		sweet_put(&fCtl0[CTL_FLUSH], CTL_FLUSH_ALL);    /* taken with the next picture */
++	}
++}
++
++/* No picture ends: reset what sends them until they do. */
++bool
++AppleCLCD::picturesRecover(const char *when)
++{
++	static uint32_t lines;
++	bool say = lines++ < 40;
++	uint32_t line = fPingpong[0x14 / 4], rounds = 0;
++	bool good = false;
++
++	if (say) {
++		IOLog("SWEET FB: [10C.32] NO PICTURES GO TO THE PANEL (%s): DSI ctrl %#x status %#x fifo %#x panel %#x wires %#x "
++		    "timeouts %#x int %#x clocks %#x/%#x lanes %#x\n", when, fDsi[DSI_CTRL], fDsi[DSI_STATUS], fDsi[DSI_FIFO],
++		    fDsi[DSI_PANEL_ERRORS], fDsi[DSI_WIRE_ERRORS], fDsi[DSI_TIMEOUTS], fDsi[DSI_INT_CTRL], fDsi[DSI_CLOCKS],
++		    fDsi[DSI_CLOCKS_RUN], fDsi[DSI_LANES]);
++		IOSleep(3);
++		IOLog("SWEET FB: [10C.32] ... counter %#x, line %#x then %#x, sent %#x, again %#x; CTL flush %#x\n", fPingpong[1], line,
++		    fPingpong[0x14 / 4], fPingpong[0x28 / 4], fPingpong[PP_REFRESH], fCtl0[CTL_FLUSH]);
++	}
++	while (!good && rounds < 3) {
++		bool display = rounds++ > 0;
++
++		picturesReset(display);
++		sweet_put(&fPingpong[1], fSyncWas);
++		sweet_put(&fPingpong[PP_REFRESH], fRefreshWas);
++		sweet_put(&fCtl0[CTL_START], 1);
++		good = picturesMove();
++	}
++	if (say) {
++		IOLog("SWEET FB: [10C.32] pictures %s after %u resets (status %#x)\n", good ? "GO AGAIN" : "DO NOT GO", rounds,
++		    fDsi[DSI_STATUS]);
++	}
++	return good;
++}
++
+ /* The display sends its picture again and again, as the boot loader set it up; looked at whether it does. */
+ void
+ AppleCLCD::picturesOn(void)
+ {
+-	uint32_t seen = 0, tries = 0;
++	bool good = false;
+ 
+ 	sweet_put(&fPingpong[1], fSyncWas);
+ 	sweet_put(&fPingpong[PP_REFRESH], fRefreshWas);
+-	while (seen < 5 && tries++ < 4) {
+-		sweet_put(&fCtl0[0x1c / 4], 1);
+-		seen = 0;
+-		for (int i = 0; i < 60; i++) {
+-			seen += (fDsi[DSI_STATUS] & 4u) != 0 ? 1 : 0;
+-			IOSleep(1);
+-		}
++	for (int tries = 0; tries < 2 && !good; tries++) {
++		sweet_put(&fCtl0[CTL_START], 1);
++		good = picturesMove();
+ 	}
+-	if (seen < 5 || tries > 1) {
+-		IOLog("SWEET FB: [10C.31] pictures sent again: seen at %u of 60 looks, started %u times\n", seen, tries);
++	fStuck = good || picturesRecover("switched on") ? 0 : 1;
++}
++
++/* A look now and then while the screen is on. Two bad ones in a row, for this thread may have been kept waiting. */
++void
++AppleCLCD::picturesWatch(void)
++{
++	if (picturesMove() || picturesMove()) {
++		fStuck = 0;
++		return;
+ 	}
++	IOLockLock(fLock);
++	fResting = true;                /* no new picture meanwhile */
++	for (int i = 0; i < 200 && (fPresenting || fOutstanding); i++) {
++		IOLockUnlock(fLock);
++		IOSleep(1);
++		IOLockLock(fLock);
++	}
++	IOLockUnlock(fLock);
++	fStuck = picturesRecover("while the screen is on") ? 0 : fStuck + 1;
++	IOLockLock(fLock);
++	fResting = false;
++	fDirty = fDirty || !fPowerOff;
++	IOLockWakeup(fLock, &fDirty, false);
++	IOLockUnlock(fLock);
++	applyBacklight();
+ }
+ 
+ bool
+@@ -1957,8 +2079,11 @@ AppleCLCD::panelSleep(void)
+ 	IOSleep(40);
+ 	if (!picturesDone()) {
+ 		IOLog("SWEET FB: [10C.31] the pictures do not stop (status %#x)\n", fDsi[DSI_STATUS]);
+-		picturesOn();
+-		return false;
++		picturesReset(true);
++		if (!picturesDone()) {
++			picturesOn();
++			return false;
++		}
+ 	}
+ 	if (!dsiCommand(0x28, -1, false)) {             /* display off */
+ 		picturesOn();
+@@ -1985,7 +2110,10 @@ AppleCLCD::panelWake(void)
+ 	sweet_put(&fPingpong[1], fSyncWas);
+ 	sweet_put(&fCtl0[0x1c / 4], 1);                 /* one picture, it may have lost its own */
+ 	IOSleep(35);
+-	(void)picturesDone();
++	if (!picturesDone()) {
++		IOLog("SWEET FB: [10C.32] the first picture after the sleep does not end (status %#x)\n", fDsi[DSI_STATUS]);
++		picturesReset(true);
++	}
+ 	for (int tries = 0; tries < 3 && !dsiCommand(0x29, -1, true); tries++) {        /* display on */
+ 		IOSleep(5);
+ 	}
+@@ -2002,6 +2130,7 @@ void
+ AppleCLCD::rest(void)
+ {
+ 	bool panel = false, mapped = false;
++	uint32_t failed = 0;
+ 
+ 	for (;;) {
+ 		AbsoluteTime until = 0;
+@@ -2009,7 +2138,20 @@ AppleCLCD::rest(void)
+ 
+ 		IOLockLock(fLock);
+ 		while (!fPowerOff) {
+-			IOLockSleep(fLock, &fPowerOff, THREAD_UNINT);
++			if (!panel) {
++				IOLockSleep(fLock, &fPowerOff, THREAD_UNINT);
++				continue;
++			}
++			/* after the first rest: do pictures still arrive? less often where nothing helps */
++			clock_interval_to_deadline(WATCH_EVERY_MS << (fStuck < 5u ? fStuck : 5u), kMillisecondScale, &until);
++			while (!fPowerOff && mach_absolute_time() < until) {
++				(void)IOLockSleepDeadline(fLock, &fPowerOff, until, THREAD_UNINT);
++			}
++			if (!fPowerOff) {
++				IOLockUnlock(fLock);
++				picturesWatch();
++				IOLockLock(fLock);
++			}
+ 		}
+ 		clock_interval_to_deadline(REST_AFTER_MS, kMillisecondScale, &until);
+ 		while (fPowerOff && mach_absolute_time() < until) {
+@@ -2032,8 +2174,8 @@ AppleCLCD::rest(void)
+ 			panel = restMap();
+ 		}
+ 		bool slept = panel && panelSleep();
+-		if (!slept) {
+-			panel = false;          /* once is enough: from now on as before */
++		if (!slept && ++failed >= 3u) {
++			panel = false;          /* often enough: from now on as before */
+ 		}
+ 		IOLockLock(fLock);
+ 		while (fPowerOff) {
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 59641b5..da64e52 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1005,7 +1005,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ {
+ 	vm_map_t map = get_task_map(task);
+ 	uint64_t slide = 0;
+-	int tn = 0;
++	int tn = 0, all = 0;
+ 	thread_t thread;
+ 	vm_shared_region_t sr = vm_shared_region_get(task);
+ 
+@@ -1022,6 +1022,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 		int n;
+ 		uint64_t fp;
+ 
++		if (strcmp(name, "ReportCrash") == 0) {
++			/* Stage 10C.32: it uses 7-14% of a core for good, and all its threads seem to wait */
++			struct recount_times_mach times = recount_thread_times(thread);
++
++			printf("SMP %s thread %d: id %llu ran %llu user %llu system ticks, state %#x, waits for %#llx, goes on at %#llx\n",
++			    name, all++, thread->thread_id, times.rtm_user, times.rtm_system, thread->state,
++			    (uint64_t)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event), (uint64_t)VM_KERNEL_UNSLIDE(thread->continuation));
++		}
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}

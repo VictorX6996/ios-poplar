@@ -1,0 +1,52 @@
+diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
+index f4d5a0b..0422fc5 100644
+--- a/bsd/dev/sweet_poplar_adsp.c
++++ b/bsd/dev/sweet_poplar_adsp.c
+@@ -3147,7 +3147,8 @@ codec_say(void)
+  * the samples, and in the last quarter of the tries until one does. The amplifiers are off meanwhile.
+  *
+  * Whether opening again can work at all is settled when the codec starts: within 2 tries, or never in 24
+- * (Stage 10C.25: two boots without sound, then one with). So what iOS plays gives up after 4, and the
++ * (Stage 10C.25: two boots without sound, then one with). A start that was good only at the 2nd try
++ * had no faults and still no sound (Stage 10C.30, seen once). So what iOS plays gives up after 1, and the
+  * codec starts over from its reset (play_music()); only after PORT_REFUSALS of those is less enough.
+  */
+ static bool
+@@ -3159,7 +3160,7 @@ ports_well(uint32_t most)
+ 	bool strict = music.on && music.refusals < PORT_REFUSALS;
+ 
+ 	if (strict) {
+-		most = 4;
++		most = 1;
+ 	}
+ 	if (!ports_look(20, &faults)) {
+ 		return false;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 24db833..b10a093 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6464,6 +6464,24 @@ exec_check_permissions(struct image_params *imgp)
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * poplar, Stage 10C.31: the installer of the package manager is started by backboardd, which is not root
++	 * (user 501), and has to be root. It takes no arguments from others and does one fixed thing.
++	 */
++	if (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_namelen == 9 &&
++	    strncmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "poplar-jb", 9) == 0 && (p->p_lflag & P_LTRACED) == 0) {
++		char path[64];
++		int length = sizeof(path);
++
++		if (vn_getpath(vp, path, &length) == 0 && strcmp(path, "/poplar/bin/poplar-jb") == 0) {
++			vap->va_mode |= VSUID | VSGID;
++			vap->va_uid = 0;
++			vap->va_gid = 0;
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Disable _POSIX_SPAWN_ALLOW_DATA_EXEC and _POSIX_SPAWN_DISABLE_ASLR
+ 	 * flags for setuid/setgid binaries.

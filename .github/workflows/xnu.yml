@@ -292,6 +292,7 @@ jobs:
           grep -q 'libpoplar-tweaks.dylib \*app' xnu/bsd/kern/kern_exec.c
           grep -q '\[10C.30\] a token, taken as' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '\[10C.31\] the screen rested for' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '/poplar/bin/poplar-jb' xnu/bsd/kern/kern_exec.c
           grep -q 'MUSIC_LATE_MS' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q '\[10C.26\] the codec starts over' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp

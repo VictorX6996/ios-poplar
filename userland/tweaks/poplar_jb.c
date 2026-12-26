@@ -419,10 +419,12 @@ main(int argc, char *argv[])
 	if (argc == 4 && strcmp(argv[1], "unpack") == 0) {
 		return unpack(argv[2], argv[3]) ? 0 : 1;
 	}
-	if (argc != 1 || geteuid() != 0) {
-		say("to be started without arguments, as root\n");
+	/* backboardd, which starts this, is user 501; the kernel makes this program root (xnu/patches/0140) */
+	if (argc != 1 || geteuid() != 0 || setgid(0) != 0 || setuid(0) != 0 || getuid() != 0 || getgid() != 0) {
+		say("to be started without arguments, as root: user %d, %d, group %d\n", (int)getuid(), (int)geteuid(), (int)getgid());
 		return 2;
 	}
+	say("started\n");
 	if (!first_this_boot()) {
 		return 0;
 	}

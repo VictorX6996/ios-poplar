@@ -294,6 +294,8 @@ jobs:
           grep -q '\[10C.31\] the screen rested for' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q '/poplar/bin/poplar-jb' xnu/bsd/kern/kern_exec.c
           grep -q 'NO PICTURES GO TO THE PANEL' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q '\[10C.33\] %s: SMMU faults' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c
           grep -q 'sweet_hold_start(p, uap->path)' xnu/bsd/kern/kern_exec.c
           grep -q '"driverkitd"' xnu/bsd/kern/kern_memorystatus.c
           grep -q 'MUSIC_LATE_MS' xnu/bsd/dev/sweet_poplar_adsp.c

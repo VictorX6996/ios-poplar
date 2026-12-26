@@ -3877,19 +3877,107 @@ poplar_gl_function_refused(unsigned function)
  * Stage 10C.32: App Library's boxes, and perhaps the tabs of Sileo, are draws that are left out. Each sort of them is
  * said once, also without the census: by its function, its size in steps of 16, whether it has a picture, and into what.
  */
+/* A new sort of something (Stage 10C.33): one line a second, up to 40 saved, so that what comes late is said too. */
 static bool
-missing_known(struct eagl *e, unsigned function)
+sort_new(uint64_t sort)
 {
-	static uint64_t known[64];
-	static unsigned count;
+	static uint64_t known[1024], since;
+	static unsigned count, lines = 40;
+	uint64_t now = now_us();
+
+	for (unsigned i = 0; i < count; i++) {
+		if (known[i] == sort) {
+			return false;
+		}
+	}
+	if (since == 0 || now - since > 1000000) {
+		unsigned more = since == 0 ? 0 : (now - since) / 1000000 > 40 ? 40 : (unsigned)((now - since) / 1000000);
+
+		lines = lines + more > 40 ? 40 : lines + more;
+		since = now;
+	}
+	if (count == sizeof(known) / sizeof(known[0]) || lines == 0) {
+		return false;
+	}
+	lines--;
+	known[count++] = sort;
+	return true;
+}
+
+/*
+ * Stage 10C.33: the package icons in Sileo are striped. Each sort of picture handed over is said once, with its rows, and
+ * how much one row differs from the next against how much one pixel differs from its neighbour: a picture that is
+ * striped before we have it has far more of the first (about the same in a good one).
+ */
+static void
+picture_said(const char *how, unsigned id, GLenum internal, GLenum format, GLenum type, GLsizei width, GLsizei height,
+    const uint8_t *pixels, size_t row, bool bytes, IOSurfaceRef surface)
+{
+	uint64_t down = 0, across = 0, sort = 1469598103934665603ull;
+	const uint64_t parts[] = { (uint8_t)how[0], internal, format, type, (uint64_t)width, (uint64_t)height, row };
+
+	if (width < 24 || height < 24) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		sort = (sort ^ parts[i]) * 1099511628211ull;
+	}
+	if (!sort_new(sort)) {
+		return;
+	}
+	/* (locked only for the few that are said) */
+	bool locked = surface != NULL && bytes && width <= (GLsizei)IOSurfaceGetWidth(surface) &&
+	    height <= (GLsizei)IOSurfaceGetHeight(surface) && IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0;
+
+	if (locked) {
+		pixels = IOSurfaceGetBaseAddress(surface);
+	}
+	if (pixels != NULL && bytes && row >= 4 * (size_t)width) {
+		for (GLsizei y = 0; y + 1 < height; y += 1 + height / 64) {
+			for (GLsizei x = 0; x + 1 < width; x += 1 + width / 64) {
+				const uint8_t *at = pixels + (size_t)y * row + 4 * (size_t)x;
+
+				for (unsigned c = 0; c < 3; c++) {
+					across += (uint64_t)abs(at[c] - at[c + 4]);
+					down += (uint64_t)abs(at[c] - at[c + row]);
+				}
+			}
+		}
+	}
+	if (locked) {
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	}
+	say("poplar-gl: [10C.33] picture %s %u: %d x %d, %#x %#x %#x, rows of %zu bytes; row to row %llu, pixel to pixel %llu\n", how, id,
+	    width, height, (unsigned)internal, (unsigned)format, (unsigned)type, row, (unsigned long long)down,
+	    (unsigned long long)across);
+}
+
+/* The same for one given from memory. (With a buffer bound, it is an offset and no address.) */
+static void
+picture_given(const char *how, struct eagl *e, GLint level, GLenum internal, GLenum format, GLenum type, GLsizei width, GLsizei height,
+    const void *pixels)
+{
+	GLint row_length = 0, alignment = 4, buffer = 0;
+	bool bytes = type == GL_UNSIGNED_BYTE && (format == GL_RGBA || format == 0x80e1 /* GL_BGRA */);
+
+	if (pixels == NULL || level != 0 || width < 24 || height < 24) {
+		return;
+	}
+	glGetIntegerv(0x88ef /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &buffer);
+	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
+	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+	picture_said(how, e->unit < 8 ? e->bound[e->unit] : 0, internal, format, type, width, height, buffer == 0 ? pixels : NULL,
+	    bytes ? 4 * (size_t)(row_length != 0 ? row_length : width) : (size_t)row_length << 8 | (size_t)alignment, bytes, NULL);
+}
+
+static bool
+missing_known(struct eagl *e, unsigned function, unsigned kind)
+{
 	const uint8_t *corners = e->arrays[0].pointer, *colour = e->arrays[1].pointer;
 	GLint viewport[4] = { 0, 0, 0, 0 };
 	float size[2] = { 0, 0 };
 	uint64_t sort;
 
-	if (count == sizeof(known) / sizeof(known[0])) {
-		return true;
-	}
 	if (corners != NULL && e->arrays[0].type == GL_FLOAT && e->arrays[0].size >= 2) {
 		float first[2], third[2];
 
@@ -3902,14 +3990,12 @@ missing_known(struct eagl *e, unsigned function)
 	sort = (uint64_t)function | (uint64_t)(e->bound[0] != 0) << 8 | (uint64_t)(e->colour != 0 && e->colour == e->bound[0]) << 9 |
 	    ((uint64_t)(size[0] < 4096 ? size[0] : 4096) >> 4) << 16 | ((uint64_t)(size[1] < 4096 ? size[1] : 4096) >> 4) << 28 |
 	    (uint64_t)((unsigned)viewport[2] & 0xfffu) << 40 | (uint64_t)((unsigned)viewport[3] & 0xfffu) << 52;
-	for (unsigned i = 0; i < count; i++) {
-		if (known[i] == sort) {
-			return true;
-		}
+	sort ^= (uint64_t)kind << 10 | (uint64_t)1 << 13;
+	if (!sort_new(sort)) {
+		return true;
 	}
-	known[count++] = sort;
-	say("poplar-gl: [10C.32] a draw is left out, sort %u: function %u, picture %u%s, into picture %u, frame %u; colour (%#x, %d) "
-	    "%02x %02x %02x %02x\n", count, function, e->bound[0], e->colour != 0 && e->colour == e->bound[0] ? " (the one drawn into)" : "",
+	say("poplar-gl: [10C.33] a draw %s: function %u, picture %u%s, into picture %u, frame %u; colour (%#x, %d) "
+	    "%02x %02x %02x %02x\n", kind == CENSUS_NOT_DRAWN ? "is left out" : "without a program", function, e->bound[0], e->colour != 0 && e->colour == e->bound[0] ? " (the one drawn into)" : "",
 	    e->colour, e->frames, (unsigned)e->arrays[1].type, (int)e->arrays[1].size, colour != NULL ? colour[0] : 0,
 	    colour != NULL ? colour[1] : 0, colour != NULL ? colour[2] : 0, colour != NULL ? colour[3] : 0);
 	return false;
@@ -3926,7 +4012,7 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 	if (frame_lines && function < 90) {
 		frame_noprog[function][kind]++;
 	}
-	if (function >= 90 || (!census_on && kind != CENSUS_NOT_DRAWN)) {
+	if (function >= 90) {
 		return;
 	}
 	if (census_on) {
@@ -3936,7 +4022,7 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 			return;
 		}
 		census[function].said |= (uint8_t)(1u << kind);
-	} else if (missing_known(e, function)) {
+	} else if (missing_known(e, function, kind)) {
 		return;
 	}
 	for (unsigned unit = 0; unit < 4; unit++) {
@@ -5227,6 +5313,7 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		group_forget(e, e->bound[e->unit]);
 	}
+	picture_given("whole", e, level, (GLenum)internal, format, type, width, height, pixels);
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
 	if (began != 0 && now_us() - began >= slow_calls_us) {
@@ -5254,6 +5341,7 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 		group_read(e, e->bound[e->unit]);
 		group_forget(e, e->bound[e->unit]);
 	}
+	picture_given("part", e, level, 0, format, type, width, height, pixels);
 	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
 	EAGL_LEAVE(e, 0x9a0);
 }
@@ -5930,6 +6018,10 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		surface_to_texture(e, image);
 	}
 	e->attaching += now_us() - began;
+	if (IOSurfaceGetPlaneCount(surface) == 0) {
+		picture_said("surface", IOSurfaceGetID(surface), (GLenum)internal, IOSurfaceGetPixelFormat(surface), (GLenum)type, width,
+		    height, NULL, IOSurfaceGetBytesPerRow(surface), IOSurfaceGetPixelFormat(surface) == 0x42475241 /* 'BGRA' */, surface);
+	}
 	static unsigned videos, backgrounds;
 	size_t planes = IOSurfaceGetPlaneCount(surface);
 	if ((planes > 1 && videos++ < 64) || (!planes && layer_probe && width >= 700 && height >= 700 && backgrounds++ < 24)) {

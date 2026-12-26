@@ -212,10 +212,10 @@ index a148608..a1b5992 100644
  	if (!pok && !gok) {
 diff --git a/bsd/dev/sweet_poplar_touch.c b/bsd/dev/sweet_poplar_touch.c
 new file mode 100644
-index 0000000..f13780d
+index 0000000..09d04f7
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_touch.c
-@@ -0,0 +1,2557 @@
+@@ -0,0 +1,2558 @@
 +/*
 + * poplar (Sony Xperia XZ1 / MSM8998): Synaptics ClearPad S332U touch on
 + * BLSP1 QUP5 I2C (base 0x0c179000). Active-low IRQ/ATTN on TLMM GPIO 125,
@@ -2556,7 +2556,7 @@ index 0000000..f13780d
 +		touch_wait(30);
 +		good = qup_i2c_read(st.i2c_addr, st.f01_data_base, &state, 1) == 0 && (state & 0x40u) == 0 ? good + 1u : 0;
 +	}
-+	printf("SWEET TOUCH: [10C.36] after the reset it %s after %llu ms (state %#x)\n", good >= 2u ? "answers" : "does NOT answer",
++	printf("SWEET TOUCH: [10C.38] awake again it %s after %llu ms (state %#x)\n", good >= 2u ? "answers" : "does NOT answer",
 +	    (unsigned long long)(touch_uptime_ms() - from), state);
 +	if (good < 2u) {
 +		touch_gpio(TOUCH_PIN_RESET, 0, 0, 0, true, false);
@@ -2733,9 +2733,10 @@ index 0000000..f13780d
 +			continue;
 +		}
 +		if (back != sweet_screen_back || told) {
-+			if (back != sweet_screen_back) {
-+				touch_return();
++			if (back == sweet_screen_back) {
++				synaptics_config_f01();         /* it slept by itself: awake again, and does it answer? */
 +			}
++			touch_return();
 +			back = sweet_screen_back;
 +			told = false;
 +			synaptics_config_f01();

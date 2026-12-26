@@ -1881,7 +1881,7 @@ station_saves(struct lx_radio *radio, bool on)
 	radio->hw.conf.dynamic_ps_timeout = 100;	/* ms without a frame, and it sleeps */
 	vif->cfg.ps = on;
 	bss_changed(radio, BSS_CHANGED_PS);
-	printf("lx: [10C.36] the radio %s\n", on ? "sleeps between the beacons" : "stays awake");
+	lx_tell("lx: [10C.36] the radio %s\n", on ? "sleeps between the beacons" : "stays awake");
 }
 
 /* Everything a join has made, undone in mac80211's order; as far as it got. */

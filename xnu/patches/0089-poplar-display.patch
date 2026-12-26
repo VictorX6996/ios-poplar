@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..4636e46 100644
+index a62416c..1ea40bd 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -236,7 +236,7 @@ index a62416c..4636e46 100644
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -96,36 +277,223 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -96,36 +277,224 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
  	uint64_t            fVsyncCount;
@@ -391,8 +391,9 @@ index a62416c..4636e46 100644
 +/* Stage 10C.31, what rests with the screen off: 1 processors (no faster than 1056 MHz), 2 the GPU, 4 the panel */
 +/* bits: 1 the processors, 2 the GPU, 4 the panel (not since Stage 10C.33: the display hung after its pictures were stopped),
 + * 8 less asked of the RPM (Stage 10C.34), 16 one part off after another, once, to measure them (Stages 10C.35 and 36),
-+ * 32 Wi-Fi saves power (Stage 10C.36). The panel sleeps again since Stage 10C.36: it is reset when it wakes. */
-+static TUNABLE(uint32_t, gScreenRest, "screen_rest", 63);
++ * 32 Wi-Fi saves power (Stage 10C.36). The panel (reset when it wakes since Stage 10C.36) stays awake again since Stage
++ * 10C.38: the DSI still hung after its pictures were stopped. */
++static TUNABLE(uint32_t, gScreenRest, "screen_rest", 59);
 +extern "C" volatile uint32_t sweet_screen_off, sweet_screen_back;       /* bsd/dev/sweet_cpufreq.c */
 +extern "C" bool poplar_gpu_rest(void);
 +extern "C" int hakios_sta_rest(bool rest);
@@ -462,7 +463,7 @@ index a62416c..4636e46 100644
  class IOMobileFramebufferUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
  
-@@ -149,6 +517,54 @@ public:
+@@ -149,6 +518,54 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -517,7 +518,7 @@ index a62416c..4636e46 100644
  bool
  AppleCLCD::start(IOService *provider)
  {
-@@ -157,6 +573,10 @@ AppleCLCD::start(IOService *provider)
+@@ -157,6 +574,10 @@ AppleCLCD::start(IOService *provider)
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -528,7 +529,7 @@ index a62416c..4636e46 100644
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
  	fWidth = (uint32_t)video.v_width;
-@@ -176,48 +596,405 @@ AppleCLCD::start(IOService *provider)
+@@ -176,48 +597,405 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -941,7 +942,7 @@ index a62416c..4636e46 100644
  	IOLockLock(fb->fLock);
  	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
-@@ -225,38 +1002,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -225,38 +1003,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -1022,7 +1023,7 @@ index a62416c..4636e46 100644
  }
  
  void
-@@ -275,7 +1079,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
+@@ -275,7 +1080,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
  	if (i != (unsigned int)-1) {
  		fClients->removeObject(i);
  	}
@@ -1038,7 +1039,7 @@ index a62416c..4636e46 100644
  }
  
  static uint32_t
-@@ -286,119 +1098,2008 @@ get32(const uint8_t *p, uint32_t off)
+@@ -286,119 +1099,2009 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -2392,17 +2393,18 @@ index a62416c..4636e46 100644
 +}
 +
 +/*
-+ * Stages 10C.35 and 36: what the parts that stay on cost. With the cable out, the panel asleep and all of the above down,
++ * Stages 10C.35 and 36: what the parts that stay on cost. With the cable out and all of the above down,
 + * one more goes off every two minutes and stays off, and the current of each two minutes is said at the end. Until it was
 + * done once in a boot. (Stage 10C.35 found: Wi-Fi awake 65 mA, sound 2, the GPU's power 8, the panel 88, 411 left.)
 + * Wi-Fi is only awake in the second of them, to compare; what is new to the phone comes last, and each is said when it ends.
++ * The display's clocks only go off with the panel asleep: no such turn without.
 + */
 +#define SHARE_FIRST_S           30u
 +#define SHARE_EACH_S            120u
 +#define SHARE_SETTLE_S          25u             /* so long after a change nothing is counted: the gauge is read every 10 s */
 +#define SAVE_AFTER_S            5u              /* Wi-Fi saves power that long after the screen went off */
 +enum { SHARE_ALL, SHARE_AWAKE, SHARE_TOUCH, SHARE_WIFI, SHARE_CLOCKS, SHARES };
-+static const char *const kShares[SHARES] = { "the panel off, Wi-Fi saves power", "the panel off, Wi-Fi awake", "Wi-Fi saves power, touch off",
++static const char *const kShares[SHARES] = { "Wi-Fi saves power", "Wi-Fi awake", "Wi-Fi saves power, touch off",
 +	"also Wi-Fi off", "also the display's clocks off" };
 +static struct {
 +	unsigned at;                    /* the last one that went off */
@@ -2421,9 +2423,9 @@ index a62416c..4636e46 100644
 +}
 +
 +static void
-+share_say(unsigned i)
++share_say(unsigned i, bool slept)
 +{
-+	IOLog("SWEET FB: [10C.37] MEASURED %u, %s: %d mA (%d looks)\n", i, kShares[i],
++	IOLog("SWEET FB: [10C.38] MEASURED %u, %s, panel %s: %d mA (%d looks)\n", i, kShares[i], slept ? "asleep" : "awake",
 +	    gShare.count[i] != 0 ? gShare.sum[i] / gShare.count[i] : 0, gShare.count[i]);
 +}
 +
@@ -2456,9 +2458,9 @@ index a62416c..4636e46 100644
 +	uint32_t in = (seconds - SHARE_FIRST_S) % SHARE_EACH_S;
 +	unsigned turn = (seconds - SHARE_FIRST_S) / SHARE_EACH_S;
 +
-+	if (turn >= SHARES) {
++	if (turn >= (slept ? SHARES : SHARE_CLOCKS)) {
 +		gShare.done = true;
-+		share_say(gShare.at);
++		share_say(gShare.at, slept);
 +		return;
 +	}
 +	if (in < SHARE_SETTLE_S) {
@@ -2471,7 +2473,7 @@ index a62416c..4636e46 100644
 +	if (turn <= gShare.at) {
 +		return;
 +	}
-+	share_say(gShare.at);
++	share_say(gShare.at, slept);
 +	gShare.at = turn;
 +	IOLog("SWEET FB: [10C.36] after %u s with the screen off: %s\n", seconds, kShares[turn]);
 +	switch (turn) {
@@ -2479,7 +2481,7 @@ index a62416c..4636e46 100644
 +		sweet_touch_sleeps = 1;
 +		break;
 +	case SHARE_CLOCKS:
-+		if (!slept || !display_clocks_off()) {
++		if (!display_clocks_off()) {
 +			IOLog("SWEET FB: [10C.36] the display's clocks stay\n");
 +		}
 +		break;
@@ -3116,7 +3118,7 @@ index a62416c..4636e46 100644
  }
  
  bool
-@@ -519,6 +3220,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -519,6 +3222,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
@@ -3134,7 +3136,7 @@ index a62416c..4636e46 100644
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
-@@ -535,17 +3247,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,17 +3249,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -3230,7 +3232,7 @@ index a62416c..4636e46 100644
  	default:
  		break;
  	}
-@@ -568,4 +3356,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +3358,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

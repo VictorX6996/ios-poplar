@@ -48,7 +48,7 @@ static void
 say(const char *format, ...)
 {
 	char line[400];
-	int at = snprintf(line, sizeof(line), "poplar-why: [10C.49] %s: ", way_name);
+	int at = snprintf(line, sizeof(line), "poplar-why: [10C.51] %s: ", way_name);
 	va_list list;
 
 	va_start(list, format);
@@ -545,6 +545,27 @@ out:
 	free(other);
 }
 
+/* rwa_fetch_counts() of air_metal.h: what Metal's shaders read back of what they draw into, by copies. All 0 with OpenGL. */
+struct copies {
+	uint64_t made, kept, pixels;
+};
+
+static struct copies
+count_copies(void)
+{
+	void *library = dlopen("/poplar/lib/libpoplar-metal-air.dylib", RTLD_NOW | RTLD_NOLOAD);
+	void (*ask)(struct copies *) = library ? (void (*)(struct copies *))dlsym(library, "rwa_fetch_counts") : NULL;
+	struct copies counts = { 0, 0, 0 };
+
+	if (ask != NULL) {
+		ask(&counts);
+	}
+	if (library != NULL) {
+		dlclose(library);
+	}
+	return counts;
+}
+
 int
 ca_compare(const char *way)
 {
@@ -577,6 +598,7 @@ ca_compare(const char *way)
 			draw.renderer.layer = root;
 			draw.renderer.bounds = root.bounds;
 			[CATransaction commit];
+			struct copies before = count_copies();
 			for (unsigned i = 0; i < FRAMES; i++) {
 				@autoreleasepool {
 					[CATransaction begin];
@@ -590,6 +612,11 @@ ca_compare(const char *way)
 			    scenes[which], costs[0].whole, costs[0].process, middle(costs, offsetof(struct cost, whole)),
 			    middle(costs, offsetof(struct cost, thread)), middle(costs, offsetof(struct cost, process)),
 			    middle(costs, offsetof(struct cost, wait)));
+			struct copies after = count_copies();
+			if (after.made != before.made) {
+				say("%s: read back in %u pictures: %llu copies of %llu pixels in all, %llu draws took the one before", scenes[which],
+				    (unsigned)FRAMES, after.made - before.made, after.pixels - before.pixels, after.kept - before.kept);
+			}
 			keep_or_compare(which);
 			draw.renderer.layer = nil;
 			[CATransaction flush];

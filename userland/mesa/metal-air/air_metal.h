@@ -1220,6 +1220,12 @@ void rwa_render_destroy(struct rwa_render *render);
  * kept every frame waiting behind pipelines that took tens of seconds to make, and its
  * clients' display queries gave up. Every other call still wants the lock held. */
 void rwa_set_pipe_lock(void (*enter)(void), void (*leave)(void));
+/* The copies of attachments made for framebuffer fetches in this process, their pixels, and the
+ * draws that could read one made before. */
+struct rwa_fetch_counts {
+   uint64_t made, kept, pixels;
+};
+void rwa_fetch_counts(struct rwa_fetch_counts *out);
 #define RWA_RENDER_TIMES 5
 void rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIMES]);
 

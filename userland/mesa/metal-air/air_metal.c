@@ -115,6 +115,14 @@ struct rwa_device {
       unsigned level, layer, copies;
    } resolved[8];
 
+   /* for a one-sample attachment, the last copy such a draw read and what of it was copied: it
+    * serves the next ones for as long as nothing is written to the attachment (fetch_kept_drop) */
+   struct {
+      struct pipe_resource *src, *copy;
+      unsigned level, layer;
+      struct pipe_box box;
+   } kept[8];
+
    /* The compiled stages, shared by every pipeline whose stage is the same NIR
     * (make_stage_cso). Under stage_cache_lock.
     */
@@ -252,6 +260,8 @@ struct rwa_texture {
     * lenient one.
     */
    bool shader_read, shader_write;
+
+   bool surface;   /* an IOSurface's memory, which others write as well */
 };
 
 /* the format a texture is read and drawn in: a view's own, or the resource's */
@@ -1870,6 +1880,27 @@ fail:
    return NULL;
 }
 
+static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on the context) */
+
+void
+rwa_fetch_counts(struct rwa_fetch_counts *out)
+{
+   *out = fetch_counts;
+}
+
+/* `res` is written: a copy of it made for framebuffer fetches is not what it holds any more. */
+static void
+fetch_kept_drop(struct rwa_device *device, const struct pipe_resource *res)
+{
+   for (unsigned i = 0; i < 8; i++) {
+      if (!device->kept[i].src || device->kept[i].src != res)
+         continue;
+      pipe_resource_reference(&device->kept[i].src, NULL);
+      pipe_resource_reference(&device->kept[i].copy, NULL);
+      memset(&device->kept[i], 0, sizeof(device->kept[i]));
+   }
+}
+
 /* what the attachments held has changed as a whole, or the pass is over */
 static void
 fetch_resolved_drop(struct rwa_device *device, unsigned mask)
@@ -1877,6 +1908,7 @@ fetch_resolved_drop(struct rwa_device *device, unsigned mask)
    for (unsigned i = 0; i < 8; i++) {
       if (!(mask & (1u << i)))
          continue;
+      fetch_kept_drop(device, device->kept[i].src);
       pipe_resource_reference(&device->resolved[i].src, NULL);
       pipe_resource_reference(&device->resolved[i].copy, NULL);
       memset(&device->resolved[i], 0, sizeof(device->resolved[i]));
@@ -2814,6 +2846,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
+      texture->surface = true;
       return texture;
    }
 
@@ -3062,6 +3095,7 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
     * what -replaceRegion:...bytesPerRow:bytesPerImage: is given when bytesPerImage is
     * the obvious product.
     */
+   fetch_kept_drop(texture->device, texture->res);
    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
                                           PIPE_MAP_WRITE, &box, bytes, row,
                                           row * box.height);
@@ -5682,6 +5716,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
           src->res->last_level + 1, dst_level, dst->res->last_level + 1);
       return -1;
    }
+   fetch_kept_drop(dst->device, dst->res);
    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &box);
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
@@ -5797,6 +5832,7 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
    }
    if (to_texture) {
       buffer_settle(buffer);
+      fetch_kept_drop(texture->device, texture->res);
       pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
                             (uintptr_t)bytes_per_image);
@@ -5829,6 +5865,7 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 
    if (res->last_level == 0)
       return 0;
+   fetch_kept_drop(texture->device, res);
    if (!util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0,
                         res->target == PIPE_TEXTURE_3D ? 0 : util_max_layer(res, 0),
                         PIPE_TEX_FILTER_LINEAR)) {
@@ -7518,6 +7555,8 @@ struct rwa_render {
    /* the attachments the fragment stage reads with a framebuffer fetch, copied
     * before each draw for it to read (fbfetch_instr) */
    unsigned fbfetch;
+   unsigned color_writes;   /* what it may write of them: four bits each, as Gallium's colormask */
+   bool stores;             /* a stage writes textures itself */
 
    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
     * compute state there is no threadgroup size to recompile for
@@ -9113,6 +9152,7 @@ rwa_render_create(struct rwa_device *device,
    locked = true;
    double t_cso = render_now_ms();
    render->fbfetch = fbfetch_mask(fs);
+   render->stores = fs->info.num_images != 0 || vs->info.num_images != 0;
    for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
       const struct air_resource *res = &render->finfo.resources[i];
       if (!res->unused && res->kind == AIR_RESOURCE_TEXTURE && res->index >= RWA_MAX_TEXTURES - 8 &&
@@ -9168,6 +9208,7 @@ rwa_render_create(struct rwa_device *device,
    if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
                                &out.color_write_masks, why, why_size))
       goto fail;
+   render->color_writes = out.color_write_masks;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
@@ -9705,6 +9746,7 @@ rwa_texture_discard(struct rwa_texture *texture)
 
    if (!res || !pipe->invalidate_resource || res->last_level || res->array_size > 1 || res->depth0 > 1)
       return 0;
+   fetch_kept_drop(texture->device, res);
    pipe->invalidate_resource(pipe, res);
    return 1;
 }
@@ -10177,6 +10219,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    const unsigned clears = draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0;
    int rc = -1;
    fetch_resolved_drop(device, clears);
+   for (unsigned i = 0; i < 8 && i < draw->color_count; i++)
+      if ((clears & (1u << i)) && draw->color[i])
+         fetch_kept_drop(device, draw->color[i]->res);
    /* framebuffer fetch: each attachment the stage reads, copied as it is now and bound where
     * the fetch was made a texel fetch (fbfetch_instr). Only the scissor's pixels can be read. */
    for (unsigned i = 0; i < 8 && i < draw->color_count && render->fbfetch; i++) {
@@ -10207,11 +10252,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
          .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_SAMPLER_VIEW,
       };
-      struct pipe_resource *copy = device->screen->resource_create(device->screen, &tmpl);
-      if (!copy) {
-         say(why, why_size, "no copy of colour attachment %u to read its framebuffer fetch from", i);
-         goto unbind;
-      }
       struct pipe_box box;
       u_box_3d(0, 0, layer, tmpl.width0, tmpl.height0, 1, &box);
       if (draw->scissor) {
@@ -10220,8 +10260,34 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          box.width = MIN2(draw->scissor[2], w - box.x);
          box.height = MIN2(draw->scissor[3], h - box.y);
       }
-      if (box.width && box.height)
-         pipe->resource_copy_region(pipe, copy, 0, box.x, box.y, 0, src, level, &box);
+      const struct pipe_box *had = &device->kept[i].box;
+      struct pipe_resource *copy = NULL;
+      if (device->kept[i].src == src && device->kept[i].level == level &&
+          device->kept[i].layer == layer && box.x >= had->x && box.y >= had->y &&
+          box.x + box.width <= had->x + had->width && box.y + box.height <= had->y + had->height) {
+         pipe_resource_reference(&copy, device->kept[i].copy);
+         fetch_counts.kept++;
+      } else {
+         copy = device->screen->resource_create(device->screen, &tmpl);
+         if (!copy) {
+            say(why, why_size, "no copy of colour attachment %u to read its framebuffer fetch from", i);
+            goto unbind;
+         }
+         /* (one the draw clears is copied after its clear) */
+         if (box.width && box.height && !(clears & (1u << i)))
+            pipe->resource_copy_region(pipe, copy, 0, box.x, box.y, 0, src, level, &box);
+         fetch_counts.made++;
+         fetch_counts.pixels += (uint64_t)box.width * box.height;
+         fetch_resolved_drop(device, 1u << i);
+         /* an IOSurface can be written through another texture of it: its copy is not kept */
+         if (!draw->color[i]->surface) {
+            pipe_resource_reference(&device->kept[i].src, src);
+            pipe_resource_reference(&device->kept[i].copy, copy);
+            device->kept[i].level = level;
+            device->kept[i].layer = layer;
+            device->kept[i].box = box;
+         }
+      }
       struct pipe_sampler_view vt;
       u_sampler_view_default_template(&vt, copy, TEXFMT(draw->color[i]));
       fetch_views[i] = pipe->create_sampler_view(pipe, copy, &vt);
@@ -10358,6 +10424,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    rc = rwa_draws_waited ? finish_or_say_why(device, true, "draw", why, why_size) : 0;
 
 unbind:
+   /* the copies hold what the attachments do, except of those this draw could write */
+   for (unsigned i = 0; i < 8 && i < draw->color_count; i++)
+      if (draw->color[i] && (render->color_writes >> (4 * i) & 0xf))
+         fetch_kept_drop(device, draw->color[i]->res);
+   if (rc != 0 || render->stores)
+      fetch_resolved_drop(device, 0xff);
    unbind_stage(device, MESA_SHADER_FRAGMENT, &fbound);
    for (unsigned i = 0; i < 8; i++)
       pipe_sampler_view_reference(&fetch_views[i], NULL);

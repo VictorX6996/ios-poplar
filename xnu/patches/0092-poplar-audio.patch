@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..3ce07a9
+index 0000000..3326ef9
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,662 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3931,7 +3931,7 @@ index 0000000..3ce07a9
 + *   5  halts its way to memory, has TrustZone shut it down, and takes clocks and power back
 + *
 + * Sources for registers and messages: the phone's device tree (qcom,vidc@cc00000, qcom,venus@cce0000), Linux's
-+ * mmcc-msm8998.c, gdsc.c, and venus/hfi_venus.c with its headers.
++ * mmcc-msm8998.c, gdsc.c, arm-smmu-qcom.c, and venus/hfi_venus.c with its headers.
 + */
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -3982,6 +3982,10 @@ index 0000000..3ce07a9
 +
 +#define SMMU_PA                 0x0cd00000u
 +#define SMMU_SIZE               0x40000u
++#define SMMU_CONTEXT(n)         (SMMU_SIZE / 2 + 0x1000u * (n))
++#define SMMU_CONTEXT_KIND(n)    (0x1000u + 4 * (n))
++#define STREAM_KIND(s2cr)       ((s2cr) >> 16 & 3)
++enum { KIND_CONTEXT, KIND_PASS, KIND_REFUSE };
 +
 +#define PAS_VIDEO               9u
 +#define FIRMWARE_PA             0x93c00000u     /* pil_video_mem */
@@ -4034,6 +4038,7 @@ index 0000000..3ce07a9
 +	bool powered;
 +	struct { uint32_t at, smr, s2cr; } opened[VIDEO_STREAMS];
 +	uint32_t opens;
++	struct { uint32_t number, control, kind; bool on; } detour;
 +	bool answered, version_known;
 +} video;
 +static uint32_t packet[PACKET_WORDS];
@@ -4156,6 +4161,44 @@ index 0000000..3ce07a9
 +	return i;
 +}
 +
++/*
++ * What watches over this SMMU makes "refuse" of a stream's "let pass" (Stage 10C.50; Linux knows it of other Qualcomm
++ * phones). A context whose translation is off lets pass as well, and streams may be sent to one: the last, as in Linux.
++ */
++static bool
++detour_make(uint32_t matches, uint32_t id1)
++{
++	uint32_t contexts = id1 & 0xff, last = contexts - 1;
++
++	if ((id1 >> 31) || contexts == 0 || contexts > SMMU_SIZE / 2 / 0x1000 || 0x2000u << (id1 >> 28 & 7) != SMMU_SIZE / 2) {
++		printf("SWEET VIDEO: [V1] ... whose contexts are not where this expects them\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < matches; i++) {
++		uint32_t s2cr = rd32(video.smmu, 0xc00 + 4 * i);
++		if ((rd32(video.smmu, 0x800 + 4 * i) >> 31) && STREAM_KIND(s2cr) == KIND_CONTEXT && (s2cr & 0xff) == last) {
++			printf("SWEET VIDEO: [V1] context %u is match %u's: LEFT ALONE\n", last, i);
++			return false;
++		}
++	}
++	announce("the SMMU's last context is read");
++	video.detour.number = last;
++	video.detour.control = rd32(video.smmu, SMMU_CONTEXT(last));
++	video.detour.kind = rd32(video.smmu, SMMU_CONTEXT_KIND(last));
++	printf("SWEET VIDEO: [V1] context %u of %u: control %#x, kind %#x\n", last, contexts, video.detour.control, video.detour.kind);
++	if (video.detour.control & 1) {
++		printf("SWEET VIDEO: [V1] ... which translates for somebody: LEFT ALONE\n");
++		return false;
++	}
++	announce("that context is set to let pass");
++	video.detour.on = true;
++	wr32(video.smmu, SMMU_CONTEXT(last), 0);
++	wr32(video.smmu, SMMU_CONTEXT_KIND(last), 1u << 16);            /* stage 1, and no stage 2 */
++	uint32_t control = rd32(video.smmu, SMMU_CONTEXT(last)), kind = rd32(video.smmu, SMMU_CONTEXT_KIND(last));
++	printf("SWEET VIDEO: [V1] context %u is now: control %#x, kind %#x\n", last, control, kind);
++	return !(control & 1) && (kind >> 16 & 3) == 1;
++}
++
 +/* The firmware is told physical addresses, as the display is: a stream that is refused is let pass, others' stay as they are. */
 +static bool
 +smmu_open(void)
@@ -4182,8 +4225,8 @@ index 0000000..3ce07a9
 +		if (match < matches) {
 +			uint32_t s2cr = rd32(video.smmu, 0xc00 + 4 * match);
 +			printf("SWEET VIDEO: [V1] stream %#x is by match %u: %#x%s\n", stream, match, s2cr,
-+			    (s2cr >> 16 & 3) == 1 ? ", passes" : ", somebody's: LEFT ALONE");
-+			good = good && (s2cr >> 16 & 3) == 1;
++			    STREAM_KIND(s2cr) == KIND_PASS ? ", passes" : ", somebody's: LEFT ALONE");
++			good = good && STREAM_KIND(s2cr) == KIND_PASS;
 +			continue;
 +		}
 +		if (!(control & 1u << 10)) {
@@ -4201,15 +4244,27 @@ index 0000000..3ce07a9
 +		video.opened[video.opens].smr = rd32(video.smmu, 0x800 + 4 * at);
 +		video.opened[video.opens].s2cr = rd32(video.smmu, 0xc00 + 4 * at);
 +		video.opens++;
-+		wr32(video.smmu, 0xc00 + 4 * at, 1u << 16);
-+		wr32(video.smmu, 0x800 + 4 * at, 1u << 31 | stream);
-+		if (rd32(video.smmu, 0x800 + 4 * at) != (1u << 31 | stream) || (rd32(video.smmu, 0xc00 + 4 * at) >> 16 & 3) != 1) {
++		uint32_t want = video.detour.on ? video.detour.number : KIND_PASS << 16;
++		wr32(video.smmu, 0xc00 + 4 * at, want);
++		if (!video.detour.on && STREAM_KIND(rd32(video.smmu, 0xc00 + 4 * at)) != KIND_PASS) {
++			printf("SWEET VIDEO: [V1] \"let pass\" became %#x: by way of a context, then\n", rd32(video.smmu, 0xc00 + 4 * at));
++			if (!detour_make(matches, id1)) {
++				return false;
++			}
++			want = video.detour.number;
++			wr32(video.smmu, 0xc00 + 4 * at, want);
++		}
++		if ((rd32(video.smmu, 0xc00 + 4 * at) & 0x300ff) == want) {     /* only then is the stream sent there */
++			wr32(video.smmu, 0x800 + 4 * at, 1u << 31 | stream);
++		}
++		if (rd32(video.smmu, 0x800 + 4 * at) != (1u << 31 | stream)) {
 +			printf("SWEET VIDEO: [V1] match %u is not ours to set: %#x %#x\n", at, rd32(video.smmu, 0x800 + 4 * at),
 +			    rd32(video.smmu, 0xc00 + 4 * at));
 +			return false;
 +		}
 +	}
-+	printf("SWEET VIDEO: [V1] streams without a match %s; %u let pass by us\n", control & 1u << 10 ? "are refused" : "pass", video.opens);
++	printf("SWEET VIDEO: [V1] streams without a match %s; %u let pass by us%s\n", control & 1u << 10 ? "are refused" : "pass", video.opens,
++	    video.detour.on ? ", by way of the context" : "");
 +	return good;
 +}
 +
@@ -4227,6 +4282,15 @@ index 0000000..3ce07a9
 +		video.opens--;
 +		wr32(video.smmu, 0x800 + 4 * video.opened[video.opens].at, video.opened[video.opens].smr);
 +		wr32(video.smmu, 0xc00 + 4 * video.opened[video.opens].at, video.opened[video.opens].s2cr);
++		if (STREAM_KIND(video.opened[video.opens].s2cr) == KIND_REFUSE && video.detour.on) {
++			wr32(video.smmu, 0xc00 + 4 * video.opened[video.opens].at, KIND_PASS << 16);    /* it makes "refuse" of that alone */
++		}
++	}
++	if (video.detour.on) {
++		wr32(video.smmu, SMMU_CONTEXT_KIND(video.detour.number), video.detour.kind);
++		wr32(video.smmu, SMMU_CONTEXT(video.detour.number), video.detour.control);
++		video.detour.on = false;
++		printf("SWEET VIDEO: [V1] the SMMU's context %u is given back\n", video.detour.number);
 +	}
 +}
 +

@@ -1272,7 +1272,7 @@ ca_test_thread(void *arg)
 	(void)arg;
 	if (!this_boot("/tmp/.poplar_ca_test.", marker, sizeof(marker)) ||
 	    (fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
-		fprintf(stderr, "poplar-why: [10C.49] not run: it has been in this boot, or no marker (errno %d)\n", errno);
+		fprintf(stderr, "poplar-why: [10C.51] not run: it has been in this boot, or no marker (errno %d)\n", errno);
 		return NULL;
 	}
 	close(fd);
@@ -1284,7 +1284,7 @@ ca_test_thread(void *arg)
 		unsigned tenths = 0;
 
 		if (err != 0) {
-			fprintf(stderr, "poplar-why: [10C.49] %s: not started (%d)\n", ways[i], err);
+			fprintf(stderr, "poplar-why: [10C.51] %s: not started (%d)\n", ways[i], err);
 			continue;
 		}
 		while (((ended = waitpid(pid, &status, WNOHANG)) == 0 || (ended < 0 && errno == EINTR)) && tenths++ < 1200) {
@@ -1294,7 +1294,7 @@ ca_test_thread(void *arg)
 			kill(pid, SIGKILL);
 			(void)waitpid(pid, &status, 0);
 		}
-		fprintf(stderr, "poplar-why: [10C.49] %s: pid %d %s after %u.%u s, status %#x\n", ways[i], (int)pid,
+		fprintf(stderr, "poplar-why: [10C.51] %s: pid %d %s after %u.%u s, status %#x\n", ways[i], (int)pid,
 		    ended == 0 ? "WAS ENDED" : "ended", tenths / 10, tenths % 10, status);
 	}
 	return NULL;

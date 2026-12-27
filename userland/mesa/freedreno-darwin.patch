@@ -614,3 +614,25 @@
     flush_ring(batch);
  
     u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1626,6 +1626,19 @@
+             fd_dirty_resource(ctx, prsc, FD_DIRTY_FRAMEBUFFER, true);
+          }
+       }
++#ifdef __APPLE__
++   } else if (rsc->track->batch_mask && !rsc->b.is_shared &&
++              !(prsc->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
++              !rsc->stencil && !rsc->is_replacement && !rsc->lrz) {
++      /* (poplar) Batches that are not flushed read what was in it, and are to go on reading that.
++       * New memory for what comes, as for a mapping that discards a whole resource: they stay open,
++       * and what is drawn into it next does not have to wait for them. CoreAnimation makes each
++       * label of a picture in the same small texture.
++       */
++      realloc_bo(rsc, fd_bo_size(rsc->bo));
++      rebind_resource(rsc);
++      fd_dirty_resource(ctx, prsc, FD_DIRTY_FRAMEBUFFER, true);
++#endif
+    }
+ 
+    rsc->valid = false;

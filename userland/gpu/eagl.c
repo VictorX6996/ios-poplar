@@ -251,7 +251,7 @@ struct veil {                           /* what vibrant layers in a group cover 
 	GLfloat colours[20];            /* the layers' colour matrix */
 	unsigned used;                  /* the frame it was last used in */
 };
-static unsigned veil_covered, veil_taken;       /* layers so kept; draws that took away from them */
+static unsigned veil_covered, veil_taken, veil_short; /* layers so kept; draws that took away from them; laid in one draw */
 static int group_vibrant_on = 1;        /* boot-arg glgroup=0 */
 static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) this frame's */
 
@@ -315,9 +315,9 @@ struct eagl {
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
 	struct veil veils[VEILS], veil_screen;  /* and the one that is being laid, as it is on the screen */
-	GLuint veil_over, veil_put;
+	GLuint veil_over, veil_put, veil_tint;
 	bool veil_failed;
-	GLint veil_over_matrix, veil_over_colours, veil_put_matrix;
+	GLint veil_over_matrix, veil_over_colours, veil_put_matrix, veil_tint_matrix, veil_tint_texmat, veil_tint_colours;
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint halve, vblur;            /* and two for the blur whose radius varies (vblur_level(), vblur_draw_begin()) */
@@ -393,6 +393,9 @@ struct eagl {
 	unsigned touched_count;
 	bool touched_lost;              /* no room for a target: everything counts as drawn */
 	bool read_wanted;               /* a flush is held back for the next draw */
+	GLuint nothing;                 /* a texture with nothing in it (nothing_read()) */
+	unsigned nothing_units;         /* ... and the units it is bound to for this draw */
+	unsigned nothing_reads, renewed;
 	GLint array_buffer;             /* the buffer the first vertex array is in (0: memory) */
 	unsigned reads, reads_flushed, reads_blind, reads_other;
 	struct placing {                /* the matrix each program was last given */
@@ -459,6 +462,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  * Boot-arg glblit=0: the surface's memory, as before.
  */
 static int blit_targets = 1;
+static int fresh_pictures = 1;          /* a label's picture is new each time it is cleared (nothing_read(), clear_now()) */
 static int shrink_targets;              /* backboardd: the kernel has buffers of the panel's size for the display's surfaces (panel_draw()) */
 static uint32_t panel_ids[2];
 static int target_rgba = 1;             /* boot-arg gltarget_bgra=1: 0 (keep GL_RGBA so a5xx 2D BLIT2D handles glCopyTexSubImage2D) */
@@ -1689,9 +1693,16 @@ panel_draw(struct eagl *e, struct image *image)
 	if (sysctlbyname("kern.poplar_panels_free", &unused, &length, NULL, 0) != 0 || (unused & 1u << panel) == 0) {
 		e->unshrunk++;
 	} else {
-		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		/*
+		 * (Stage 10C.46) from what was drawn, in the GPU's own order, not from the copy in rows: that is slower to
+		 * read. The copy itself stays: the kernel reads it when more than one layer shows.
+		 */
+		bool drawn = fresh_pictures && image->width == SCREEN_WIDTH && image->height == SCREEN_HEIGHT, over = drawn && image->invert;
+
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, drawn ? image->texture : image->mirror, 0);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->panels[panel], 0);
-		glBlitFramebuffer(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0, PANEL_WIDTH, PANEL_HEIGHT, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		glBlitFramebuffer(0, over ? SCREEN_HEIGHT : 0, SCREEN_WIDTH, over ? 0 : SCREEN_HEIGHT, 0, 0, PANEL_WIDTH, PANEL_HEIGHT,
+		    GL_COLOR_BUFFER_BIT, GL_LINEAR);
 		e->shrunk++;
 	}
 	if ((e->shrunk + e->unshrunk) % 480 == 1) {
@@ -2118,6 +2129,7 @@ static void
 read_settle(struct eagl *e)
 {
 	if (e->read_wanted) {
+		clear_now(e);
 		glFlush();
 		read_pushed(e);
 	}
@@ -2517,6 +2529,74 @@ keep_end(const struct kept *kept)
 	glScissor(kept->box[0], kept->box[1], kept->box[2], kept->box[3]);
 }
 
+/*
+ * Stage 10C.46: a label's shadow is the first draw into a small picture that was cleared just before, and its program
+ * reads what is under it there: nothing. CoreAnimation asks for a flush for that, and a flush sends out all there is, the
+ * pass over the screen too, some 25 times a picture. So the program is given a texture with nothing in it, and the clear
+ * and the draw go together.
+ */
+static bool
+nothing_read(struct eagl *e)
+{
+	static const uint8_t none[4];
+	unsigned units = 0;
+
+	if (e->unclear != GL_COLOR_BUFFER_BIT || e->unclear_boxed || group_of(e, e->colour) == NULL || e->bound[0] == e->colour) {
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		if (e->unclear_colour[i] != 0 || !e->unclear_mask[i]) {
+			return false;
+		}
+	}
+	for (unsigned unit = 1; unit < 8; unit++) {
+		units |= e->bound[unit] == e->colour ? 1u << unit : 0;
+	}
+	if (units == 0) {
+		return false;
+	}
+	for (unsigned unit = 1; unit < 8; unit++) {
+		if ((units & 1u << unit) == 0) {
+			continue;
+		}
+		glActiveTexture(GL_TEXTURE0 + unit);
+		if (e->nothing == 0) {
+			glGenTextures(1, &e->nothing);
+			glBindTexture(GL_TEXTURE_2D, e->nothing);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, none);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812f /* GL_CLAMP_TO_EDGE */);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812f);
+		} else {
+			glBindTexture(GL_TEXTURE_2D, e->nothing);
+		}
+	}
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	e->nothing_units = units;
+	if (++e->nothing_reads == 1 || e->nothing_reads % 16384 == 0) {
+		say("poplar-gl: [10C.46] %u reads of an empty picture not flushed for, %u pictures cleared\n", e->nothing_reads, e->renewed);
+	}
+	return true;
+}
+
+/* After that draw: the units as CoreAnimation has them. */
+static void
+nothing_done(struct eagl *e)
+{
+	if (e->nothing_units == 0) {
+		return;
+	}
+	for (unsigned unit = 1; unit < 8; unit++) {
+		if (e->nothing_units & 1u << unit) {
+			glActiveTexture(GL_TEXTURE0 + unit);
+			glBindTexture(GL_TEXTURE_2D, e->bound[unit]);
+		}
+	}
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	e->nothing_units = 0;
+}
+
 /* Before every draw: the flush held back for it, if what it reads was drawn since the last; and its own account. */
 static void
 read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2533,9 +2613,11 @@ read_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, 
 		const struct touched *t = touched_of(e, e->colour, false);
 		const struct placing *p = &e->placings[e->program % PLACINGS];
 		const GLint *met = NULL;
-		bool push = e->touched_lost || p->program != e->program || !p->own_place || (t != NULL && (found < 0 || t->all));
+		bool nothing = fresh_pictures && p->program == e->program && p->own_place && nothing_read(e);
+		bool push = !nothing &&
+		    (e->touched_lost || p->program != e->program || !p->own_place || (t != NULL && (found < 0 || t->all)));
 
-		for (int i = 0; i < found && t != NULL && !push; i++) {
+		for (int i = 0; i < found && t != NULL && !push && !nothing; i++) {
 			for (unsigned k = 0; k < t->count && met == NULL; k++) {
 				const GLint *b = t->box[k];
 				if (b[0] < boxes[i][2] && boxes[i][0] < b[2] && b[1] < boxes[i][3] && boxes[i][1] < b[3]) {
@@ -3874,6 +3956,18 @@ clear_now(struct eagl *e)
 	(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
 	glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
 	glClearColor(e->unclear_colour[0], e->unclear_colour[1], e->unclear_colour[2], e->unclear_colour[3]);
+	if (fresh_pictures && e->unclear == GL_COLOR_BUFFER_BIT && !e->unclear_boxed && e->unclear_mask[0] && e->unclear_mask[1] &&
+	    e->unclear_mask[2] && e->unclear_mask[3] && e->framebuffer != 0 && group_of(e, e->colour) != NULL) {
+		/*
+		 * (Stage 10C.46) CoreAnimation makes one label after the other in the same small texture. What draws with
+		 * the label before is not with the GPU yet, and would have to go before this clear. Told that nothing of
+		 * the old picture counts, Mesa gives the texture new memory (fd_invalidate_resource()).
+		 */
+		static const GLenum colour0 = 0x8ce0;   /* GL_COLOR_ATTACHMENT0 */
+
+		glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+		e->renewed++;
+	}
 	glClear(e->unclear);
 	trace_mutation(e, "deferred-clear");
 	glColorMask(mask[0], mask[1], mask[2], mask[3]);
@@ -4395,6 +4489,25 @@ static const char veil_over_fragment[] =
     "void main() {\n"
     "  mediump vec4 layer = texelFetch(texture0, ivec2(gl_FragCoord.xy), 0);\n"
     UNDER_MATRIX
+    "}\n";
+/* (what is put under a group, with the matrix over it by the veil: see veil_under()) */
+static const char veil_tint_fragment[] =
+    "#version 300 es\n"
+    "uniform lowp sampler2D texture0;\n"
+    "uniform mediump sampler2D under;\n"
+    "uniform highp vec4 texmat;\n"
+    "uniform mediump vec4 colours[5];\n"
+    "in lowp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  mediump vec4 layer = texelFetch(under, ivec2(gl_FragCoord.xy), 0);\n"
+    "  mediump vec4 behind = color * texture(texture0, texcoord * texmat.xy + texmat.zw), s = behind;\n"
+    "  s.rgb = s.rgb / max(s.a, .005);\n"
+    "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
+    "  s.a = clamp(s.a, 0., 1.);\n"
+    "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
+    "  result = mix(behind, s, layer.a);\n"
     "}\n";
 static const char veil_put_fragment[] =
     "#version 300 es\n"
@@ -5078,6 +5191,27 @@ veil_ready(struct eagl *e, GLint width, GLint height)
 	return true;
 }
 
+static bool
+veil_tint_ready(struct eagl *e)
+{
+	static bool failed;
+	GLint good = 0;
+
+	if (e->veil_tint == 0 && !failed) {
+		e->veil_tint = plain_program(veil_tint_fragment, "what is put under a group with boxes, tinted");
+		glGetProgramiv(e->veil_tint, GL_LINK_STATUS, &good);
+		failed = !good;
+		e->veil_tint_matrix = glGetUniformLocation(e->veil_tint, "vertex_matrix");
+		e->veil_tint_texmat = glGetUniformLocation(e->veil_tint, "texmat");
+		e->veil_tint_colours = glGetUniformLocation(e->veil_tint, "colours");
+		if (good) {
+			under_unit(e->veil_tint);
+			glUseProgram(e->program);
+		}
+	}
+	return !failed;
+}
+
 /*
  * Something is about to be put under what is in a group with veils ("destOver"): App Library's fade ends so, with the
  * background behind the search field, which leaves nothing see-through there for the matrix to be put over later. So it is
@@ -5085,9 +5219,11 @@ veil_ready(struct eagl *e, GLint width, GLint height)
  * CoreAnimation's own draw comes after it and finds nothing left to fill where this one was opaque.
  */
 static void
-veil_under(struct eagl *e)
+veil_under(struct eagl *e, unsigned function)
 {
 	static bool said;
+	struct veil *only = NULL;
+	unsigned veils = 0;
 	struct veil_state s;
 	GLfloat matrix[16];
 	GLuint group = e->colour, framebuffer = e->framebuffer;
@@ -5104,7 +5240,38 @@ veil_under(struct eagl *e)
 		if (e->veils[i].of == group) {
 			width = e->veils[i].width;
 			height = e->veils[i].height;
+			only = &e->veils[i];
+			veils++;
 		}
+	}
+	if (!said) {
+		said = true;
+		say("poplar-gl: [10C.45] what goes under group %u with boxes (function %u, %u veils) is tinted by them first\n", group,
+		    function, veils);
+	}
+	if (veils == 1 && (function == 1 || function == 3) && e->bound[0] != 0 && veil_tint_ready(e)) {
+		/* (Stage 10C.46) a picture as it is, one matrix: all of it is one draw into the group */
+		GLfloat texmat[4] = { 1, 1, 0, 0 };
+
+		if (!group_uniform(e, "texmat0", texmat)) {
+			texmat[0] = texmat[1] = 1;
+			texmat[2] = texmat[3] = 0;
+		}
+		only->used = e->frames;
+		glActiveTexture(GL_TEXTURE0 + UNDER_UNIT);
+		glBindTexture(GL_TEXTURE_2D, only->texture);
+		glUseProgram(e->veil_tint);
+		glUniformMatrix4fv(e->veil_tint_matrix, 1, 0, matrix);
+		glUniform4fv(e->veil_tint_texmat, 1, texmat);
+		glUniform4fv(e->veil_tint_colours, 5, only->colours);
+		veil_arrays(&s, true);
+		given_draw(e);
+		veil_arrays(&s, false);
+		glActiveTexture(GL_TEXTURE0 + UNDER_UNIT);
+		glBindTexture(GL_TEXTURE_2D, e->bound[UNDER_UNIT]);
+		veil_leave(e, &s);
+		veil_short++;
+		return;
 	}
 	if (!veil_ready(e, width, height)) {
 		return;
@@ -5154,10 +5321,6 @@ veil_under(struct eagl *e)
 	given_draw(e);
 	veil_arrays(&s, false);
 	veil_leave(e, &s);
-	if (!said) {
-		said = true;
-		say("poplar-gl: [10C.45] what goes under group %u with boxes is tinted by them first\n", group);
-	}
 }
 
 /* A group with a veil is about to be drawn: its veil goes first. `into`: the group it is drawn into, or NULL. */
@@ -5167,8 +5330,9 @@ veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
 	static unsigned laid;
 	struct veil_state s;
 	GLfloat matrix[16];
+	GLfloat texmat[4] = { 1, 1, 0, 0 };
 	GLint width = 0, height = 0;
-	bool over, up;
+	bool over, up, plain = false;
 
 	if (e->program == 0 || e->bound[0] == e->colour || !veiled(e, e->bound[0]) || !under_wanted(e) || !group_programs(e)) {
 		return;
@@ -5188,7 +5352,12 @@ veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 		glBindTexture(GL_TEXTURE_2D, e->bound[0]);
 		glActiveTexture(GL_TEXTURE0 + e->unit);
-		over = veil_ready(e, width, height);
+		plain = (function == 1 || function == 3) && group_programs(e);
+		over = plain || veil_ready(e, width, height);
+	}
+	if (plain && !group_uniform(e, "texmat0", texmat)) {
+		texmat[0] = texmat[1] = 1;
+		texmat[2] = texmat[3] = 0;
 	}
 	for (unsigned i = 0; i < VEILS; i++) {
 		struct veil *v = &e->veils[i], *to;
@@ -5207,6 +5376,26 @@ veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
 			veil_leave(e, &s);
 		}
 		if (!over) {
+			continue;
+		}
+		if (plain) {
+			/* (Stage 10C.46) the group as it is, by the colour: the veil too, straight over what is there */
+			if (under_ready(e, matrix)) {
+				glActiveTexture(GL_TEXTURE0);
+				glBindTexture(GL_TEXTURE_2D, v->texture);
+				glUseProgram(e->group_over);
+				glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
+				glUniform4fv(e->group_over_texmat, 1, texmat);
+				glUniform4fv(e->group_over_colours, 5, v->colours);
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+				veil_arrays(&s, true);
+				given_draw(e);
+				veil_arrays(&s, false);
+				under_done(e);
+				veil_short++;
+			}
+			veil_leave(e, &s);
 			continue;
 		}
 		/* CoreAnimation's program, the veil in the group's place */
@@ -5239,8 +5428,8 @@ veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
 	laid++;
 	if (laid <= 4 || (laid & (laid - 1)) == 0) {
 		say("poplar-gl: [10C.44] group %u with boxes laid by function %u (\"%s\") into %u%s%s, time %u; so far %u boxes kept, "
-		    "%u draws took away\n", e->bound[0], function, census_name(function), e->colour, over ? ", over what is there" : "",
-		    up ? ", on to the next group" : "", laid, veil_covered, veil_taken);
+		    "%u draws took away, %u done in one draw\n", e->bound[0], function, census_name(function), e->colour, over ? ", over what is there" : "",
+		    up ? ", on to the next group" : "", laid, veil_covered, veil_taken, veil_short);
 	}
 }
 
@@ -5321,7 +5510,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		if (into != NULL) {
 			if (veiled(e, e->colour)) {
 				clear_now(e);
-				veil_under(e);
+				veil_under(e, function);
 			}
 			if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && under_wanted(e) && function_given[function] == 20 &&
 			    e->bound[0] != 0 && e->bound[0] != e->colour && into->nothing) {
@@ -5867,6 +6056,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, first, 0, NULL);
 		glDrawArrays(mode, first, count);
+		nothing_done(e);
 		group_draw_end(e, enabled);
 		folder_draw(e, mode, 0, NULL, first, count, true);
 	} else {
@@ -5878,6 +6068,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 			glDrawArrays(mode, first, count);
 			keep_end(&kept);
 			veil_take(e);
+			nothing_done(e);
 			draw_ends(&c);
 		}
 		if (plain) {
@@ -5924,6 +6115,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, 0, type, indices);
 		glDrawElements(mode, count, type, indices);
+		nothing_done(e);
 		group_draw_end(e, enabled);
 		folder_draw(e, mode, type, indices, 0, count, true);
 	} else {
@@ -5935,6 +6127,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 			glDrawElements(mode, count, type, indices);
 			keep_end(&kept);
 			veil_take(e);
+			nothing_done(e);
 			draw_ends(&c);
 		}
 		if (plain) {
@@ -5984,11 +6177,15 @@ my_glFlush(void *context)
 	if (eagl_tracing) {
 		eagl_trace("glFlush()\n");
 	}
-	clear_now(e);
+	if (!fresh_pictures || e->colour == e->bound[0]) {
+		clear_now(e);
+	}
 	if (read_flush(e, __builtin_return_address(0))) {
+		/* (a clear that waits goes on waiting: see nothing_read(); read_settle() makes it) */
 		EAGL_LEAVE(e, 0x2d8);
 		return;
 	}
+	clear_now(e);
 	began = now_us();
 	glFlush();
 	read_pushed(e);
@@ -7129,6 +7326,7 @@ install(void)
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
+		fresh_pictures = strstr(arguments, "glfresh=0") == NULL;
 		under_copies = strstr(arguments, "glunder=0") == NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();

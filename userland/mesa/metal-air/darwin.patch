@@ -1158,7 +1158,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/driver
 +             (batch->max_scissor.maxy - batch->max_scissor.miny + 1);
 +   return MIN2((pfb->width + 7) / 8, 255) | MIN2((pfb->height + 7) / 8, 255) << 8 |
 +          MIN2(tiles, 31) << 16 | ((batch->restore & FD_BUFFER_COLOR) ? 1u << 21 : 0) |
-+          (pfb->zsbuf ? 1u << 22 : 0) | MIN2(batch->num_draws, 31) << 23 |
++          (pfb->zsbuf.texture ? 1u << 22 : 0) | MIN2(batch->num_draws, 31) << 23 |
 +          (uint32_t)MIN2((part * 15 + all / 2) / all, 15) << 28;
 +}
 +

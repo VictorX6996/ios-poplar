@@ -35,6 +35,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "app_errors.h"
+
 #define HOOKS           "/poplar/lib/libellekit.dylib"
 #define STARTS          "/var/mobile/Library/Caches/poplar-tweaks-%s"
 #define STARTS_BAD      3
@@ -295,6 +297,9 @@ poplar_tweaks_init(void)
 	}
 	if (turned_off()) {
 		return;
+	}
+	if (strcmp(program, "YouTube") == 0) {
+		app_errors_start();
 	}
 	for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
 		opened += open_tweaks(places[i], program);

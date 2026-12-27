@@ -96,7 +96,8 @@ python3 "${USERLAND_DIR}/verify_macho_armv80.py" "${OUT}/poplar/lib/libellekit.d
 	-framework CoreFoundation \
 	-lobjc \
 	-o "${OUT}/poplar/lib/libpoplar-tweaks.dylib" \
-	"${USERLAND_DIR}/tweaks/poplar_tweaks.c"
+	"${USERLAND_DIR}/tweaks/poplar_tweaks.c" \
+	"${USERLAND_DIR}/tweaks/app_errors.c"
 "${CLANG}" "${COMMON_FLAGS[@]}" \
 	-dynamiclib \
 	-install_name /poplar/lib/TweakInject/poplar-tweaktest.dylib \

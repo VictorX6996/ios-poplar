@@ -269,6 +269,7 @@ struct image {
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
+	unsigned begun;                 /* the frame of the last draw into it, and one (covering_draw()) */
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
 	uint64_t sum;                   /* ... and what it added up to */
 	unsigned quiet;                 /* ... how many sums in a row came out the same */
@@ -3977,6 +3978,217 @@ clear_now(struct eagl *e)
 	glClearColor(colour[0], colour[1], colour[2], colour[3]);
 }
 
+/*
+ * Stage 10C.47: Mesa loads and stores the tiles the scissor touches, not those the draws do, and CoreAnimation's
+ * scissor is mostly all of the picture. Whenever a picture is gone on with (a label, or what is behind a box, was made
+ * in between), all nine tiles were read back for a few small draws; App Library had some ten such a picture. So for a
+ * draw into a large picture the scissor is what the draw covers, to the next 32 pixels, and put back after it.
+ */
+#define NARROW_LEAST    (512 * 512)
+#define NARROW_STEP     32
+struct narrow {
+	bool set;
+	GLboolean scissored;
+	GLint box[4];
+};
+static unsigned narrowed, covered_over, black_spared;
+
+static struct narrow
+narrow_begin(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	const GLfloat *matrix = e->program == 0 ? (e->matrix != NULL ? e->matrix : identity) :
+	    p->program == e->program && p->known ? p->matrix : NULL;
+	struct narrow n = { false, 0, { 0, 0, 0, 0 } };
+	GLint boxes[READ_BOXES][4], view[4] = { 0, 0, 0, 0 }, all[4];
+	int found;
+
+	if (!fresh_pictures || matrix == NULL || e->framebuffer == 0) {
+		return n;
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	if (view[0] < 0 || view[1] < 0 || view[2] <= 0 || view[3] <= 0 || (int64_t)view[2] * view[3] < NARROW_LEAST) {
+		return n;
+	}
+	found = draw_boxes_by(e, matrix, mode, type, indices, first, count, boxes);
+	if (found <= 0) {
+		return n;
+	}
+	memcpy(all, boxes[0], sizeof(all));
+	for (int i = 1; i < found; i++) {
+		for (unsigned axis = 0; axis < 2; axis++) {
+			all[axis] = boxes[i][axis] < all[axis] ? boxes[i][axis] : all[axis];
+			all[2 + axis] = boxes[i][2 + axis] > all[2 + axis] ? boxes[i][2 + axis] : all[2 + axis];
+		}
+	}
+	n.scissored = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, n.box);
+	for (unsigned axis = 0; axis < 2; axis++) {
+		GLint from = view[axis], to = view[axis] + view[2 + axis];
+
+		if (n.scissored) {
+			from = n.box[axis] > from ? n.box[axis] : from;
+			to = n.box[axis] + n.box[2 + axis] < to ? n.box[axis] + n.box[2 + axis] : to;
+		}
+		all[axis] = all[axis] / NARROW_STEP * NARROW_STEP;
+		all[2 + axis] = (all[2 + axis] + NARROW_STEP - 1) / NARROW_STEP * NARROW_STEP;
+		all[axis] = all[axis] > from ? all[axis] : from;
+		all[2 + axis] = all[2 + axis] < to ? all[2 + axis] : to;
+	}
+	if (all[0] >= all[2] || all[1] >= all[3] || (int64_t)(all[2] - all[0]) * (all[3] - all[1]) * 8 > (int64_t)view[2] * view[3] * 7) {
+		return n;
+	}
+	glScissor(all[0], all[1], all[2] - all[0], all[3] - all[1]);
+	if (!n.scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	n.set = true;
+	narrowed++;
+	return n;
+}
+
+static void
+narrow_end(const struct narrow *n)
+{
+	if (n->set) {
+		glScissor(n->box[0], n->box[1], n->box[2], n->box[3]);
+		if (!n->scissored) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+	}
+}
+
+/* Does the draw cover all of a picture of this size: two triangles, whose corners are the picture's or outside it? */
+static bool
+covers_all(const struct eagl *e, const GLfloat *matrix, GLsizei width, GLsizei height, uint8_t colours[4][4])
+{
+	const uint8_t *points = e->arrays[0].pointer;
+	size_t stride = e->arrays[0].stride != 0 ? (size_t)e->arrays[0].stride : (size_t)e->arrays[0].size * sizeof(GLfloat);
+	unsigned corner[6];
+	GLint view[4] = { 0, 0, 0, 0 }, elements = 0;
+	GLsizei count = e->given.count;
+
+	if (points == NULL || e->array_buffer != 0 || e->arrays[0].type != GL_FLOAT || e->arrays[0].size < 2 || e->arrays[0].size > 4 ||
+	    !(e->given.mode == GL_TRIANGLES ? count == 6 : (e->given.mode == 5 || e->given.mode == 6) && count == 4)) {
+		return false;                   /* (5, 6: a strip, a fan) */
+	}
+	if (e->given.type != 0) {
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+		if (elements != 0 || e->given.indices == NULL) {
+			return false;
+		}
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	if (view[0] != 0 || view[1] != 0 || view[2] != width || view[3] != height) {
+		return false;
+	}
+	for (GLsizei i = 0; i < count; i++) {
+		unsigned vertex = e->given.type == 0 ? (unsigned)(e->given.first + i) :
+		    e->given.type == GL_UNSIGNED_SHORT ? ((const uint16_t *)e->given.indices)[i] :
+		    e->given.type == GL_UNSIGNED_BYTE ? ((const uint8_t *)e->given.indices)[i] : ((const uint32_t *)e->given.indices)[i];
+		GLfloat at[4] = { 0, 0, 0, 1 }, out[4];
+
+		memcpy(at, points + (size_t)vertex * stride, (size_t)e->arrays[0].size * sizeof(GLfloat));
+		for (unsigned row = 0; row < 4; row++) {
+			out[row] = matrix[row] * at[0] + matrix[4 + row] * at[1] + matrix[8 + row] * at[2] + matrix[12 + row] * at[3];
+		}
+		if (!(out[3] > .999f && out[3] < 1.001f) || !(out[2] >= -1 && out[2] <= 1)) {
+			return false;
+		}
+		corner[i] = 0;
+		for (unsigned axis = 0; axis < 2; axis++) {
+			GLfloat edge = 1 - .02f / (GLfloat)view[2 + axis];
+
+			if (out[axis] >= edge) {
+				corner[i] |= 1u << axis;
+			} else if (!(out[axis] <= -edge)) {
+				return false;
+			}
+		}
+		if (e->arrays[1].type == GL_HALF_FLOAT && e->arrays[1].pointer != NULL && e->arrays[1].size == 4) {
+			uint16_t halves[4];
+
+			memcpy(halves, (const uint8_t *)e->arrays[1].pointer + (size_t)vertex * (e->arrays[1].stride != 0 ?
+			    (size_t)e->arrays[1].stride : 8), sizeof(halves));
+			for (unsigned k = 0; k < 4; k++) {
+				float value = half_float(halves[k]);
+
+				colours[corner[i]][k] = value >= 1 ? 255 : value > 0 ? (uint8_t)(value * 255) : 0;
+			}
+		} else {
+			bar_colour(e, vertex, colours[corner[i]]);
+		}
+	}
+	if (count == 4) {
+		unsigned lone = e->given.mode == 5 ? 0 : 1;     /* (the corner that only the first triangle has) */
+
+		return ((1u << corner[0]) | (1u << corner[1]) | (1u << corner[2]) | (1u << corner[3])) == 15 &&
+		       (corner[lone] ^ corner[3]) == 3;
+	}
+	unsigned one = (1u << corner[0]) | (1u << corner[1]) | (1u << corner[2]), two = (1u << corner[3]) | (1u << corner[4]) | (1u << corner[5]);
+	return (one | two) == 15 && (((one & two) == 6 && one != two) || ((one & two) == 9 && one != two));
+}
+
+/*
+ * Stage 10C.47: a frame begins with all of the display's picture black, and then all of it the wallpaper: only that is
+ * to be seen, and nothing of the frame before. The black is put off as a clear is (true: not to be drawn now); a picture
+ * drawn over all of it takes away that clear, and Mesa is told that what was there does not have to be read back.
+ */
+static bool
+covering_draw(struct eagl *e)
+{
+	static const GLenum colour0 = 0x8ce0;   /* GL_COLOR_ATTACHMENT0 */
+	const struct placing *p = &e->placings[e->program % PLACINGS];
+	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	uint8_t colours[4][4] = { { 1 }, { 1 }, { 1 }, { 1 } };
+	static const uint8_t black[4] = { 0, 0, 0, 255 };
+	struct image *image;
+	GLboolean mask[4] = { 0, 0, 0, 0 };
+	GLint box[4] = { 0, 0, 0, 0 };
+	bool fresh;
+
+	if (!fresh_pictures || e->colour == 0 || e->framebuffer == 0 || (image = image_of(e, e->colour)) == NULL || !image->target) {
+		return false;
+	}
+	fresh = image->begun != e->frames + 1;
+	image->begun = e->frames + 1;
+	if ((!fresh && e->unclear == 0) || function > 1 || e->program == 0 || p->program != e->program || !p->known ||
+	    e->colour == e->bound[0] || image->shared || image->width * image->height < NARROW_LEAST || glIsEnabled(GL_BLEND) ||
+	    (e->unclear & ~(GLbitfield)GL_COLOR_BUFFER_BIT) != 0) {
+		return false;
+	}
+	glGetBooleanv(0x0c23, mask);
+	glGetIntegerv(GL_SCISSOR_BOX, box);
+	if (!mask[0] || !mask[1] || !mask[2] || !mask[3] || (glIsEnabled(GL_SCISSOR_TEST) && (box[0] > 0 || box[1] > 0 ||
+	    box[0] + box[2] < image->width || box[1] + box[3] < image->height)) ||
+	    !covers_all(e, p->matrix, image->width, image->height, colours)) {
+		return false;
+	}
+	if (function == 0) {
+		for (unsigned i = 0; i < 4; i++) {
+			if (memcmp(colours[i], black, sizeof(black)) != 0) {
+				return false;
+			}
+		}
+		e->unclear = GL_COLOR_BUFFER_BIT;
+		e->unclear_boxed = false;
+		for (unsigned i = 0; i < 4; i++) {
+			e->unclear_colour[i] = i == 3 ? 1 : 0;
+			e->unclear_mask[i] = true;
+		}
+		black_spared++;
+		return true;
+	}
+	e->unclear = 0;
+	glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+	if (++covered_over == 1 || covered_over % 2048 == 0) {
+		say("poplar-gl: [10C.47] %u pictures begun with one over all of it, %u fills with black put off, %u draws kept to their "
+		    "tiles\n", covered_over, black_spared, narrowed);
+	}
+	return false;
+}
+
 /* One of our programs, made: CoreAnimation's own vertex arrays go in at the places it has them. */
 static GLuint
 plain_program(const char *fragment, const char *what)
@@ -5013,13 +5225,16 @@ veil_clear(struct eagl *e)
 
 /* The draw that is being made, once more. */
 static void
-given_draw(const struct eagl *e)
+given_draw(struct eagl *e)
 {
+	struct narrow n = narrow_begin(e, e->given.mode, e->given.type, e->given.indices, e->given.first, e->given.count);
+
 	if (e->given.type == 0) {
 		glDrawArrays(e->given.mode, e->given.first, e->given.count);
 	} else {
 		glDrawElements(e->given.mode, e->given.count, e->given.type, e->given.indices);
 	}
+	narrow_end(&n);
 }
 
 struct veil_state {
@@ -5066,6 +5281,19 @@ veil_leave(struct eagl *e, const struct veil_state *s)
 	glUseProgram(e->program);
 }
 
+static bool
+veil_put_ready(struct eagl *e)
+{
+	GLint good = 0;
+
+	if (e->veil_put == 0) {
+		e->veil_put = plain_program(veil_put_fragment, "a veil, or what is put under a group with boxes, as it is");
+		e->veil_put_matrix = glGetUniformLocation(e->veil_put, "vertex_matrix");
+	}
+	glGetProgramiv(e->veil_put, GL_LINK_STATUS, &good);
+	return good != 0;
+}
+
 /* More is about to be drawn into a group that holds a vibrant layer's coverage: that goes to a veil. */
 static void
 veil_keep(struct eagl *e, const struct group_texture *into)
@@ -5089,7 +5317,39 @@ veil_keep(struct eagl *e, const struct group_texture *into)
 		box[axis] = low > 0 ? low : 0;
 		box[2 + axis] = (high < limit[axis] ? high : limit[axis]) - box[axis];
 	}
-	if (box[2] > 0 && box[3] > 0) {
+	if (box[2] > 0 && box[3] > 0 && fresh_pictures && veil_put_ready(e)) {
+		/* (Stage 10C.47) drawn, not copied: that, the veil's clear and the boxes that follow are one pass */
+		static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+		static const GLfloat corners[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+		struct veil_state s;
+		GLint enabled[3];
+
+		veil_enter(&s);
+		glBindFramebuffer(GL_FRAMEBUFFER, v->framebuffer);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, e->colour);
+		glUseProgram(e->veil_put);
+		glUniformMatrix4fv(e->veil_put_matrix, 1, 0, identity);
+		glDisable(GL_BLEND);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(box[0], box[1], box[2], box[3]);
+		for (GLuint i = 0; i < 3; i++) {
+			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+		}
+		glDisableVertexAttribArray(1);
+		glDisableVertexAttribArray(2);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, corners);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glVertexAttribPointer(0, e->arrays[0].size, e->arrays[0].type, 0, e->arrays[0].stride, e->arrays[0].pointer);
+		for (GLuint i = 0; i < 3; i++) {
+			(enabled[i] ? glEnableVertexAttribArray : glDisableVertexAttribArray)(i);
+		}
+		glScissor(clip[0], clip[1], clip[2], clip[3]);
+		(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
+		veil_leave(e, &s);
+	} else if (box[2] > 0 && box[3] > 0) {
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, v->texture);
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, box[0], box[1], box[0], box[1], box[2], box[3]);
@@ -5148,6 +5408,22 @@ veil_take(struct eagl *e)
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	veil_taken++;
+}
+
+/* That texture with nothing in it, where the draw that is being made will be; what else was in it is not needed. */
+static void
+veil_screen_empty(struct eagl *e)
+{
+	static const GLenum colour0 = 0x8ce0;   /* GL_COLOR_ATTACHMENT0 */
+	struct narrow n;
+
+	if (fresh_pictures) {
+		glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+	}
+	n = narrow_begin(e, e->given.mode, e->given.type, e->given.indices, e->given.first, e->given.count);
+	glClearColor(0, 0, 0, 0);
+	glClear(GL_COLOR_BUFFER_BIT);
+	narrow_end(&n);
 }
 
 /* The program that puts a matrix over what is there by the veil as it is on the screen, and that texture. */
@@ -5276,17 +5552,15 @@ veil_under(struct eagl *e, unsigned function)
 	if (!veil_ready(e, width, height)) {
 		return;
 	}
-	if (e->veil_put == 0) {
-		e->veil_put = plain_program(veil_put_fragment, "what is put under a group with boxes");
-		e->veil_put_matrix = glGetUniformLocation(e->veil_put, "vertex_matrix");
+	if (!veil_put_ready(e)) {
+		return;
 	}
 	/* (under_ready() copies from what is drawn into: that is our texture for now) */
 	e->colour = e->veil_screen.texture;
 	e->framebuffer = e->veil_screen.framebuffer;
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	glUseProgram(e->program);
-	glClearColor(0, 0, 0, 0);
-	glClear(GL_COLOR_BUFFER_BIT);
+	veil_screen_empty(e);
 	glDisable(GL_BLEND);
 	given_draw(e);
 	for (unsigned i = 0; i < VEILS; i++) {
@@ -5400,8 +5674,7 @@ veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
 		}
 		/* CoreAnimation's program, the veil in the group's place */
 		glBindFramebuffer(GL_FRAMEBUFFER, e->veil_screen.framebuffer);
-		glClearColor(0, 0, 0, 0);
-		glClear(GL_COLOR_BUFFER_BIT);
+		veil_screen_empty(e);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, v->texture);
 		glDisable(GL_BLEND);
@@ -5829,7 +6102,7 @@ folder_frame(const struct eagl *e)
 		say("poplar-gl: [10C.30] list %u ends, frame %u\n", folder.lists, e->frames);
 	}
 	folder.listing = false;
-	if (folder_wanted && folder.groups < 4 && now_us() - folder.at > 1000000) {
+	if (folder_wanted && folder.groups < 6 && now_us() - folder.at > 3000000) {
 		folder.listing = true;
 		folder.groups++;
 		folder.lines = 0;
@@ -5897,7 +6170,7 @@ folder_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint
 	}
 	found = draw_boxes_by(e, matrix, mode, type, indices, first, count, boxes);
 	if (found <= 0) {
-		if (found < 0 && folder.listing && folder.lines < 60) {
+		if (found < 0 && folder.listing && folder.lines < 160) {
 			folder.lines++;
 			say("poplar-gl: [10C.30] draw %u: where is not known; p%u t%u into %u\n", e->draws, e->program, e->bound[0], e->colour);
 		}
@@ -5916,7 +6189,7 @@ folder_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint
 		folder.size[0] = wide;
 		folder.size[1] = high;
 	}
-	if (!folder.listing || folder.lines >= 60 || wide * 8 < view[2] || high * 24 < view[3]) {
+	if (!folder.listing || folder.lines >= 160 || wide * 8 < view[2] || high * 24 < view[3]) {
 		return;
 	}
 	folder.lines++;
@@ -6053,9 +6326,15 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	e->given.indices = NULL;
 	e->given.first = first;
 	e->given.count = count;
+	if (covering_draw(e)) {
+		EAGL_LEAVE(e, 0x210);
+		return;
+	}
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, first, 0, NULL);
+		struct narrow narrow = narrow_begin(e, mode, 0, NULL, first, count);
 		glDrawArrays(mode, first, count);
+		narrow_end(&narrow);
 		nothing_done(e);
 		group_draw_end(e, enabled);
 		folder_draw(e, mode, 0, NULL, first, count, true);
@@ -6065,7 +6344,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 			trace_effective(e, mode, count, first, 0, NULL);
 			struct draw_cost c = draw_begins(e);
 			struct kept kept = keep_begin(e, mode, 0, NULL, first, count);
+			struct narrow narrow = narrow_begin(e, mode, 0, NULL, first, count);
 			glDrawArrays(mode, first, count);
+			narrow_end(&narrow);
 			keep_end(&kept);
 			veil_take(e);
 			nothing_done(e);
@@ -6112,9 +6393,15 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	e->given.indices = indices;
 	e->given.first = 0;
 	e->given.count = count;
+	if (covering_draw(e)) {
+		EAGL_LEAVE(e, 0x220);
+		return;
+	}
 	if (group_draw_begin(e, enabled)) {
 		trace_effective(e, mode, count, 0, type, indices);
+		struct narrow narrow = narrow_begin(e, mode, type, indices, 0, count);
 		glDrawElements(mode, count, type, indices);
+		narrow_end(&narrow);
 		nothing_done(e);
 		group_draw_end(e, enabled);
 		folder_draw(e, mode, type, indices, 0, count, true);
@@ -6124,7 +6411,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 			trace_effective(e, mode, count, 0, type, indices);
 			struct draw_cost c = draw_begins(e);
 			struct kept kept = keep_begin(e, mode, type, indices, 0, count);
+			struct narrow narrow = narrow_begin(e, mode, type, indices, 0, count);
 			glDrawElements(mode, count, type, indices);
+			narrow_end(&narrow);
 			keep_end(&kept);
 			veil_take(e);
 			nothing_done(e);

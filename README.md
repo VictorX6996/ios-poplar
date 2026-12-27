@@ -6,7 +6,7 @@
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-26** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
+As of **2026-12-27** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
 
 **Want to try it?** Go to [Easy install](#easy-install-windows): a Windows PC is enough, and GitHub does the building.
 
@@ -30,14 +30,14 @@ As of **2026-12-26** the phone boots to the **iOS home screen** on its four Gold
 | Battery | Gauge, charging and USB-PD at 5 V and 9 V |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
-| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). The volume buttons follow Android's own volume curve, and the amplifiers' gain is within about 1 dB of Android's |
+| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, (`adsp=5`). It uses Sony's own equalizer settings for each speaker and the same 12 dB boost as Android, with a limiter against distortion and overload. The volume buttons follow Android's volume curve, and the sound is turned down if an amplifier gets hot |
 | Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages also runs and fetches its sources, but the easy install below does not include it: its pack is made separately with `tools/mk-jb.py` |
 
 ## What does not work (yet)
 
-- **Sound comes only from the speakers**: no headphones, earpiece or microphone. It's close to Android's loudness but not tuned the same, because Android's speaker protection and sound tuning run in its audio DSP and aren't used here; a limiter protects the speakers instead. On some boots the audio chip starts badly; the driver notices and restarts it, up to five times.
+- **Sound comes only from the speakers**: no headphones, earpiece or microphone. The tuning is Sony's, but Android's speaker protection, which measures the speakers while they play, isn't used here. A more careful power limit protects them instead, so loud music can get a little quieter after a while at full volume. On some boots the audio chip starts badly; the driver notices and restarts it, up to five times.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
-- **Speed**: swiping the home screen draws about 36 to 47 pictures a second. Opening and closing apps and the app switcher still lag a little, with both the CPU and the GPU near their limit, and Maps is slow.
+- **Speed**: swiping the home screen draws about 36 to 47 pictures a second. App Library, opening and closing apps and the app switcher still lag a little: their slow pictures take about 23 ms, and 60 a second needs 16.7 ms. The CPU (about 18 ms) and the GPU (about 21 ms) are both over that. Maps is slow, and video is decoded on the CPU, which warms the phone.
 - **Only 4 of 8 cores.**
 - **Security is off**: permissive code signing and sandbox, no data protection.
 
@@ -267,9 +267,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
-1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, ~~both speakers on every boot~~, ~~Android's volume curve~~, ~~short sounds no longer cut off~~, then Android's sound tuning and speaker protection.
+1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, ~~both speakers on every boot~~, ~~Android's volume curve~~, ~~short sounds no longer cut off~~, ~~Sony's sound tuning~~, ~~turned down when the amplifiers get hot~~, then Android's speaker protection, and headphones, earpiece and microphones.
 2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
-3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, then no re-reading of pictures that have not changed (written, not tested on the phone yet), cheaper full-screen layers for the app animations, and CoreAnimation on Metal.
+3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, ~~no re-reading of pictures that have not changed~~, ~~cheaper labels~~, ~~only the touched parts of the screen read back~~, then less CPU time for each picture (first part written, not tested on the phone yet), fewer full-screen passes, and CoreAnimation on Metal.
 4. **Tweaks**: ~~a loader~~, ~~ElleKit~~, ~~Sileo with the Procursus packages~~, ~~tweaks in the home screen and in apps~~.
 5. **All eight cores**: an XNU with 4K pages, as an experiment.
 

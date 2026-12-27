@@ -6,7 +6,7 @@
 
 Đây là bản port của [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (nhân XNU mã nguồn mở của Apple, xnu-8796, trên Redmi Note 10 Pro) sang Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), dựa trên [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). Phía trên nhân là **phần hệ thống iOS 16.7.16 (20H392) của iPhone X**: launchd, các tiến trình nền, backboardd và SpringBoard.
 
-Tính đến **26/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
+Tính đến **27/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
 
 **Muốn thử?** Xem phần [Cài đặt dễ dàng](#cài-đặt-dễ-dàng-windows): chỉ cần một máy tính Windows, GitHub sẽ lo phần biên dịch.
 
@@ -30,14 +30,14 @@ Tính đến **26/12/2026**, máy khởi động được vào **màn hình chí
 | Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V |
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
-| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Phím âm lượng theo đúng đường cong âm lượng của Android, độ khuếch đại chỉ kém Android khoảng 1 dB |
+| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x (`adsp=5`). Dùng đúng bộ chỉnh âm (EQ) của Sony cho từng loa và mức tăng 12 dB như Android, kèm bộ giới hạn để tránh méo tiếng và quá tải. Phím âm lượng theo đường cong âm lượng của Android, và máy tự giảm tiếng nếu mạch khuếch đại bị nóng |
 | Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus cũng chạy và tải được nguồn, nhưng phần cài đặt dễ dàng bên dưới không kèm theo Sileo: gói này được tạo riêng bằng `tools/mk-jb.py` |
 
 ## Những gì chưa chạy
 
-- **Âm thanh chỉ phát ra loa ngoài**: chưa có tai nghe, loa thoại và micro. Độ to gần bằng Android nhưng chất âm chưa giống hẳn, vì phần bảo vệ loa và tinh chỉnh âm thanh của Android chạy trong DSP âm thanh và chưa được dùng ở đây; thay vào đó có bộ giới hạn để bảo vệ loa. Có lần khởi động chip âm thanh chạy lỗi; driver tự nhận ra và khởi động lại chip, tối đa năm lần.
+- **Âm thanh chỉ phát ra loa ngoài**: chưa có tai nghe, loa thoại và micro. Âm thanh đã được tinh chỉnh theo thông số của Sony, nhưng chưa dùng phần bảo vệ loa của Android, vốn đo loa ngay trong lúc phát. Thay vào đó, loa được bảo vệ bằng mức giới hạn công suất thận trọng hơn, nên khi mở nhạc to ở âm lượng tối đa, tiếng có thể nhỏ đi một chút sau một lúc. Có lần khởi động chip âm thanh chạy lỗi; driver tự nhận ra và khởi động lại chip, tối đa năm lần.
 - **Chưa có Bluetooth, mạng di động, camera, cảm biến, GPS và Secure Enclave.** `bluetoothd` và `fairplayd` liên tục tự khởi động lại.
-- **Tốc độ**: khi vuốt màn hình chính, máy vẽ được khoảng 36 đến 47 hình mỗi giây. Mở, đóng ứng dụng và trình chuyển ứng dụng vẫn hơi giật vì cả CPU lẫn GPU đều gần hết sức, còn Bản đồ thì chậm.
+- **Tốc độ**: khi vuốt màn hình chính, máy vẽ được khoảng 36 đến 47 hình mỗi giây. Thư viện ứng dụng, lúc mở, đóng ứng dụng và trình chuyển ứng dụng vẫn hơi giật: những hình chậm mất khoảng 23 ms, trong khi muốn đạt 60 hình mỗi giây thì chỉ được 16,7 ms. CPU (khoảng 18 ms) và GPU (khoảng 21 ms) đều vượt mức này. Bản đồ còn chậm, và video được giải mã bằng CPU nên máy ấm lên khi xem.
 - **Chỉ dùng 4 trên 8 nhân.**
 - **Bảo mật đang tắt**: không kiểm tra chặt chữ ký mã và sandbox, không mã hoá dữ liệu.
 
@@ -267,9 +267,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Kế hoạch
 
-1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, ~~đường cong âm lượng của Android~~, ~~âm ngắn không còn bị mất~~, tiếp theo là tinh chỉnh âm thanh và bảo vệ loa như Android.
+1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, ~~đường cong âm lượng của Android~~, ~~âm ngắn không còn bị mất~~, ~~tinh chỉnh âm thanh của Sony~~, ~~giảm tiếng khi mạch khuếch đại nóng~~, tiếp theo là phần bảo vệ loa của Android, rồi tai nghe, loa thoại và micro.
 2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
-3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, tiếp theo là không đọc lại những hình chưa thay đổi (đã viết, chưa thử trên máy), làm nhẹ các lớp phủ cả màn hình trong hiệu ứng ứng dụng, và chạy CoreAnimation trên Metal.
+3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, ~~không đọc lại những hình chưa thay đổi~~, ~~vẽ nhãn chữ nhẹ hơn~~, ~~chỉ đọc lại phần màn hình cần dùng~~, tiếp theo là giảm thời gian CPU cho mỗi hình (đã viết phần đầu, chưa thử trên máy), bớt số lượt vẽ cả màn hình, và chạy CoreAnimation trên Metal.
 4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, ~~Sileo cùng các gói Procursus~~, ~~tweak trong màn hình chính và các ứng dụng~~.
 5. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
 

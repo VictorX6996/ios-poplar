@@ -465,6 +465,8 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  */
 static int blit_targets = 1;
 static int fresh_pictures = 1;          /* a label's picture is new each time it is cleared (nothing_read(), clear_now()) */
+static int trials;                      /* backboardd: fresh_pictures as asked for, plus 1 (trial_choose()) */
+extern unsigned poplar_trial;           /* Mesa's, a5xx/fd5_gmem.c */
 static int shrink_targets;              /* backboardd: the kernel has buffers of the panel's size for the display's surfaces (panel_draw()) */
 static uint32_t panel_ids[2];
 static int target_rgba = 1;             /* boot-arg gltarget_bgra=1: 0 (keep GL_RGBA so a5xx 2D BLIT2D handles glCopyTexSubImage2D) */
@@ -1917,6 +1919,28 @@ frame_begin(struct eagl *e)
 }
 
 /*
+ * Stage 10C.57: Maps' panels vanish for a picture, and three things may do it. Between two pictures the way to draw is
+ * chosen by the minute the status bar shows, so that a video of the screen tells which of them was tried: the minute
+ * modulo 4 is 0: as before; 1: the GPU is waited for before its read cache is emptied; 2: no visibility streams;
+ * 3: without the savings of 10C.46 and 10C.47.
+ */
+static void
+trial_choose(void)
+{
+	static const char *const names[] = { "as before", "waits around the read cache", "no visibility streams", "no savings of 10C.46/47" };
+	static time_t said;
+	time_t minute = time(NULL) / 60;
+
+	if (trials == 0 || minute == said) {
+		return;
+	}
+	said = minute;
+	poplar_trial = (unsigned)(minute % 4);
+	fresh_pictures = poplar_trial != 3 && trials == 2;
+	say("poplar-gl: [10C.57] minute %u: %s\n", (unsigned)(minute % 60), names[poplar_trial]);
+}
+
+/*
  * glFlush, glFinish: what was drawn must be where the display takes it from. `finished`: the
  * library has been waited for already.
  */
@@ -1987,6 +2011,7 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	trial_choose();
 	folder_frame(e);
 	picture_ends(e, after, after - before);
 	asked_for(e, target, after - e->began);
@@ -7466,6 +7491,9 @@ install(void)
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
 		fresh_pictures = strstr(arguments, "glfresh=0") == NULL;
+		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "gltrial=0") == NULL) {
+			trials = fresh_pictures + 1;
+		}
 		under_copies = strstr(arguments, "glunder=0") == NULL;
 		picture_reads = strstr(arguments, "glreads=0") != NULL ? 0 : strstr(arguments, "glreads=1") != NULL ? 1 : 2;
 		panels_find();

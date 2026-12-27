@@ -638,7 +638,23 @@
     rsc->valid = false;
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
-@@ -399,6 +399,13 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+@@ -240,9 +240,15 @@ emit_msaa(struct fd_ringbuffer *ring, uint32_t nr_samples)
+                           A5XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE));
+ }
+ 
++/* (poplar, 10C.57) Which of the ways to draw is tried this minute: libpoplar-gl.dylib (eagl.c) sets it. */
++__attribute__((visibility("default"))) unsigned poplar_trial = 0;
++
+ static bool
+ use_hw_binning(struct fd_batch *batch)
+ {
++   if (poplar_trial == 2)
++      return false;
++
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+ 
+    /* workaround: Like on a3xx, hw binning and scissor optimization
+@@ -399,6 +405,13 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
     OUT_PKT4(ring, REG_A5XX_VFD_POWER_CNTL, 1);
     OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* VFD_POWER_CNTL */
  
@@ -652,7 +668,7 @@
     /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
     fd_wfi(batch, ring);
     OUT_PKT4(ring, REG_A5XX_RB_CCU_CNTL, 1);
-@@ -691,6 +698,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+@@ -691,6 +704,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
  
     fd5_emit_lrz_flush(batch, ring);
  
@@ -666,3 +682,35 @@
     fd5_cache_flush(batch, ring);
     fd5_set_render_mode(batch->ctx, ring, BYPASS);
  }
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
+@@ -90,9 +90,19 @@ fd5_emit_get_fp(struct fd5_emit *emit)
+    return emit->fs;
+ }
+ 
++extern unsigned poplar_trial;
++static inline void fd5_event_write(struct fd_batch *batch, struct fd_ringbuffer *ring,
++                                   enum vgt_event_type evt, bool timestamp);
++
+ static inline void
+ fd5_cache_flush(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
+ {
++   /* (poplar) The registers below act at once, whatever is still on its way through that cache. */
++   if (poplar_trial == 1) {
++      fd5_event_write(batch, ring, CACHE_FLUSH_TS, true);
++      fd_reset_wfi(batch);
++      fd_wfi(batch, ring);
++   }
+    fd_reset_wfi(batch);
+    OUT_PKT4(ring, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
+    OUT_RING(ring, 0x00000000); /* UCHE_CACHE_INVALIDATE_MIN_LO */
+@@ -101,6 +111,9 @@ fd5_cache_flush(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
+    OUT_RING(ring, 0x00000000); /* UCHE_CACHE_INVALIDATE_MAX_HI */
+    OUT_RING(ring, 0x00000012); /* UCHE_CACHE_INVALIDATE */
+    fd_wfi(batch, ring);
++   if (poplar_trial == 1) {
++      OUT_PKT7(ring, CP_WAIT_FOR_ME, 0);
++   }
+ }
+ 
+ static inline void

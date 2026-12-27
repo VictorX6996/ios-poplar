@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..80ef7b7
+index 0000000..2807db9
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1490 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"). Step 1: its firmware is started and asked for its version. Step 2
 + * (Stage 10C.56): it decodes four small H.264 pictures, which are compared with what they have to be. Then it is shut down
@@ -4050,6 +4050,11 @@ index 0000000..80ef7b7
 +#define ANSWER_FILLED           0x221008u
 +#define EVENT_CHIP_FAILED       1u
 +#define EVENT_SESSION_FAILED    2u
++/* (what a session may complain of and go on: the complaint is about one thing it was told) */
++#define COMPLAINT_SETTING       0x1008u         /* it does not have that setting */
++#define COMPLAINT_FORMAT        0x1010u
++#define COMPLAINT_STREAM        0x1012u
++#define COMPLAINT_EXTRA         0x1013u
 +#define EVENT_SIZE_KNOWN        0x1000003u      /* it has read the H.264's header */
 +#define SIZE_FITS               0x1000001u
 +/* and the properties. */
@@ -4693,6 +4698,12 @@ index 0000000..80ef7b7
 +	    o->flags, o->bytes, o->offset, packet[15], packet[16], o->input, count > 22 ? packet[22] : 0);
 +}
 +
++static bool
++complaint_only(uint32_t error)
++{
++	return error == COMPLAINT_SETTING || error == COMPLAINT_FORMAT || error == COMPLAINT_STREAM || error == COMPLAINT_EXTRA;
++}
++
 +/* A packet of the session's, or an event: false if it is neither. */
 +static bool
 +session_heard(uint32_t count)
@@ -4705,6 +4716,8 @@ index 0000000..80ef7b7
 +		if (packet[3] == EVENT_SIZE_KNOWN) {
 +			session.change = packet[4];
 +			say_packet(count);
++		} else if (packet[3] == EVENT_SESSION_FAILED && complaint_only(packet[4])) {
++			printf("SWEET VIDEO: [V2] it does not take something it was told, and goes on\n");
 +		} else if (packet[3] == EVENT_CHIP_FAILED || packet[3] == EVENT_SESSION_FAILED) {
 +			session.failed = true;
 +		}
@@ -5204,7 +5217,7 @@ index 0000000..80ef7b7
 +		return false;
 +	}
 +	video.pace = PACE_NEW;
-+	printf("SWEET VIDEO: [V2] [10C.56] start: %u pictures; its buffers at %#x; output buffers %s\n", CLIP_PICTURES, video.pool_pa,
++	printf("SWEET VIDEO: [V2] [10C.57] start: %u pictures; its buffers at %#x; output buffers %s\n", CLIP_PICTURES, video.pool_pa,
 +	    video.dynamic ? "as they are filled" : "before the start");
 +	if (read_said(VIDEO_DECODER_POWER, "the decoder's core") != 0) {
 +		write_said(VIDEO_DECODER_POWER, 0, "the decoder's core may work");
@@ -5217,8 +5230,8 @@ index 0000000..80ef7b7
 +	if (!session_wait(OPENED, 3000)) {
 +		return false;
 +	}
++	/* (the size is told of the input only: the output has the H.264's, and the firmware refuses it there) */
 +	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_INPUT, CLIP_WIDTH, CLIP_HEIGHT);
-+	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_OUTPUT, CLIP_WIDTH, CLIP_HEIGHT);
 +	PROPERTY(PROPERTY_FORMAT, BUFFER_OUTPUT, FORMAT_NV12);
 +	PROPERTY(PROPERTY_ORDER, ORDER_DECODED);
 +	if (!needs_ask() || !outputs_make() || !needs_ask() || !own_buffers_make(false)) {
@@ -5270,6 +5283,19 @@ index 0000000..80ef7b7
 +	return halted && stopped;
 +}
 +
++/* What the firmware leaves where it says why it stopped. */
++static void
++crash_text_say(const char *when)
++{
++	if (rd32(video.shared, CRASH_AT + 4) == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < 40; i++) {
++		packet[i] = rd32(video.shared, CRASH_AT + 4 + 4 * i);
++	}
++	say_text(when, packet, 40);
++}
++
 +static bool
 +video_steps(bool fresh)
 +{
@@ -5319,13 +5345,13 @@ index 0000000..80ef7b7
 +	if (good) {
 +		good = talk();
 +		printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
++		if (good) {
++			crash_text_say("in the place for why it stopped, while it works");
++		}
 +		good = good && video_step2();
 +	}
-+	if (!good && !video.smmu_lost && rd32(video.shared, CRASH_AT + 4) != 0) {
-+		for (uint32_t i = 0; i < 40; i++) {
-+			packet[i] = rd32(video.shared, CRASH_AT + 4 + 4 * i);
-+		}
-+		say_text("why it stopped", packet, 40);
++	if (!good && !video.smmu_lost) {
++		crash_text_say("why it stopped");
 +	}
 +	smmu_say("after the talk");
 +	announce("it is shut down");
@@ -5352,12 +5378,12 @@ index 0000000..80ef7b7
 +	(void)PE_parse_boot_argn("vid_delay", &wait, sizeof(wait));
 +	sleep_ms(MIN(wait, 600) * 1000);
 +	/* a boot that hangs is not repeated */
-+	if (!poplar_once("/poplar/.vid_10C.56")) {
-+		printf("SWEET VIDEO: [V1] [10C.56] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
++	if (!poplar_once("/poplar/.vid_10C.57")) {
++		printf("SWEET VIDEO: [V1] [10C.57] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
 +		thread_terminate(current_thread());
 +		return;
 +	}
-+	printf("SWEET VIDEO: [V1] [10C.56] start, this one time\n");
++	printf("SWEET VIDEO: [V1] [10C.57] start, this one time\n");
 +	printf("SWEET VIDEO: [V2] step 2 %s\n", video_steps(false) ? "PASSED" : "FAILED");
 +	thread_terminate(current_thread());
 +}

@@ -1257,19 +1257,44 @@ this_boot(const char *begins, char *path, size_t length)
 	return snprintf(path, length, "%s%s", begins, boot_uuid) < (int)length;
 }
 
-/*
- * Boot argument "cart" (Stage 10C.49): the same layers drawn by CoreAnimation with OpenGL ES and then with Metal, off
- * the screen, in processes of their own (ca_compare.m). Once a boot, when the boot's own work is over; a process that
- * does not come to an end is ended.
- */
-static void *
-ca_test_thread(void *arg)
+/* gl_test with one way to run it; one that does not come to an end within `most` seconds is ended. */
+static void
+test_run(const char *way, const char *which, unsigned most)
 {
-	static const char *const ways[] = { "gl", "metal" };
+	char *argv[] = { (char *)POPLAR_GLTEST, (char *)way, (char *)which, NULL };
+	pid_t pid = 0, ended = 0;
+	int status = 0, err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
+	unsigned tenths = 0;
+
+	if (err != 0) {
+		fprintf(stderr, "poplar-why: [10C.58] %s: not started (%d)\n", way, err);
+		return;
+	}
+	while (((ended = waitpid(pid, &status, WNOHANG)) == 0 || (ended < 0 && errno == EINTR)) && tenths++ < most * 10) {
+		usleep(100000);
+	}
+	if (ended == 0) {
+		kill(pid, SIGKILL);
+		(void)waitpid(pid, &status, 0);
+	}
+	fprintf(stderr, "poplar-why: [10C.58] %s %s: pid %d %s after %u.%u s, status %#x\n", way, which != NULL ? which : "", (int)pid,
+	    ended == 0 ? "WAS ENDED" : "ended", tenths / 10, tenths % 10, status);
+}
+
+/*
+ * Tests that run once a boot, when the boot's own work is over, in processes of their own. Boot argument "-vid"
+ * (Stage 10C.58): the video chip decodes two clips (video/video_test.c). "cart" (Stage 10C.49): the same layers drawn by
+ * CoreAnimation with OpenGL ES and then with Metal, off the screen (ca_compare.m).
+ */
+enum { TEST_VIDEO = 1, TEST_CART = 2 };
+
+static void *
+late_tests_thread(void *arg)
+{
+	uintptr_t wanted = (uintptr_t)arg;
 	char marker[64];
 	int fd;
 
-	(void)arg;
 	if (!this_boot("/tmp/.poplar_ca_test.", marker, sizeof(marker)) ||
 	    (fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
 		fprintf(stderr, "poplar-why: [10C.51] not run: it has been in this boot, or no marker (errno %d)\n", errno);
@@ -1277,25 +1302,12 @@ ca_test_thread(void *arg)
 	}
 	close(fd);
 	sleep(90);
-	for (unsigned i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
-		char *argv[] = { (char *)POPLAR_GLTEST, (char *)"--ca", (char *)ways[i], NULL };
-		pid_t pid = 0, ended = 0;
-		int status = 0, err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
-		unsigned tenths = 0;
-
-		if (err != 0) {
-			fprintf(stderr, "poplar-why: [10C.51] %s: not started (%d)\n", ways[i], err);
-			continue;
-		}
-		while (((ended = waitpid(pid, &status, WNOHANG)) == 0 || (ended < 0 && errno == EINTR)) && tenths++ < 1200) {
-			usleep(100000);
-		}
-		if (ended == 0) {
-			kill(pid, SIGKILL);
-			(void)waitpid(pid, &status, 0);
-		}
-		fprintf(stderr, "poplar-why: [10C.51] %s: pid %d %s after %u.%u s, status %#x\n", ways[i], (int)pid,
-		    ended == 0 ? "WAS ENDED" : "ended", tenths / 10, tenths % 10, status);
+	if (wanted & TEST_VIDEO) {
+		test_run("--video", NULL, 90);
+	}
+	if (wanted & TEST_CART) {
+		test_run("--ca", "gl", 120);
+		test_run("--ca", "metal", 120);
 	}
 	return NULL;
 }
@@ -2104,6 +2116,17 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "mediaserverd") == 0) {
 		mediaserverd_fixes(args);
+		if (bootarg_has(args, "-vid")) {
+			/* before a decoder is written for it: may it open the chip's device, and is there where to register one? */
+			int fd = open("/dev/poplar-video", O_RDWR | O_CLOEXEC), error = fd < 0 ? errno : 0;
+
+			fprintf(stderr, "poplar-why: [10C.58] video: mediaserverd %s the device (errno %d), VideoToolbox's way in is %s\n",
+			    fd >= 0 || error == EBUSY ? "MAY OPEN" : "MAY NOT OPEN", error,
+			    dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo") != NULL ? "there" : "not there yet");
+			if (fd >= 0) {
+				close(fd);
+			}
+		}
 		dispatch_async_f(dispatch_get_main_queue(),NULL,media_trace);
 		return;
 	}
@@ -2141,10 +2164,11 @@ poplar_inject_init(void)
 	if (metal_test || bootarg_has(args, "poplar_gltest=1")) {
 		maybe_run_gltest(metal_test);
 	}
-	if (bootarg_has(args, "cart")) {
+	uintptr_t late = (bootarg_has(args, "-vid") ? TEST_VIDEO : 0) | (bootarg_has(args, "cart") ? TEST_CART : 0);
+	if (late != 0) {
 		pthread_t thread;
 
-		if (pthread_create(&thread, NULL, ca_test_thread, NULL) == 0) {
+		if (pthread_create(&thread, NULL, late_tests_thread, (void *)late) == 0) {
 			pthread_detach(thread);
 		}
 	}

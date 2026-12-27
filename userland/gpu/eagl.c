@@ -1919,9 +1919,9 @@ frame_begin(struct eagl *e)
 }
 
 /*
- * Stage 10C.57: Maps' panels vanish for a picture, and three things may do it. Between two pictures the way to draw is
- * chosen by the minute the status bar shows, so that a video of the screen tells which of them was tried: the minute
- * modulo 4 is 0: as before; 1: the GPU is waited for before its read cache is emptied; 2: no visibility streams;
+ * Stage 10C.57: Maps' panels vanish for a picture, and three things may do it. With the boot argument
+ * gltrial=1 the way to draw is chosen between two pictures by the minute the status bar shows, so that a video of the
+ * screen tells which of them was tried: the minute modulo 4 is 0: as before; 1: the GPU is waited for before its read cache is emptied; 2: no visibility streams;
  * 3: without the savings of 10C.46 and 10C.47.
  */
 static void
@@ -7491,7 +7491,7 @@ install(void)
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
 		fresh_pictures = strstr(arguments, "glfresh=0") == NULL;
-		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "gltrial=0") == NULL) {
+		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "gltrial=1") != NULL) {
 			trials = fresh_pictures + 1;
 		}
 		under_copies = strstr(arguments, "glunder=0") == NULL;

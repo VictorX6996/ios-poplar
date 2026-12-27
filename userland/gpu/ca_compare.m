@@ -1,5 +1,5 @@
 /*
- * gl_test --ca gl, then gl_test --ca metal (Stage 10C.49; boot argument "cart", see ca_test_thread() in poplar_inject.c):
+ * gl_test --ca gl, then gl_test --ca metal (Stage 10C.49; boot argument "cart", see late_tests_thread() in poplar_inject.c):
  * what would the screen cost if CoreAnimation drew it with Metal?
  *
  * CoreAnimation draws the same layers into a surface of memory, never shown, once with its OpenGL ES renderer

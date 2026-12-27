@@ -1223,10 +1223,10 @@ index cb67b4d..3812bb5 100644
  };
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..343a870
+index 0000000..79a8293
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,1144 @@
+@@ -0,0 +1,1154 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -2339,6 +2339,16 @@ index 0000000..343a870
 +	}
 +	return stage_write_file(marker, (const uint8_t *)"tried\n", 6u, 0644, ctx) == 0 &&
 +	       VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
++}
++
++/* ... and gone again, once that went well. */
++bool poplar_forget(const char *marker);
++bool
++poplar_forget(const char *marker)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++
++	return rootvnode != NULLVP && sweet_kern_unlink(marker, ctx) == 0 && VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
 +}
 +
 +void

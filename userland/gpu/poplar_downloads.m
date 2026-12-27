@@ -9,6 +9,10 @@
  * Stage 10C.42: the cause was one step earlier, no folder was found for the file. iOS takes iCloud Drive if somebody is
  * signed in and On My iPhone if not, and makes "Downloads" there; when that fails it hands on nothing, not even why.
  * Then the folder is looked for once more, straight in On My iPhone, and each step says what went wrong.
+ *
+ * Stage 10C.43: the reason was the kernel, which now answers for HFS what On My iPhone asks of each file
+ * (sweet_apfs_answer() in bsd/vfs/vfs_syscalls.c). And who asks for the folder is handed the error too, the second
+ * argument: without it the service ended on whatever was in that register.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -22,7 +26,7 @@ static preprocessor preprocessor_before;
 static void (*presend_before)(id, SEL);
 static id (*move_before)(id, SEL, id, id, id);
 static unsigned raised;
-static void (*fetch_before)(id, SEL, void (^)(id));
+static void (*fetch_before)(id, SEL, void (^)(id, id));
 static void (*finish_before)(id, SEL, id, id);
 static id (*error_before)(id, SEL, long, id, id);
 
@@ -91,7 +95,7 @@ why(id error)
 
 /* On My iPhone's Downloads; On My iPhone itself if that folder can't be made; nothing if there is neither. */
 static void
-on_my_iphone(id settings, void (^done)(id))
+on_my_iphone(id settings, id first, void (^done)(id, id))
 {
 	id domains = (id)objc_getClass("FPProviderDomain"), items = ask((id)objc_getClass("FPItemManager"), "defaultManager");
 	SEL domain_of = sel_registerName("fetchProviderDomainWithID:completionHandler:");
@@ -102,41 +106,41 @@ on_my_iphone(id settings, void (^done)(id))
 	    !class_respondsToSelector(object_getClass(items), root_of) ||
 	    !class_respondsToSelector(object_getClass(settings), folder_in)) {
 		fprintf(stderr, "poplar-why: On My iPhone can't be asked for\n");
-		done(nil);
+		done(nil, first);
 		return;
 	}
 	((void (*)(id, SEL, id, void (^)(id, id)))objc_msgSend)(domains, domain_of,
 	    (id)CFSTR("com.apple.FileProvider.LocalStorage"), ^(id domain, id error) {
 		if (domain == nil) {
 			fprintf(stderr, "poplar-why: On My iPhone is not there: %.400s\n", why(error));
-			done(nil);
+			done(nil, error != nil ? error : first);
 			return;
 		}
 		((void (*)(id, SEL, id, void (^)(id, id)))objc_msgSend)(items, root_of, domain, ^(id root, id missing) {
 			if (root == nil) {
 				fprintf(stderr, "poplar-why: On My iPhone can't be opened: %.400s\n", why(missing));
-				done(nil);
+				done(nil, missing != nil ? missing : first);
 				return;
 			}
 			((void (*)(id, SEL, id, void (^)(id, id)))objc_msgSend)(settings, folder_in, root, ^(id folder, id refused) {
 				fprintf(stderr, "poplar-why: On My iPhone %s: %.400s\n",
 				    folder != nil ? "has a Downloads folder" : "takes the file itself, Downloads can't be made", why(refused));
-				done(folder != nil ? folder : root);
+				done(folder != nil ? folder : root, nil);
 			});
 		});
 	});
 }
 
 static void
-fetch(id self, SEL name, void (^done)(id))
+fetch(id self, SEL name, void (^done)(id, id))
 {
-	fetch_before(self, name, ^(id folder) {
+	fetch_before(self, name, ^(id folder, id error) {
 		if (folder != nil) {
-			done(folder);
+			done(folder, error);
 			return;
 		}
 		fprintf(stderr, "poplar-why: iOS found no folder for downloads; On My iPhone is asked\n");
-		on_my_iphone(self, done);
+		on_my_iphone(self, error, done);
 	});
 }
 
@@ -182,5 +186,5 @@ poplar_downloads_fixes(void)
 	replace("DOCDownloadSettings", "fetchDefaultDownloadsLocationItem:", &fetch_before, (IMP)fetch);
 	replace("DOCDownloadSettings", "_createErrorForCode:localizedDescription:underlyingError:", &error_before, (IMP)make_error);
 	replace("FPActionOperation", "finishWithResult:error:", &finish_before, (IMP)finish);
-	fprintf(stderr, "poplar-why: [10C.42] downloads are watched\n");
+	fprintf(stderr, "poplar-why: [10C.43] downloads are watched\n");
 }

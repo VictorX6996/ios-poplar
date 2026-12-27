@@ -2351,7 +2351,7 @@ index 0000000..b7f8ec5
 +
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 90e68bb..2d1766a 100644
+index 90e68bb..63b9c31 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -824,6 +824,10 @@ vfs_notify_mount(vnode_t pdvp)
@@ -2426,7 +2426,59 @@ index 90e68bb..2d1766a 100644
  	}
  	strlcpy(&sfs->f_mntonname[0], &vsfs->f_mntonname[0], MAXPATHLEN);
  	strlcpy(&sfs->f_mntfromname[0], &vsfs->f_mntfromname[0], MAXPATHLEN);
-@@ -13614,7 +13656,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -12529,6 +12571,39 @@ handle_auth(vnode_t vp, u_long cmd, caddr_t data, u_long options, vfs_context_t
+  * Make a filesystem-specific control call:
+  */
+ /* ARGSUSED */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * Stage 10C.43: what only APFS is asked (group 'J'), answered for our HFS. "On My iPhone" asks it of each file before it
++ * shows, makes or moves it (fpfs_* in FileProvider.framework), and a file that gives ENOTTY is not there for it: Files
++ * was empty and Safari found no folder for its downloads. The answers are APFS's for a file that nobody keeps in a cloud;
++ * where it is a refusal, it is the only one that the asker takes. Any other command goes on failing, and is said.
++ */
++static int
++sweet_apfs_answer(u_long cmd, caddr_t data)
++{
++	static uint32_t said;
++	char who[MAXCOMLEN + 1];
++
++	switch (cmd) {
++	case _IOR('J', 0x4a, uint64_t):         /* in which sync root is it: in none */
++	case _IOR('J', 0x48, uint32_t):         /* is it a sync root: no */
++	case _IOR('J', 0x47, uint64_t):         /* may its contents be thrown away: no */
++		bzero(data, IOCPARM_LEN(cmd));
++		return 0;
++	case _IOW('J', 0x02, uint64_t):         /* count what is under it: fpfs_track_document() takes EINVAL */
++		return EINVAL;
++	case _IOC(IOC_INOUT, 'J', 0x20, 0x28):  /* those counts: fpfs_fgethandle() takes ENOTSUP */
++		return ENOTSUP;
++	default:
++		if (os_atomic_inc_orig(&said, relaxed) < 16) {
++			proc_selfname(who, sizeof(who));
++			printf("SWEET FILES: [10C.43] %s asks what only APFS knows: 0x%lx, not answered\n", who, cmd);
++		}
++		return ENOTTY;
++	}
++}
++#endif
++
+ static int
+ fsctl_internal(proc_t p, vnode_t *arg_vp, u_long cmd, user_addr_t udata, u_long options, vfs_context_t ctx)
+ {
+@@ -12757,6 +12832,11 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (error == ENOTTY && IOCGROUP(cmd) == 'J') {
++			error = sweet_apfs_answer(cmd, data);
++		}
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -13614,7 +13694,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
  			strlcpy(&sfs.f_fstypename[0], &mp->fstypename_override[0], MFSNAMELEN);
  		} else {
@@ -2435,7 +2487,7 @@ index 90e68bb..2d1766a 100644
  		}
  		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
  		strlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);
-@@ -13692,7 +13734,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -13692,7 +13772,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
  			strlcpy(&sfs.f_fstypename[0], &mp->fstypename_override[0], MFSNAMELEN);
  		} else {
@@ -2444,7 +2496,7 @@ index 90e68bb..2d1766a 100644
  		}
  		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
  		strlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);
-@@ -14579,3 +14621,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+@@ -14579,3 +14659,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
  
  	return error;
  }

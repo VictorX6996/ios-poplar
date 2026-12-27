@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..b2d5990
+index 0000000..fafcba8
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,850 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3955,6 +3955,8 @@ index 0000000..b2d5990
 +extern bool poplar_image_stop(const char *name, uint32_t processor);
 +/* bsd/dev/sweet_poplar_wifi_probe.c */
 +extern void poplar_trustzone_log(void);
++/* bsd/kern/sweet_stage.c */
++extern bool poplar_once(const char *marker);
 +extern void sweet_poplar_video_init(void);
 +
 +#define MAP_DEVICE              7u              /* VM_WIMG_IO */
@@ -3985,6 +3987,8 @@ index 0000000..b2d5990
 +#define VIDEO_POWER             0x1024u
 +#define SMMU_AHB                0xe004u
 +#define SMMU_POWER              0xe020u
++#define SMMU_AXI                0xe008u         /* the clock of its way to memory */
++#define VIDEO_TRIED             "/poplar/.vid_10C.54"
 +
 +#define SMMU_PA                 0x0cd00000u
 +#define SMMU_SIZE               0x40000u
@@ -4044,6 +4048,9 @@ index 0000000..b2d5990
 +	struct { uint32_t at, smr, s2cr; } opened[VIDEO_STREAMS];
 +	uint32_t opens;
 +	struct { uint32_t number, control, kind; bool on; } detour;
++	bool smmu_lost;                         /* what we set there is not ours any more */
++	uint32_t old_axi;
++	bool axi_on;
 +	bool answered, version_known;
 +} video;
 +static uint32_t packet[PACKET_WORDS];
@@ -4075,6 +4082,17 @@ index 0000000..b2d5990
 +{
 +	printf("SWEET VIDEO: [V1] next: %s\n", what);
 +	sleep_ms(2200);
++}
++
++/* Stage 10C.54: 10C.53 froze somewhere in these writes, so each is said first, and read back. */
++static void
++write_said(uint32_t at, uint32_t value, const char *what)
++{
++	printf("SWEET VIDEO: [V1] next: %s, %#x becomes %#x\n", what, at, value);
++	sleep_ms(2200);
++	wr32(video.regs, at, value);
++	uint32_t back = rd32(video.regs, at);
++	printf("SWEET VIDEO: [V1] %#x is %#x%s\n", at, back, back == value ? "" : ", NOT what was written");
 +}
 +
 +static bool
@@ -4283,6 +4301,10 @@ index 0000000..b2d5990
 +static void
 +smmu_close(void)
 +{
++	if (video.smmu_lost) {
++		printf("SWEET VIDEO: [V1] the SMMU is left as it is until the next boot\n");
++		return;
++	}
 +	while (video.opens > 0) {
 +		video.opens--;
 +		wr32(video.smmu, 0x800 + 4 * video.opened[video.opens].at, video.opened[video.opens].smr);
@@ -4297,6 +4319,79 @@ index 0000000..b2d5990
 +		video.detour.on = false;
 +		printf("SWEET VIDEO: [V1] the SMMU's context %u is given back\n", video.detour.number);
 +	}
++}
++
++/* What the SMMU's shared part holds, before TrustZone starts the firmware and after. */
++#define LOOK_MATCHES    128
++#define LOOK_CONTEXTS   (SMMU_SIZE / 2 / 0x1000)
++static struct smmu_look {
++	uint32_t control, id0, id1, matches, contexts;
++	uint32_t smr[LOOK_MATCHES], s2cr[LOOK_MATCHES], kind[LOOK_CONTEXTS];
++} look_before, look_after;
++
++static void
++smmu_look(struct smmu_look *look)
++{
++	look->control = rd32(video.smmu, 0);
++	look->id0 = rd32(video.smmu, 0x20);
++	look->id1 = rd32(video.smmu, 0x24);
++	look->matches = MIN(look->id0 & 0xff, LOOK_MATCHES);
++	look->contexts = MIN(look->id1 & 0xff, LOOK_CONTEXTS);
++	for (uint32_t i = 0; i < look->matches; i++) {
++		look->smr[i] = rd32(video.smmu, 0x800 + 4 * i);
++		look->s2cr[i] = rd32(video.smmu, 0xc00 + 4 * i);
++	}
++	for (uint32_t i = 0; i < look->contexts; i++) {
++		look->kind[i] = rd32(video.smmu, SMMU_CONTEXT_KIND(i));
++	}
++}
++
++/*
++ * Whether the chip's streams still go as smmu_open() set them. TrustZone gives the firmware a context as well: a context's
++ * own registers are read only if nothing says that it is somebody else's now (a read of a secure one may reset the phone).
++ */
++static bool
++smmu_kept(void)
++{
++	const struct smmu_look *was = &look_before, *is = &look_after;
++	uint32_t changed = 0;
++	bool kept = true;
++
++	announce("the SMMU is read again");
++	smmu_look(&look_after);
++	printf("SWEET VIDEO: [V1] SMMU before and after the start: control %#x %#x, %#x %#x, %#x %#x, refused %#x\n", was->control,
++	    is->control, was->id0, is->id0, was->id1, is->id1, rd32(video.smmu, 0x48));
++	for (uint32_t i = 0; i < MIN(was->matches, is->matches); i++) {
++		if (was->smr[i] == is->smr[i] && was->s2cr[i] == is->s2cr[i]) {
++			continue;
++		}
++		changed++;
++		printf("SWEET VIDEO: [V1] match %u: %#x %#x became %#x %#x\n", i, was->smr[i], was->s2cr[i], is->smr[i], is->s2cr[i]);
++		for (uint32_t k = 0; k < video.opens; k++) {
++			kept = kept && video.opened[k].at != i;
++		}
++	}
++	for (uint32_t i = 0; i < MIN(was->contexts, is->contexts); i++) {
++		if (was->kind[i] == is->kind[i]) {
++			continue;
++		}
++		changed++;
++		printf("SWEET VIDEO: [V1] context %u: kind %#x became %#x\n", i, was->kind[i], is->kind[i]);
++		kept = kept && !(video.detour.on && video.detour.number == i);
++	}
++	for (uint32_t k = 0; k < video.opens; k++) {
++		kept = kept && video.opened[k].at < is->matches;
++	}
++	kept = kept && is->control == was->control && !(video.detour.on && video.detour.number >= is->contexts);
++	if (kept && video.detour.on) {
++		announce("our context is read again");
++		uint32_t control = rd32(video.smmu, SMMU_CONTEXT(video.detour.number));
++		printf("SWEET VIDEO: [V1] our context's control is %#x\n", control);
++		kept = !(control & 1);
++	}
++	printf("SWEET VIDEO: [V1] %u of the SMMU's registers changed, what we set is %s\n", changed, kept ? "as it was" : "NOT OURS ANY MORE");
++	video.smmu_lost = !kept;
++	return kept;
 +}
 +
 +/* ---- the queues ---- */
@@ -4472,28 +4567,66 @@ index 0000000..b2d5990
 +
 +/* ---- the steps ---- */
 +
-+static bool
-+talk(void)
++/* The device tree's reg-presets, how the chip goes to its bus; one that is so already is left alone. */
++static void
++presets_make(const char *what)
 +{
 +	static const struct { uint32_t at, value; } presets[] = {
 +		{ 0x80124, 3 }, { 0x80550, 0x01111111 }, { 0x80560, 0x01111111 }, { 0x80568, 0x01111111 }, { 0x80570, 0x01111111 },
 +		{ 0x80580, 0x01111111 }, { 0x80588, 0x01111111 }, { 0xe2010, 0 },
 +	};
++	const uint32_t count = sizeof(presets) / sizeof(presets[0]);
++	uint32_t old[sizeof(presets) / sizeof(presets[0])];
++
++	announce(what);
++	for (uint32_t i = 0; i < count; i++) {
++		old[i] = rd32(video.regs, presets[i].at);
++	}
++	printf("SWEET VIDEO: [V1] its bus registers: %#x %#x %#x %#x %#x %#x %#x %#x\n", old[0], old[1], old[2], old[3], old[4], old[5],
++	    old[6], old[7]);
++	for (uint32_t i = 0; i < count; i++) {
++		if (old[i] != presets[i].value) {
++			write_said(presets[i].at, presets[i].value, "a bus register");
++		}
++	}
++}
++
++/* The clock of the SMMU's way to memory, which 10C.53 took for granted; and what else has to do with the chip's power. */
++static void
++clocks_look(void)
++{
++	video.old_axi = rd32(video.clocks, SMMU_AXI);
++	printf("SWEET VIDEO: [V1] the SMMU's clocks %#x %#x, its power's switch %#x, bus source %#x %#x; the cores' power %#x %#x, clocks "
++	    "%#x %#x\n", rd32(video.clocks, SMMU_AHB), video.old_axi, rd32(video.clocks, 0xe024), rd32(video.clocks, 0xd000),
++	    rd32(video.clocks, 0xd004), rd32(video.clocks, 0x1040), rd32(video.clocks, 0x1044), rd32(video.clocks, 0x1048),
++	    rd32(video.clocks, 0x104c));
++	if (!(video.old_axi & 1)) {
++		announce("the SMMU's clock to memory was OFF, and is switched on");
++		wr32(video.clocks, SMMU_AXI, video.old_axi | 1);
++		video.axi_on = true;
++		sleep_ms(1);
++		printf("SWEET VIDEO: [V1] ... it is %#x now\n", rd32(video.clocks, SMMU_AXI));
++	}
++}
++
++static bool
++talk(void)
++{
 +	static const uint32_t hello[] = { 12, COMMAND_INIT, 1 };
 +	static const uint32_t log[] = { 24, COMMAND_SET, 1, PROPERTY_LOG, 0x1c, 1 };     /* errors and the most important, by queue */
 +	static const uint32_t version[] = { 16, COMMAND_GET, 1, PROPERTY_VERSION };
 +	uint32_t status = 0, ms = 0;
 +
-+	for (uint32_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
-+		wr32(video.regs, presets[i].at, presets[i].value);
-+	}
-+	wr32(video.regs, VIDEO_SHARED_PLACE, video.shared_pa);
-+	wr32(video.regs, VIDEO_SHARED_SIZE, SHARED_SIZE);
-+	wr32(video.regs, VIDEO_ARGUMENT2, video.shared_pa);
-+	wr32(video.regs, VIDEO_ARGUMENT1, 1);
-+	wr32(video.regs, VIDEO_CRASH_PLACE, video.shared_pa + CRASH_AT);
-+	wr32(video.regs, VIDEO_IRQ_MASK, 8);
++	presets_make("its bus registers are read again");
++	write_said(VIDEO_SHARED_PLACE, video.shared_pa, "where the shared memory is");
++	write_said(VIDEO_SHARED_SIZE, SHARED_SIZE, "how large it is");
++	write_said(VIDEO_ARGUMENT2, video.shared_pa, "where the queues are");
++	write_said(VIDEO_ARGUMENT1, 1, "that there are queues");
++	write_said(VIDEO_CRASH_PLACE, video.shared_pa + CRASH_AT, "where it says why it stopped");
++	write_said(VIDEO_IRQ_MASK, 8, "its interrupts");
++	announce("THE FIRMWARE IS TOLD TO BEGIN");
 +	wr32(video.regs, VIDEO_INIT, 1);
++	announce("it was told; its status is read");
 +	for (; ms < 1000 && status == 0; ms++) {
 +		sleep_ms(1);
 +		status = rd32(video.regs, VIDEO_STATUS);
@@ -4545,6 +4678,7 @@ index 0000000..b2d5990
 +	if (!poplar_rpm_mss_proxy_votes() || !power_on()) {
 +		goto done;
 +	}
++	clocks_look();
 +	announce("its registers are read");
 +	uint32_t version = rd32(video.regs, VIDEO_VERSION);
 +	printf("SWEET VIDEO: [V1] the chip: version %u.%u.%u (%#x), status %#x\n", version >> 28, version >> 16 & 0xfff, version & 0xffff,
@@ -4563,14 +4697,20 @@ index 0000000..b2d5990
 +		printf("SWEET VIDEO: [V1] the memory for the queues does not keep what is written\n");
 +		goto done;
 +	}
++	presets_make("its bus registers are read");
++	smmu_look(&look_before);
 +	announce("TrustZone checks the firmware and starts it");
 +	if (!poplar_image_start("venus", PAS_VIDEO, FIRMWARE_PA, FIRMWARE_SIZE)) {
 +		poplar_trustzone_log();
 +		goto done;
 +	}
-+	announce("queues and hello");
-+	good = talk();
-+	if (!good && rd32(video.shared, CRASH_AT + 4) != 0) {
++	announce("TrustZone's log is read");
++	poplar_trustzone_log();
++	good = smmu_kept();
++	if (good) {
++		good = talk();
++	}
++	if (!good && !video.smmu_lost && rd32(video.shared, CRASH_AT + 4) != 0) {
 +		for (uint32_t i = 0; i < 40; i++) {
 +			packet[i] = rd32(video.shared, CRASH_AT + 4 + 4 * i);
 +		}
@@ -4582,6 +4722,10 @@ index 0000000..b2d5990
 +done:
 +	if (off) {
 +		smmu_close();
++		if (video.axi_on) {
++			wr32(video.clocks, SMMU_AXI, video.old_axi);
++			video.axi_on = false;
++		}
 +		power_off();
 +	} else {
 +		printf("SWEET VIDEO: [V1] clocks and power stay on until the next boot\n");
@@ -4596,7 +4740,12 @@ index 0000000..b2d5990
 +
 +	(void)PE_parse_boot_argn("vid_delay", &wait, sizeof(wait));
 +	sleep_ms(MIN(wait, 600) * 1000);
-+	printf("SWEET VIDEO: [V1] start\n");
++	if (!poplar_once(VIDEO_TRIED)) {
++		printf("SWEET VIDEO: [V1] [10C.54] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	printf("SWEET VIDEO: [V1] [10C.54] start, this one time\n");
 +	bool good = video_step1();
 +	printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
 +	thread_terminate(current_thread());

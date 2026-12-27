@@ -1223,10 +1223,10 @@ index cb67b4d..3812bb5 100644
  };
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..b7f8ec5
+index 0000000..343a870
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,1130 @@
+@@ -0,0 +1,1144 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -2325,6 +2325,20 @@ index 0000000..b7f8ec5
 +	(void)vfs_update_vfsstat(mp, ctx, VFS_KERNEL_EVENT);
 +	printf("SWEET GROW: [10C.23] %s (%d): volume is %llu MiB, %llu MiB free\n", err == 0 ? "done" : "FAILED", err,
 +	    st->f_blocks * st->f_bsize >> 20, st->f_bfree * st->f_bsize >> 20);
++}
++
++/* True the first time only: the marker is on disk before what may take the phone down (sweet_poplar_video.c). */
++bool poplar_once(const char *marker);
++bool
++poplar_once(const char *marker)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++
++	if (rootvnode == NULLVP || vnode_vfsisrdonly(rootvnode) || stage_path_exists(marker, ctx)) {
++		return false;
++	}
++	return stage_write_file(marker, (const uint8_t *)"tried\n", 6u, 0644, ctx) == 0 &&
++	       VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
 +}
 +
 +void

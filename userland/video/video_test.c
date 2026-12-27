@@ -1,6 +1,6 @@
 /*
  * gl_test --video: two known clips through /dev/poplar-video into an IOSurface, each picture compared with what it has to
- * be, and how fast it goes. Started once a boot by libpoplar-inject (boot argument -vid); the log is all that comes of it.
+ * be, and how fast it goes. Started once a boot by libpoplar-inject (boot argument vidtest=1); the log is all that comes of it.
  */
 #ifndef VIDEO_TEST
 #include <CoreFoundation/CoreFoundation.h>

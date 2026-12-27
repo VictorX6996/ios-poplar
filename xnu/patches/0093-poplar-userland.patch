@@ -1223,10 +1223,10 @@ index cb67b4d..3812bb5 100644
  };
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..79a8293
+index 0000000..6109182
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,1154 @@
+@@ -0,0 +1,1164 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -2327,18 +2327,28 @@ index 0000000..79a8293
 +	    st->f_blocks * st->f_bsize >> 20, st->f_bfree * st->f_bsize >> 20);
 +}
 +
-+/* True the first time only: the marker is on disk before what may take the phone down (sweet_poplar_video.c). */
++/*
++ * 1 the first time only: the marker is on disk before what may take the phone down (sweet_poplar_video.c). 0: it was
++ * there, or cannot be written. -1: the disk cannot be written yet.
++ */
++int poplar_mark(const char *marker);
++int
++poplar_mark(const char *marker)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++
++	if (rootvnode == NULLVP || vnode_vfsisrdonly(rootvnode)) {
++		return -1;
++	}
++	return !stage_path_exists(marker, ctx) && stage_write_file(marker, (const uint8_t *)"tried\n", 6u, 0644, ctx) == 0 &&
++	       VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
++}
++
 +bool poplar_once(const char *marker);
 +bool
 +poplar_once(const char *marker)
 +{
-+	vfs_context_t ctx = vfs_context_kernel();
-+
-+	if (rootvnode == NULLVP || vnode_vfsisrdonly(rootvnode) || stage_path_exists(marker, ctx)) {
-+		return false;
-+	}
-+	return stage_write_file(marker, (const uint8_t *)"tried\n", 6u, 0644, ctx) == 0 &&
-+	       VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
++	return poplar_mark(marker) == 1;
 +}
 +
 +/* ... and gone again, once that went well. */

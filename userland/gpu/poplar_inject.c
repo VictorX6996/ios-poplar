@@ -1282,8 +1282,8 @@ test_run(const char *way, const char *which, unsigned most)
 }
 
 /*
- * Tests that run once a boot, when the boot's own work is over, in processes of their own. Boot argument "-vid"
- * (Stage 10C.58): the video chip decodes two clips (video/video_test.c). "cart" (Stage 10C.49): the same layers drawn by
+ * Tests that run once a boot, when the boot's own work is over, in processes of their own. Boot argument "vidtest=1"
+ * (with "-vid"): the video chip decodes two clips (video/video_test.c). "cart" (Stage 10C.49): the same layers drawn by
  * CoreAnimation with OpenGL ES and then with Metal, off the screen (ca_compare.m).
  */
 enum { TEST_VIDEO = 1, TEST_CART = 2 };
@@ -2060,6 +2060,16 @@ sharingd_fixes(void)
 	method_setImplementation(method, (IMP)no_bluetooth_controller);
 }
 
+/* userland/video/poplar_decoder.c */
+extern void poplar_decoder_register(void);
+
+static void
+video_decoder_start(void *unused)
+{
+	(void)unused;
+	poplar_decoder_register();
+}
+
 __attribute__((constructor))
 static void
 poplar_inject_init(void)
@@ -2117,15 +2127,7 @@ poplar_inject_init(void)
 	if (name != NULL && strcmp(name, "mediaserverd") == 0) {
 		mediaserverd_fixes(args);
 		if (bootarg_has(args, "-vid")) {
-			/* before a decoder is written for it: may it open the chip's device, and is there where to register one? */
-			int fd = open("/dev/poplar-video", O_RDWR | O_CLOEXEC), error = fd < 0 ? errno : 0;
-
-			fprintf(stderr, "poplar-why: [10C.58] video: mediaserverd %s the device (errno %d), VideoToolbox's way in is %s\n",
-			    fd >= 0 || error == EBUSY ? "MAY OPEN" : "MAY NOT OPEN", error,
-			    dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo") != NULL ? "there" : "not there yet");
-			if (fd >= 0) {
-				close(fd);
-			}
+			dispatch_async_f(dispatch_get_main_queue(), NULL, video_decoder_start);
 		}
 		dispatch_async_f(dispatch_get_main_queue(),NULL,media_trace);
 		return;
@@ -2164,7 +2166,7 @@ poplar_inject_init(void)
 	if (metal_test || bootarg_has(args, "poplar_gltest=1")) {
 		maybe_run_gltest(metal_test);
 	}
-	uintptr_t late = (bootarg_has(args, "-vid") ? TEST_VIDEO : 0) | (bootarg_has(args, "cart") ? TEST_CART : 0);
+	uintptr_t late = (bootarg_has(args, "vidtest=1") ? TEST_VIDEO : 0) | (bootarg_has(args, "cart") ? TEST_CART : 0);
 	if (late != 0) {
 		pthread_t thread;
 

@@ -81,8 +81,10 @@ nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 	-framework IOKit \
 	-lobjc \
 	-o "${OUT}/poplar/lib/libpoplar-inject.dylib" \
+	"-I${USERLAND_DIR}/video" -Wno-four-char-constants \
 	"${USERLAND_DIR}/gpu/poplar_inject.c" \
-	"${USERLAND_DIR}/gpu/poplar_downloads.m"
+	"${USERLAND_DIR}/gpu/poplar_downloads.m" \
+	"${USERLAND_DIR}/video/poplar_decoder.c"
 "${STRIP_BIN}" -x "${OUT}/poplar/lib/libpoplar-inject.dylib"
 /usr/bin/codesign -f -s - "${OUT}/poplar/lib/libpoplar-inject.dylib"
 

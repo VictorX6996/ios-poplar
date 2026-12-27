@@ -2,15 +2,16 @@ Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: 
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
-index 0000000..3d30b61
+index 0000000..2e15fa6
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_adsp.c
-@@ -0,0 +1,3907 @@
+@@ -0,0 +1,3974 @@
 +/*
 + * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
 + *
 + * boot-arg adsp=1 asks for step 1, adsp=2 for 1 and 2, adsp=3 for 1 and 3, adsp=4 for 1
-+ * and 4, adsp=5 for 1 and 5; without that nothing here is touched. A thread waits adsp_delay seconds (default 40), then:
++ * and 4, adsp=5 for 1 and 5; without that nothing here is touched. A thread, as soon as the disk can be
++ * written (adsp_delay=N: after N seconds):
 + *   1  finds our shared-memory partition with the DSP and checks the image in the modem partition
 + *   2  makes our items there: SMP2P (429), GLINK's descriptor (478) and our queue (479)
 + *   3  has TrustZone take the image's header and its place, and copies the image there
@@ -64,6 +65,8 @@ index 0000000..3d30b61
 +extern kern_return_t thread_terminate(thread_t thread);
 +extern void thread_set_thread_name(thread_t thread, const char *name);
 +extern bool poplar_rpm_mss_proxy_votes(void);
++extern int poplar_mark(const char *marker);
++extern bool poplar_forget(const char *marker);
 +extern bool poplar_rpm_clka(unsigned clk_id, uint32_t enable);
 +extern int sweet_spmi_codec_clock(bool on);
 +/* bsd/dev/sweet_poplar_wifi_probe.c: files of the modem partition's /IMAGE directory */
@@ -228,7 +231,44 @@ index 0000000..3d30b61
 +	return r[0] == 0 && r[1] == 0;
 +}
 +
-+static bool walked;                     /* the whole way was gone once and the phone lives: no more pauses for the log */
++static bool walked;                     /* no pauses for the log: the last start went well, or this boot's first did */
++
++/*
++ * The start is guarded: a file says that one is under way. If it is there at boot, the phone went down in the last one, and
++ * this one goes the old slow way, whose last line is on the disk if it happens again.
++ */
++#define GUARD                   "/poplar/.adsp_started"
++#define SLOW_START_MS           40000u
++
++#ifndef ADSP_TEST
++static bool guarded;
++
++static void
++guard_lifter(__unused void *parameter, __unused wait_result_t result)
++{
++	if (!poplar_forget(GUARD)) {
++		printf("SWEET ADSP: [10C.59] the guard's file stays: the next start is a slow one\n");
++	}
++	thread_terminate(current_thread());
++}
++
++/* By a thread of its own: the disk may take longer than the stream can wait. */
++static void
++guard_lift(void)
++{
++	thread_t thread;
++
++	if (guarded && kernel_thread_start(guard_lifter, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		guarded = false;
++	}
++}
++#else
++static void
++guard_lift(void)
++{
++}
++#endif
 +
 +/* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
 +static void
@@ -3661,6 +3701,8 @@ index 0000000..3d30b61
 +	return music.unclean < 3;
 +}
 +
++static uint64_t started_at;             /* ms */
++
 +/* The stream never ends by itself; the amplifiers are only on while there is something to hear. */
 +static bool
 +music_play(uint32_t handle)
@@ -3675,6 +3717,14 @@ index 0000000..3d30b61
 +	bool good = tone_rest(300) && stream.done != 0 && path_open();
 +	music.ready = good;
 +	printf("SWEET ADSP: [SPK5] step 5 %s\n", good ? "READY: what iOS plays goes to the speakers" : "FAILED");
++	if (good) {
++		if (!walked) {
++			printf("SWEET ADSP: [10C.59] the way is known now: the next start in this boot is a quick one\n");
++		}
++		walked = true;
++		printf("SWEET ADSP: [10C.59] ready %llu ms after the start\n", now_ms() - started_at);
++		guard_lift();
++	}
 +	while (good) {
 +		uint64_t sounded = __atomic_load_n(&queue.sounded, __ATOMIC_RELAXED), now = now_ms();
 +		bool wanted = sounded != 0 && now - MIN(sounded, now) < MUSIC_REST_MS && __atomic_load_n(&queue.volume, __ATOMIC_RELAXED) != 0;
@@ -3871,11 +3921,27 @@ index 0000000..3d30b61
 +static void
 +adsp_thread(void *parameter, __unused wait_result_t result)
 +{
-+	uint32_t wait = 40, wanted = (uint32_t)(uintptr_t)parameter;
++	uint32_t wait = 0, waited = 0, wanted = (uint32_t)(uintptr_t)parameter;
++	int mark;
 +
 +	(void)PE_parse_boot_argn("adsp_delay", &wait, sizeof(wait));
 +	sleep_ms(MIN(wait, 600) * 1000);
++	while ((mark = poplar_mark(GUARD)) < 0 && waited < SLOW_START_MS) {
++		sleep_ms(50);
++		waited += 50;
++	}
++	if (mark == 1) {
++		walked = guarded = true;
++	} else {
++		(void)poplar_forget(GUARD);
++		if (waited < SLOW_START_MS) {
++			sleep_ms(SLOW_START_MS - waited);
++		}
++	}
++	started_at = now_ms();
 +	printf("SWEET ADSP: [SPK1] start\n");
++	printf("SWEET ADSP: [10C.59] a %s, %u ms after it was asked for\n", walked ? "QUICK start" :
++	    "SLOW start: the last one took the phone down, or the guard's file cannot be written", waited);
 +	bool good = bring_up();
 +	printf("SWEET ADSP: [SPK1] step 1 %s\n", good ? "PASSED" : "FAILED");
 +	if (good && wanted == 2) {
@@ -3887,6 +3953,7 @@ index 0000000..3d30b61
 +	} else if (good && wanted == 5) {
 +		play_music();
 +	}
++	guard_lift();
 +	while (adsp.started && !(adsp.state & DSP_FATAL)) {
 +		listen();
 +		router_hello();
@@ -3915,10 +3982,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..86082c2
+index 0000000..ab0ac32
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,1764 @@
+@@ -0,0 +1,1766 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -4089,7 +4156,7 @@ index 0000000..86082c2
 +#define INPUTS                  8u
 +#define ROW_OF(width)           (((width) + 127u) & ~127u)
 +#define ROWS_OF(height)         (((height) + 31u) & ~31u)
-+#define STARTS_SAID             3u              /* so many starts of a boot are said step by step, and guarded */
++#define STARTS_GUARDED          1u              /* so many starts of a boot are guarded */
 +#define GUARD                   "/poplar/.vid_started"
 +
 +_Static_assert(QUEUES_AT == (6 + QUEUES * Q_WORDS) * 4, "the queues' headers");
@@ -4196,10 +4263,9 @@ index 0000000..86082c2
 +}
 +
 +/*
-+ * The log reaches the disk once a second: what is about to be done is there if the phone resets. What went well in 10C.55
-+ * is hurried through.
++ * What is about to be done, so that it is on the disk if the phone resets, where there is a pace: the log gets there once
++ * a second. Six starts went well in 10C.55 to 58, so there is none any more.
 + */
-+#define PACE_KNOWN      300u
 +
 +static void
 +announce(const char *what)
@@ -5395,7 +5461,7 @@ index 0000000..86082c2
 +{
 +	bool fresh = video.starts > 1;
 +
-+	video.pace = video.starts <= STARTS_SAID ? PACE_KNOWN : 0;
++	video.pace = 0;
 +	video.answered = video.version_known = video.dynamic = false;
 +	if (video.clocks == 0) {
 +		video.clocks = ml_io_map_unmappable(CLOCKS_PA, CLOCKS_SIZE, MAP_DEVICE);
@@ -5451,8 +5517,8 @@ index 0000000..86082c2
 +}
 +
 +/*
-+ * The first starts of a boot are guarded: a file says that one is under way. If it is there at the first, the phone went down
-+ * in one, and the chip is left alone for this boot; the next one tries again.
++ * The first start of a boot is guarded: a file says that it is under way, until the first picture is there. If it is there
++ * already, the phone went down in one, and the chip is left alone for this boot; the next one tries again.
 + */
 +static int
 +video_open(const struct poplar_video_open *wanted)
@@ -5467,7 +5533,7 @@ index 0000000..86082c2
 +	if (session.open) {
 +		return EBUSY;
 +	}
-+	bool guard = video.starts < STARTS_SAID;
++	bool guard = video.starts < STARTS_GUARDED;
 +	if (guard && !poplar_once(GUARD)) {
 +		printf("SWEET VIDEO: [V3] the phone went down while the chip was started, or that cannot be noted: NOT IN THIS BOOT\n");
 +		(void)poplar_forget(GUARD);
@@ -5476,7 +5542,7 @@ index 0000000..86082c2
 +	}
 +	uint64_t before = now_us();
 +	video.starts++;
-+	printf("SWEET VIDEO: [V3] [10C.58] start %u, for %ux%u\n", video.starts, wanted->width, wanted->height);
++	printf("SWEET VIDEO: [V3] [10C.59] start %u, for %ux%u\n", video.starts, wanted->width, wanted->height);
 +	bool good = chip_start() && session_open(wanted->width, wanted->height);
 +	printf("SWEET VIDEO: [V3] %s after %u ms\n", good ? "READY" : "NOT ready", (uint32_t)((now_us() - before) / 1000));
 +	if (!good) {
@@ -5484,7 +5550,7 @@ index 0000000..86082c2
 +		video_close();
 +	}
 +	if (guard) {
-+		video.guarded = true;           /* until it is shut down, below */
++		video.guarded = true;           /* until a picture is there (device_picture), or it is shut down */
 +	}
 +	if (!good) {
 +		guard_lift();
@@ -5622,6 +5688,9 @@ index 0000000..86082c2
 +	for (;; wait--) {
 +		lck_mtx_lock(&video_lock);
 +		bool done = picture_take(to, &error);
++		if (done && error == 0 && to->state == POPLAR_VIDEO_PICTURE) {
++			guard_lift();
++		}
 +		lck_mtx_unlock(&video_lock);
 +		if (done) {
 +			return error;

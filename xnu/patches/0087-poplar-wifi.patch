@@ -16,10 +16,10 @@ index f2d8bf8..b5c4b50 100644
  #
 diff --git a/bsd/dev/sweet_poplar_wifi_probe.c b/bsd/dev/sweet_poplar_wifi_probe.c
 new file mode 100644
-index 0000000..7617212
+index 0000000..988aab0
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_wifi_probe.c
-@@ -0,0 +1,11646 @@
+@@ -0,0 +1,11669 @@
 +/*
 + * sweet_poplar_wifi_probe.c - Step 8 Stage 1B Poplar Wi-Fi Read-Only Diagnostic Probe
 + *
@@ -72,11 +72,15 @@ index 0000000..7617212
 +extern void delay(int usec);
 +extern int printf(const char *format, ...) __printflike(1, 2);
 +
++static volatile bool s_wifi_loud;       /* poplar_trustzone_log() */
 +bool hakios_wifi_verbose(void);
 +bool
 +hakios_wifi_verbose(void)
 +{
 +	static int s_wifi_verbose = -1;
++	if (s_wifi_loud) {
++		return true;
++	}
 +	if (s_wifi_verbose < 0) {
 +		int v = 0;
 +		if (!PE_parse_boot_argn("wifi_verbose", &v, sizeof(v))) {
@@ -4074,9 +4078,14 @@ index 0000000..7617212
 + */
 +
 +#define POPLAR_SMMU_ANOC2_FULL_SIZE 0x40000u      /* Full 256 KiB ANOC2 SMMU aperture (GR0 + GR1 + CBs) */
-+#define POPLAR_RMTFS_CARVEOUT_PA    0x93d00000ULL /* pil_video_region@93c00000 + 1 MiB lower guard, 2 MiB upper guard */
++/*
++ * Stage 10C.53: ordinary memory, which Linux has as such (0x95300000 on) and XNU does not (it begins at 0xa0000000), with
++ * nothing around it. It was in the middle of pil_video_region (0x93c00000, 5 MiB): shared with the modem, so the video
++ * chip's loader wrote over what the modem reads, and likely why TrustZone refused its firmware ("check and start" -69).
++ */
++#define POPLAR_RMTFS_CARVEOUT_PA    0x96000000ULL
 +#define POPLAR_RMTFS_CARVEOUT_SIZE  0x00200000ULL /* 2 MiB */
-+#define POPLAR_MEMSHARE_PA          0x94300000ULL /* unused SLPI carveout */
++#define POPLAR_MEMSHARE_PA          0x94300000ULL /* unused SLPI carveout; the modem's from then on: nobody else's to write */
 +#define POPLAR_MEMSHARE_SIZE        0x00500000u
 +#define POPLAR_SMEM_HWLOCK_PA       0x01f43000u   /* TCSR SFPB Mutex #3 */
 +#define POPLAR_APCS_IPC_PAGE_PA     0x17911000u   /* APCS IPC register page (+0x08 doorbell) */
@@ -4989,9 +4998,9 @@ index 0000000..7617212
 +	}
 +	uint32_t end = (uint32_t)offset % ring_len;
 +	uint32_t avail = wrap ? ring_len : end;
-+	uint32_t take = avail > 512u ? 512u : avail;
++	uint32_t take = avail > 1024u ? 1024u : avail;
 +	uint32_t start = (end + ring_len - take) % ring_len;
-+	char buf[513];
++	char buf[1025];
 +	uint32_t printable = 0u;
 +	for (uint32_t i = 0u; i < take; i++) {
 +		uint8_t b = s5b_diag_rd8(va, base_off + ((start + i) % ring_len));
@@ -5008,7 +5017,7 @@ index 0000000..7617212
 +	buf[take] = '\0';
 +	printf("WIFI PROBE: [5B.2]   %s ring: avail=%u shown=%u printable=%u\n",
 +	    tag, avail, take, printable);
-+	for (uint32_t c = 0u; c < 4u && c * 128u < take; c++) {
++	for (uint32_t c = 0u; c < 8u && c * 128u < take; c++) {
 +		printf("WIFI PROBE: [5B.2]   %s[%u]: %.128s\n", tag, c, buf + c * 128u);
 +	}
 +}
@@ -5072,6 +5081,20 @@ index 0000000..7617212
 +				s5b_dump_diag_ring("HYP", hyp_va, pg_off + ring_off, rlen, wrap, off);
 +			}
 +		}
++	}
++}
++
++/* What TrustZone and the hypervisor last wrote in their own logs, said also when this file is quiet. */
++void poplar_trustzone_log(void);
++void
++poplar_trustzone_log(void)
++{
++	vm_offset_t imem_va = s5b_get_imem_va();
++
++	if (imem_va) {
++		s_wifi_loud = true;
++		s5b_dump_tz_hyp_diag(imem_va);
++		s_wifi_loud = false;
 +	}
 +}
 +
@@ -11054,7 +11077,7 @@ index 0000000..7617212
 +		s5b.rmtfs_buffer_shared = sweet_scm_assign_mem_multi(POPLAR_RMTFS_CARVEOUT_PA,
 +		    POPLAR_RMTFS_CARVEOUT_SIZE, rsrc, 1u, rdst, rprm, 2u) == 0;
 +	}
-+	printf("WIFI PROBE: [d10a] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
++	wp_info("WIFI PROBE: [10C.53] RMTFS before MBA pa=0x%llx mapped=%d shared=%d\n",
 +	    (unsigned long long)POPLAR_RMTFS_CARVEOUT_PA,
 +	    s_rmtfs_va != 0, s5b.rmtfs_buffer_shared);
 +}

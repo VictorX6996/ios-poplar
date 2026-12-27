@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..d6d314c
+index 0000000..b2d5990
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,701 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3953,6 +3953,8 @@ index 0000000..d6d314c
 +/* bsd/dev/sweet_poplar_adsp.c */
 +extern bool poplar_image_start(const char *name, uint32_t processor, uint32_t place, uint32_t room);
 +extern bool poplar_image_stop(const char *name, uint32_t processor);
++/* bsd/dev/sweet_poplar_wifi_probe.c */
++extern void poplar_trustzone_log(void);
 +extern void sweet_poplar_video_init(void);
 +
 +#define MAP_DEVICE              7u              /* VM_WIMG_IO */
@@ -4307,7 +4309,8 @@ index 0000000..d6d314c
 +
 +/*
 + * The chip and we talk through the kernel's own memory, in one piece and not cached. (The sensor DSP's, unused as it is, is
-+ * not ours to write: the phone restarted at the first word, 10C.51.) Taken at boot, while there is a piece that large.
++ * the modem's here, POPLAR_MEMSHARE_PA: the phone restarted at our first word, 10C.51.) Taken at boot, while there is a
++ * piece that large.
 + */
 +static bool
 +shared_make(void)
@@ -4562,6 +4565,7 @@ index 0000000..d6d314c
 +	}
 +	announce("TrustZone checks the firmware and starts it");
 +	if (!poplar_image_start("venus", PAS_VIDEO, FIRMWARE_PA, FIRMWARE_SIZE)) {
++		poplar_trustzone_log();
 +		goto done;
 +	}
 +	announce("queues and hello");

@@ -153,6 +153,11 @@ struct lx_radio {
 	unsigned deaf;				/* joins one after the other in which the access point did not hear us */
 	unsigned cuts;				/* times the chip's power was cut for that */
 	unsigned long long joined_at;		/* nanoseconds */
+	/* Stage 10C.53: the counts some seconds ago (traffic_look) */
+	struct {
+		volatile unsigned long long at;	/* nanoseconds; 0: not begun */
+		unsigned sent, heard, unheard, received, group, frames;
+	} before;
 };
 
 static struct lx_radio *the_radio;
@@ -2425,6 +2430,7 @@ retry_target:
 	radio->reached = IEEE80211_STA_AUTHORIZED;
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->joined_at = lx_os_nanoseconds();
+	radio->before.at = 0;
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
@@ -2587,6 +2593,53 @@ lx_station_leave(void)
 	station_down(radio);
 }
 
+/*
+ * Stage 10C.53: a network that stays joined and lets little through (10C.52: 937 frames out, 323 in, and YouTube's
+ * connections lost). Looked at when a frame is sent, every ten seconds; said only when something is amiss, and then on
+ * which side: frames the access point does not acknowledge are the air's or the radio's, frames the driver never says
+ * anything of are the firmware's, and acknowledged ones with no answers are the access point's or what is behind it.
+ */
+#define TRAFFIC_LOOK    10000000000ull
+#define TRAFFIC_OLD     60000000000ull
+
+static void
+traffic_look(struct lx_radio *radio)
+{
+	unsigned long long now = lx_os_nanoseconds(), at = radio->before.at;
+	unsigned sent, heard, unheard, received, group, frames, waiting;
+
+	if ((at != 0 && now - at < TRAFFIC_LOOK) || !__sync_bool_compare_and_swap(&radio->before.at, at, now)) {
+		return;
+	}
+	sent = radio->ours[OURS_DATA].sent;
+	heard = radio->ours[OURS_DATA].heard;
+	unheard = radio->ours[OURS_DATA].unheard;
+	received = radio->received;
+	group = radio->received_group;
+	frames = radio->frames;
+	waiting = sent - heard - unheard;
+	/* (counts begin anew at a join, and what lies minutes back says nothing of now) */
+	if (at != 0 && now - at < TRAFFIC_OLD && sent >= radio->before.sent && received >= radio->before.received &&
+	    heard >= radio->before.heard && unheard >= radio->before.unheard) {
+		unsigned out = sent - radio->before.sent, good = heard - radio->before.heard, bad = unheard - radio->before.unheard;
+		unsigned in = received - radio->before.received;
+
+		if (out >= 10 && (in < out / 4 || bad > out / 4 || (waiting < 0x80000000u && waiting > 32 && good + bad < out / 4))) {
+			lx_tell("lx: [10C.53] LITTLE GETS THROUGH: in %llu ms %u frames of ours, %u acknowledged, %u not, %u in all "
+			    "without a word; %u received for us, %u for everybody, %u of any kind; the last acknowledgement at %d dBm, "
+			    "the network at %d; %s\n", (now - at) / 1000000ull, out, good, bad, waiting, in,
+			    group - radio->before.group, frames - radio->before.frames, radio->ours_signal, radio->signal,
+			    radio->saves ? "the radio may sleep" : "the radio stays awake");
+		}
+	}
+	radio->before.sent = sent;
+	radio->before.heard = heard;
+	radio->before.unheard = unheard;
+	radio->before.received = received;
+	radio->before.group = group;
+	radio->before.frames = frames;
+}
+
 /* An Ethernet frame from the kernel for the network. 0, or an errno. */
 int
 lx_station_send(const unsigned char *frame, unsigned long length)
@@ -2598,6 +2651,7 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 		return (ENETDOWN);
 	}
 	ok = ethernet_send(radio, frame, (unsigned)length);
+	traffic_look(radio);
 	station_done(radio);
 	return (ok ? 0 : ENOBUFS);
 }

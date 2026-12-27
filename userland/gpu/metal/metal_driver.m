@@ -5815,7 +5815,7 @@ rw_plan_passes(NSArray *works)
 				((HakiosMetalWork *)works[i])->colorBound = bound;
 			}
 			if (first->colorCount > 1) {
-				RW_AGAIN("Stage 10C.52 a pass's %lu draws bind %u of its %u colour attachments (touched in it 0x%x, not kept 0x%x)\n",
+				RW_AGAIN("Stage 10C.53 a pass's %lu draws bind %u of its %u colour attachments (touched in it 0x%x, not kept 0x%x)\n",
 				    (unsigned long)(end - part), bound, first->colorCount, all, first->unkeptMask);
 			}
 		}

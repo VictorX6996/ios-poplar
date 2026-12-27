@@ -7555,7 +7555,6 @@ struct rwa_render {
    /* the attachments the fragment stage reads with a framebuffer fetch, copied
     * before each draw for it to read (fbfetch_instr) */
    unsigned fbfetch;
-   unsigned color_outputs;  /* the attachments the fragment stage has an output for */
    unsigned color_writes;   /* what it may write of them: four bits each, as Gallium's colormask */
    bool stores;             /* a stage writes textures itself */
 
@@ -9153,8 +9152,6 @@ rwa_render_create(struct rwa_device *device,
    locked = true;
    double t_cso = render_now_ms();
    render->fbfetch = fbfetch_mask(fs);
-   render->color_outputs = fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)
-                              ? 0xff : (fs->info.outputs_written >> FRAG_RESULT_DATA0) & 0xff;
    render->stores = fs->info.num_images != 0 || vs->info.num_images != 0;
    for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
       const struct air_resource *res = &render->finfo.resources[i];
@@ -9756,13 +9753,15 @@ rwa_texture_discard(struct rwa_texture *texture)
    return 1;
 }
 
+/* By the write masks alone: nothing here gathers what a fragment stage has outputs for (shader_info's
+ * outputs_written stays 0, and 10C.52, which asked it, left out what groups draw into attachment 1). */
 unsigned
 rwa_render_touches(const struct rwa_render *render)
 {
    unsigned mask = (render->fbfetch & 0xff) << 8;
 
    for (unsigned i = 0; i < 8; i++)
-      if ((render->color_outputs & (1u << i)) && (render->color_writes >> (4 * i) & 0xf))
+      if (render->color_writes >> (4 * i) & 0xf)
          mask |= 1u << i;
    return mask;
 }

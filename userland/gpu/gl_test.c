@@ -147,6 +147,7 @@ open_poplar_gpu(void)
 extern int OSMesaPoplarAIRTest(int argc, char **argv);
 extern int metal_surface_test(void);
 extern int metal_device_test(void);
+extern int ca_compare(const char *way);           /* ca_compare.m */
 
 static int
 metal_bundle_test(void)
@@ -190,6 +191,7 @@ main(int argc, char **argv)
 		return OSMesaPoplarAIRTest(sizeof(args) / sizeof(args[0]) - 1, args);
 	}
 	if (argc == 2 && !strcmp(argv[1], "--metal-surface")) return metal_surface_test();
+	if (argc == 3 && !strcmp(argv[1], "--ca")) return ca_compare(argv[2]);
 	static const int attribs[] = {
 		OSMESA_FORMAT, OSMESA_BGRA,
 		OSMESA_DEPTH_BITS, 24,

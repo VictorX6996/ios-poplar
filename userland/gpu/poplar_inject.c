@@ -179,6 +179,14 @@ quartz_core_gles_fixes(void *lib)
 	    orig_function_supported ? "on" : "OFF", orig_function_uniform ? "on" : "OFF");
 }
 
+/* for ca_compare.m, whose process has the same OpenGL ES renderer and nothing else of this */
+__attribute__((visibility("default"))) void poplar_gles_fixes(void *lib);
+void
+poplar_gles_fixes(void *lib)
+{
+	quartz_core_gles_fixes(lib);
+}
+
 static void
 poplar_where(const char *what, void *addr)
 {
@@ -1234,6 +1242,64 @@ gltest_thread(void *arg)
 	return NULL;
 }
 
+/* The name of a file that belongs to this boot alone. */
+static bool
+this_boot(const char *begins, char *path, size_t length)
+{
+	char boot_uuid[37] = {0};
+	size_t size = sizeof(boot_uuid);
+
+	if (sysctlbyname("kern.bootsessionuuid", boot_uuid, &size, NULL, 0) != 0 || size != sizeof(boot_uuid) ||
+	    boot_uuid[36] != '\0' || strspn(boot_uuid, "0123456789abcdefABCDEF-") != 36 ||
+	    strpbrk(boot_uuid, "123456789abcdefABCDEF") == NULL) {
+		return false;
+	}
+	return snprintf(path, length, "%s%s", begins, boot_uuid) < (int)length;
+}
+
+/*
+ * Boot argument "cart" (Stage 10C.49): the same layers drawn by CoreAnimation with OpenGL ES and then with Metal, off
+ * the screen, in processes of their own (ca_compare.m). Once a boot, when the boot's own work is over; a process that
+ * does not come to an end is ended.
+ */
+static void *
+ca_test_thread(void *arg)
+{
+	static const char *const ways[] = { "gl", "metal" };
+	char marker[64];
+	int fd;
+
+	(void)arg;
+	if (!this_boot("/tmp/.poplar_ca_test.", marker, sizeof(marker)) ||
+	    (fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
+		fprintf(stderr, "poplar-why: [10C.49] not run: it has been in this boot, or no marker (errno %d)\n", errno);
+		return NULL;
+	}
+	close(fd);
+	sleep(90);
+	for (unsigned i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		char *argv[] = { (char *)POPLAR_GLTEST, (char *)"--ca", (char *)ways[i], NULL };
+		pid_t pid = 0, ended = 0;
+		int status = 0, err = posix_spawn(&pid, POPLAR_GLTEST, NULL, NULL, argv, environ);
+		unsigned tenths = 0;
+
+		if (err != 0) {
+			fprintf(stderr, "poplar-why: [10C.49] %s: not started (%d)\n", ways[i], err);
+			continue;
+		}
+		while (((ended = waitpid(pid, &status, WNOHANG)) == 0 || (ended < 0 && errno == EINTR)) && tenths++ < 1200) {
+			usleep(100000);
+		}
+		if (ended == 0) {
+			kill(pid, SIGKILL);
+			(void)waitpid(pid, &status, 0);
+		}
+		fprintf(stderr, "poplar-why: [10C.49] %s: pid %d %s after %u.%u s, status %#x\n", ways[i], (int)pid,
+		    ended == 0 ? "WAS ENDED" : "ended", tenths / 10, tenths % 10, status);
+	}
+	return NULL;
+}
+
 static void
 maybe_run_gltest(bool metal)
 {
@@ -1241,20 +1307,12 @@ maybe_run_gltest(bool metal)
 	if (started[metal]) {
 		return;
 	}
-	char boot_marker[sizeof("/tmp/.poplar_metal_test.") + 36];
+	char boot_marker[64];
 	const char *marker = POPLAR_GLTEST_MARKER;
 	if (metal) {
-		char boot_uuid[37] = {0};
-		size_t size = sizeof(boot_uuid);
-		if (sysctlbyname("kern.bootsessionuuid", boot_uuid, &size, NULL, 0) == 0 &&
-		    size == sizeof(boot_uuid) && boot_uuid[36] == '\0' &&
-		    strspn(boot_uuid, "0123456789abcdefABCDEF-") == 36 &&
-		    strpbrk(boot_uuid, "123456789abcdefABCDEF") != NULL) {
-			snprintf(boot_marker, sizeof(boot_marker), "/tmp/.poplar_metal_test.%s", boot_uuid);
-			marker = boot_marker;
-		} else {
+		marker = this_boot("/tmp/.poplar_metal_test.", boot_marker, sizeof(boot_marker)) ? boot_marker : NULL;
+		if (marker == NULL) {
 			fprintf(stderr, "poplar-inject: Metal boot UUID unavailable, using process guard\n");
-			marker = NULL;
 		}
 	}
 	fprintf(stderr, "poplar-inject: test requested metal=%d marker=%s\n",
@@ -2082,6 +2140,13 @@ poplar_inject_init(void)
 	fprintf(stderr, "poplar-inject: test bootargs metal=%d gl=%d\n", metal_test, bootarg_has(args, "poplar_gltest=1"));
 	if (metal_test || bootarg_has(args, "poplar_gltest=1")) {
 		maybe_run_gltest(metal_test);
+	}
+	if (bootarg_has(args, "cart")) {
+		pthread_t thread;
+
+		if (pthread_create(&thread, NULL, ca_test_thread, NULL) == 0) {
+			pthread_detach(thread);
+		}
 	}
 	if (bootarg_has(args, "gl=0")) {
 		fprintf(stderr, "poplar-inject: gl=0: keeping AppleSoftwareRenderer\n");

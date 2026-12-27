@@ -130,7 +130,8 @@ python3 "${USERLAND_DIR}/verify_macho_armv80.py" "${OUT}/poplar/bin/poplar-jb"
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	-o "${OUT}/poplar/bin/gl_test" \
 	"${USERLAND_DIR}/gpu/gl_test.c" "${USERLAND_DIR}/gpu/metal_surface_test.c" \
-	-framework Foundation -framework Metal "${USERLAND_DIR}/gpu/metal_device_test.m"
+	-framework Foundation -framework Metal "${USERLAND_DIR}/gpu/metal_device_test.m" \
+	-framework QuartzCore -framework CoreGraphics "${USERLAND_DIR}/gpu/ca_compare.m"
 "${STRIP_BIN}" -x "${OUT}/poplar/bin/gl_test"
 /usr/bin/codesign -f -s - --entitlements "${USERLAND_DIR}/gpu/gl_test.entitlements" "${OUT}/poplar/bin/gl_test"
 

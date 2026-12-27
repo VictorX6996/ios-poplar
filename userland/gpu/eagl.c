@@ -315,9 +315,9 @@ struct eagl {
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
 	struct veil veils[VEILS], veil_screen;  /* and the one that is being laid, as it is on the screen */
-	GLuint veil_over;
+	GLuint veil_over, veil_put;
 	bool veil_failed;
-	GLint veil_over_matrix, veil_over_colours;
+	GLint veil_over_matrix, veil_over_colours, veil_put_matrix;
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint halve, vblur;            /* and two for the blur whose radius varies (vblur_level(), vblur_draw_begin()) */
@@ -4396,6 +4396,13 @@ static const char veil_over_fragment[] =
     "  mediump vec4 layer = texelFetch(texture0, ivec2(gl_FragCoord.xy), 0);\n"
     UNDER_MATRIX
     "}\n";
+static const char veil_put_fragment[] =
+    "#version 300 es\n"
+    "uniform mediump sampler2D texture0;\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  result = texelFetch(texture0, ivec2(gl_FragCoord.xy), 0);\n"
+    "}\n";
 /* (blended with what is there by its opacity: see group_flatten()) */
 static const char group_flat_under_fragment[] =
     "#version 300 es\n"
@@ -4423,6 +4430,9 @@ static const char group_flat_fragment[] =
 #endif
 #ifndef GL_ZERO
 #define GL_ZERO                         0
+#endif
+#ifndef GL_ONE_MINUS_DST_ALPHA
+#define GL_ONE_MINUS_DST_ALPHA          0x0305
 #endif
 #define UNDER_ROWS                      64
 static unsigned under_made, under_used;         /* copies of what is behind a vibrant layer; draws that read one */
@@ -5068,6 +5078,88 @@ veil_ready(struct eagl *e, GLint width, GLint height)
 	return true;
 }
 
+/*
+ * Something is about to be put under what is in a group with veils ("destOver"): App Library's fade ends so, with the
+ * background behind the search field, which leaves nothing see-through there for the matrix to be put over later. So it is
+ * drawn into the texture above first, the matrix put over it there by the veil, and that goes under the group.
+ * CoreAnimation's own draw comes after it and finds nothing left to fill where this one was opaque.
+ */
+static void
+veil_under(struct eagl *e)
+{
+	static bool said;
+	struct veil_state s;
+	GLfloat matrix[16];
+	GLuint group = e->colour, framebuffer = e->framebuffer;
+	GLint width = 0, height = 0;
+
+	if (e->program == 0 || !under_wanted(e) || !glIsEnabled(GL_BLEND)) {
+		return;
+	}
+	veil_enter(&s);
+	if (s.func[0] != GL_ONE_MINUS_DST_ALPHA || s.func[1] != GL_ONE || !group_uniform(e, "vertex_matrix", matrix)) {
+		return;
+	}
+	for (unsigned i = 0; i < VEILS; i++) {
+		if (e->veils[i].of == group) {
+			width = e->veils[i].width;
+			height = e->veils[i].height;
+		}
+	}
+	if (!veil_ready(e, width, height)) {
+		return;
+	}
+	if (e->veil_put == 0) {
+		e->veil_put = plain_program(veil_put_fragment, "what is put under a group with boxes");
+		e->veil_put_matrix = glGetUniformLocation(e->veil_put, "vertex_matrix");
+	}
+	/* (under_ready() copies from what is drawn into: that is our texture for now) */
+	e->colour = e->veil_screen.texture;
+	e->framebuffer = e->veil_screen.framebuffer;
+	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+	glUseProgram(e->program);
+	glClearColor(0, 0, 0, 0);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_BLEND);
+	given_draw(e);
+	for (unsigned i = 0; i < VEILS; i++) {
+		struct veil *v = &e->veils[i];
+
+		if (v->of != group || !under_ready(e, matrix)) {
+			continue;
+		}
+		v->used = e->frames;
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, v->texture);
+		glUseProgram(e->veil_over);
+		glUniformMatrix4fv(e->veil_over_matrix, 1, 0, matrix);
+		glUniform4fv(e->veil_over_colours, 5, v->colours);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		veil_arrays(&s, true);
+		given_draw(e);
+		veil_arrays(&s, false);
+		under_done(e);
+	}
+	e->colour = group;
+	e->framebuffer = framebuffer;
+	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, e->veil_screen.texture);
+	glUseProgram(e->veil_put);
+	glUniformMatrix4fv(e->veil_put_matrix, 1, 0, matrix);
+	glEnable(GL_BLEND);
+	glBlendFuncSeparate((GLenum)s.func[0], (GLenum)s.func[1], (GLenum)s.func[2], (GLenum)s.func[3]);
+	veil_arrays(&s, true);
+	given_draw(e);
+	veil_arrays(&s, false);
+	veil_leave(e, &s);
+	if (!said) {
+		said = true;
+		say("poplar-gl: [10C.45] what goes under group %u with boxes is tinted by them first\n", group);
+	}
+}
+
 /* A group with a veil is about to be drawn: its veil goes first. `into`: the group it is drawn into, or NULL. */
 static void
 veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
@@ -5227,6 +5319,10 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 			folder_wanted = true;
 		}
 		if (into != NULL) {
+			if (veiled(e, e->colour)) {
+				clear_now(e);
+				veil_under(e);
+			}
 			if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && under_wanted(e) && function_given[function] == 20 &&
 			    e->bound[0] != 0 && e->bound[0] != e->colour && into->nothing) {
 				clear_now(e);

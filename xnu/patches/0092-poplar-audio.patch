@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..fafcba8
+index 0000000..5b05537
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,933 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3988,7 +3988,12 @@ index 0000000..fafcba8
 +#define SMMU_AHB                0xe004u
 +#define SMMU_POWER              0xe020u
 +#define SMMU_AXI                0xe008u         /* the clock of its way to memory */
-+#define VIDEO_TRIED             "/poplar/.vid_10C.54"
++#define VIDEO_RESET             0x1020u
++#define CORE0_SOURCE            0x1060u
++#define CORE1_SOURCE            0x1080u
++#define WRAPPER_CLOCKS          0xe0004u        /* both 0 in Qualcomm's driver, once all clocks are on */
++#define WRAPPER_CPU_CLOCKS      0xe2000u
++#define BUS_VERSION             0x80000u
 +
 +#define SMMU_PA                 0x0cd00000u
 +#define SMMU_SIZE               0x40000u
@@ -4027,8 +4032,11 @@ index 0000000..fafcba8
 +/* In the order they are switched on; the last of them carry data and keep their memories. */
 +static const struct { uint16_t at; bool memories; const char *name; } video_clocks[] = {
 +	{ 0x5024, false, "bus registers" }, { 0xf004, false, "bus to the chip's own memory" }, { 0x1028, true, "core" },
++	{ 0x1048, true, "first inner core" }, { 0x104c, true, "second inner core" },
 +	{ 0x1030, false, "registers" }, { 0x1034, true, "memory" }, { 0x1038, true, "own memory" },
 +};
++/* The power of its two inner cores: 10C.54 hung at the first read of the bus registers with both off. */
++static const uint16_t inner_power[2] = { 0x1040, 0x1044 };
 +#define VIDEO_CLOCKS            (sizeof(video_clocks) / sizeof(video_clocks[0]))
 +#define KEEP_MEMORIES           (3u << 13)
 +
@@ -4045,6 +4053,7 @@ index 0000000..fafcba8
 +	uint32_t old_power, old_clock[VIDEO_CLOCKS];
 +	uint32_t clocks_on;                     /* how many of them */
 +	bool powered;
++	uint32_t old_inner[2], inner_on;
 +	struct { uint32_t at, smr, s2cr; } opened[VIDEO_STREAMS];
 +	uint32_t opens;
 +	struct { uint32_t number, control, kind; bool on; } detour;
@@ -4095,6 +4104,16 @@ index 0000000..fafcba8
 +	printf("SWEET VIDEO: [V1] %#x is %#x%s\n", at, back, back == value ? "" : ", NOT what was written");
 +}
 +
++static uint32_t
++read_said(uint32_t at, const char *what)
++{
++	printf("SWEET VIDEO: [V1] next: %s, %#x is read\n", what, at);
++	sleep_ms(2200);
++	uint32_t value = rd32(video.regs, at);
++	printf("SWEET VIDEO: [V1] %#x is %#x\n", at, value);
++	return value;
++}
++
 +static bool
 +wait_bits(vm_offset_t base, uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 +{
@@ -4122,19 +4141,50 @@ index 0000000..fafcba8
 +	return good;
 +}
 +
++/* The chip has been on since before XNU: off, reset, and on again (power_on) is what a second try does more. */
++static void
++power_fresh(void)
++{
++	announce("its power goes off, and it is reset");
++	wr32(video.clocks, VIDEO_POWER, (rd32(video.clocks, VIDEO_POWER) & ~2u) | 1);
++	bool off = wait_bits(video.clocks, VIDEO_POWER, 1u << 31, 0, 20);
++	wr32(video.clocks, VIDEO_RESET, 1);
++	sleep_ms(1);
++	wr32(video.clocks, VIDEO_RESET, 0);
++	sleep_ms(1);
++	printf("SWEET VIDEO: [V1] its power %s: %#x, reset %#x\n", off ? "went off" : "STAYS ON", rd32(video.clocks, VIDEO_POWER),
++	    rd32(video.clocks, VIDEO_RESET));
++}
++
 +static bool
-+power_on(void)
++power_on(bool fresh)
 +{
 +	video.old_power = rd32(video.clocks, VIDEO_POWER);
 +	printf("SWEET VIDEO: [V1] power %#x, the SMMU's %#x, its clock %#x\n", video.old_power, rd32(video.clocks, SMMU_POWER),
 +	    rd32(video.clocks, SMMU_AHB));
 +	video.powered = true;
++	if (fresh) {
++		power_fresh();
++	}
 +	wr32(video.clocks, VIDEO_POWER, video.old_power & ~3u);
 +	if (!wait_bits(video.clocks, VIDEO_POWER, 1u << 31, 1u << 31, 20)) {
 +		printf("SWEET VIDEO: [V1] its power does not come on: %#x\n", rd32(video.clocks, VIDEO_POWER));
 +		return false;
 +	}
-+	if (!clock_source("core", CORE_SOURCE, 5) || !clock_source("own memory", MAXI_SOURCE, 6)) {
++	announce("the power of its inner cores");
++	for (uint32_t i = 0; i < 2; i++) {
++		video.old_inner[i] = rd32(video.clocks, inner_power[i]);
++		video.inner_on = i + 1;
++		wr32(video.clocks, inner_power[i], video.old_inner[i] & ~3u);
++		bool on = wait_bits(video.clocks, inner_power[i], 1u << 31, 1u << 31, 20);
++		printf("SWEET VIDEO: [V1] inner core %u's power: from %#x to %#x%s\n", i, video.old_inner[i], rd32(video.clocks, inner_power[i]),
++		    on ? "" : ": NOT ON");
++		if (!on) {
++			return false;
++		}
++	}
++	if (!clock_source("core", CORE_SOURCE, 5) || !clock_source("first inner core's", CORE0_SOURCE, 5) ||
++	    !clock_source("second inner core's", CORE1_SOURCE, 5) || !clock_source("own memory", MAXI_SOURCE, 6)) {
 +		return false;
 +	}
 +	for (uint32_t i = 0; i < VIDEO_CLOCKS; i++) {
@@ -4148,6 +4198,8 @@ index 0000000..fafcba8
 +			printf("SWEET VIDEO: [V1] clock %#x (%s) does not come on: %#x\n", at, video_clocks[i].name, rd32(video.clocks, at));
 +			return false;
 +		}
++		printf("SWEET VIDEO: [V1] clock %#x (%s): from %#x to %#x\n", at, video_clocks[i].name, video.old_clock[i],
++		    rd32(video.clocks, at));
 +	}
 +	return true;
 +}
@@ -4158,6 +4210,10 @@ index 0000000..fafcba8
 +	while (video.clocks_on > 0) {
 +		video.clocks_on--;
 +		wr32(video.clocks, video_clocks[video.clocks_on].at, video.old_clock[video.clocks_on]);
++	}
++	while (video.inner_on > 0) {
++		video.inner_on--;
++		wr32(video.clocks, inner_power[video.inner_on], video.old_inner[video.inner_on]);
 +	}
 +	if (video.powered) {
 +		wr32(video.clocks, VIDEO_POWER, video.old_power);
@@ -4569,7 +4625,7 @@ index 0000000..fafcba8
 +
 +/* The device tree's reg-presets, how the chip goes to its bus; one that is so already is left alone. */
 +static void
-+presets_make(const char *what)
++presets_make(bool first)
 +{
 +	static const struct { uint32_t at, value; } presets[] = {
 +		{ 0x80124, 3 }, { 0x80550, 0x01111111 }, { 0x80560, 0x01111111 }, { 0x80568, 0x01111111 }, { 0x80570, 0x01111111 },
@@ -4578,9 +4634,20 @@ index 0000000..fafcba8
 +	const uint32_t count = sizeof(presets) / sizeof(presets[0]);
 +	uint32_t old[sizeof(presets) / sizeof(presets[0])];
 +
-+	announce(what);
++	if (first) {
++		/* as Qualcomm's driver does it, but each said: its own clocks are let go first, then the bus part */
++		if (read_said(WRAPPER_CLOCKS, "its clocks' setting") != 0) {
++			write_said(WRAPPER_CLOCKS, 0, "its clocks' setting");
++		}
++		if (read_said(WRAPPER_CPU_CLOCKS, "its processor's clocks' setting") != 0) {
++			write_said(WRAPPER_CPU_CLOCKS, 0, "its processor's clocks' setting");
++		}
++		(void)read_said(BUS_VERSION, "THE BUS PART'S VERSION");
++	} else {
++		announce("its bus registers are read again");
++	}
 +	for (uint32_t i = 0; i < count; i++) {
-+		old[i] = rd32(video.regs, presets[i].at);
++		old[i] = first ? read_said(presets[i].at, "a bus register") : rd32(video.regs, presets[i].at);
 +	}
 +	printf("SWEET VIDEO: [V1] its bus registers: %#x %#x %#x %#x %#x %#x %#x %#x\n", old[0], old[1], old[2], old[3], old[4], old[5],
 +	    old[6], old[7]);
@@ -4617,7 +4684,7 @@ index 0000000..fafcba8
 +	static const uint32_t version[] = { 16, COMMAND_GET, 1, PROPERTY_VERSION };
 +	uint32_t status = 0, ms = 0;
 +
-+	presets_make("its bus registers are read again");
++	presets_make(false);
 +	write_said(VIDEO_SHARED_PLACE, video.shared_pa, "where the shared memory is");
 +	write_said(VIDEO_SHARED_SIZE, SHARED_SIZE, "how large it is");
 +	write_said(VIDEO_ARGUMENT2, video.shared_pa, "where the queues are");
@@ -4663,7 +4730,7 @@ index 0000000..fafcba8
 +}
 +
 +static bool
-+video_step1(void)
++video_step1(bool fresh)
 +{
 +	bool good = false, off = true;
 +
@@ -4675,7 +4742,7 @@ index 0000000..fafcba8
 +		return false;
 +	}
 +	announce("votes, power and clocks");
-+	if (!poplar_rpm_mss_proxy_votes() || !power_on()) {
++	if (!poplar_rpm_mss_proxy_votes() || !power_on(fresh)) {
 +		goto done;
 +	}
 +	clocks_look();
@@ -4697,7 +4764,7 @@ index 0000000..fafcba8
 +		printf("SWEET VIDEO: [V1] the memory for the queues does not keep what is written\n");
 +		goto done;
 +	}
-+	presets_make("its bus registers are read");
++	presets_make(true);
 +	smmu_look(&look_before);
 +	announce("TrustZone checks the firmware and starts it");
 +	if (!poplar_image_start("venus", PAS_VIDEO, FIRMWARE_PA, FIRMWARE_SIZE)) {
@@ -4733,6 +4800,18 @@ index 0000000..fafcba8
 +	return good;
 +}
 +
++/*
++ * A boot that hangs is not repeated: the first try's marker, then the second's. A first try that came to its end, well or
++ * not, uses up the second's as well. 0: no more.
++ */
++static const char *const video_tries[2] = { "/poplar/.vid_10C.55_1", "/poplar/.vid_10C.55_2" };
++
++static uint32_t
++video_try(void)
++{
++	return poplar_once(video_tries[0]) ? 1 : poplar_once(video_tries[1]) ? 2 : 0;
++}
++
 +static void
 +video_thread(__unused void *parameter, __unused wait_result_t result)
 +{
@@ -4740,13 +4819,17 @@ index 0000000..fafcba8
 +
 +	(void)PE_parse_boot_argn("vid_delay", &wait, sizeof(wait));
 +	sleep_ms(MIN(wait, 600) * 1000);
-+	if (!poplar_once(VIDEO_TRIED)) {
-+		printf("SWEET VIDEO: [V1] [10C.54] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
++	uint32_t try = video_try();
++	if (try == 0) {
++		printf("SWEET VIDEO: [V1] [10C.55] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
 +		thread_terminate(current_thread());
 +		return;
 +	}
-+	printf("SWEET VIDEO: [V1] [10C.54] start, this one time\n");
-+	bool good = video_step1();
++	printf("SWEET VIDEO: [V1] [10C.55] start, try %u of 2\n", try);
++	bool good = video_step1(try == 2);
++	if (try == 1) {
++		(void)poplar_once(video_tries[1]);
++	}
 +	printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
 +	thread_terminate(current_thread());
 +}

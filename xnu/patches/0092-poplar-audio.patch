@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..2227600
+index 0000000..d6d314c
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,697 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3945,6 +3945,8 @@ index 0000000..2227600
 +#include <stdint.h>
 +
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern void pmap_set_cache_attributes(ppnum_t pn, unsigned int attributes);
 +extern kern_return_t thread_terminate(thread_t thread);
 +extern void thread_set_thread_name(thread_t thread, const char *name);
 +extern bool poplar_rpm_mss_proxy_votes(void);
@@ -4312,7 +4314,8 @@ index 0000000..2227600
 +{
 +	vm_offset_t shared = 0;
 +
-+	if (kmem_alloc_contig(kernel_map, &shared, SHARED_SIZE, 0xfffffu, (ppnum_t)(0xffffc000ULL >> PAGE_SHIFT), 0,
++	if (kmem_alloc_contig(kernel_map, &shared, SHARED_SIZE, PAGE_MASK, (ppnum_t)(0xffffc000ULL >> PAGE_SHIFT),
++	    (1u << (20 - PAGE_SHIFT)) - 1,      /* on a border of 1 MB */
 +	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		return false;
 +	}

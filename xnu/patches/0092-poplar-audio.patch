@@ -3915,10 +3915,10 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..3326ef9
+index 0000000..2227600
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,694 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
 + * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
@@ -3938,6 +3938,8 @@ index 0000000..3326ef9
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <mach/vm_types.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
 +#include <pexpert/pexpert.h>
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -3990,9 +3992,7 @@ index 0000000..3326ef9
 +#define PAS_VIDEO               9u
 +#define FIRMWARE_PA             0x93c00000u     /* pil_video_mem */
 +#define FIRMWARE_SIZE           0x00500000u
-+/* pil_slpi_mem, kept from iOS and used by nobody: the sensor DSP is never started. */
-+#define SHARED_PA               0x94300000u
-+#define SHARED_SIZE             0x00300000u
++#define SHARED_SIZE             0x00300000u     /* the kernel's own memory (shared_make) */
 +
 +#define QUEUE_BYTES             (1024u * 50u * 16u)
 +#define QUEUE_WORDS             (QUEUE_BYTES / 4u)
@@ -4033,6 +4033,7 @@ index 0000000..3326ef9
 +
 +static struct {
 +	vm_offset_t regs, clocks, smmu, shared;
++	uint32_t shared_pa;
 +	uint32_t old_power, old_clock[VIDEO_CLOCKS];
 +	uint32_t clocks_on;                     /* how many of them */
 +	bool powered;
@@ -4302,6 +4303,33 @@ index 0000000..3326ef9
 +	return (6 + queue * Q_WORDS + field) * 4;
 +}
 +
++/*
++ * The chip and we talk through the kernel's own memory, in one piece and not cached. (The sensor DSP's, unused as it is, is
++ * not ours to write: the phone restarted at the first word, 10C.51.) Taken at boot, while there is a piece that large.
++ */
++static bool
++shared_make(void)
++{
++	vm_offset_t shared = 0;
++
++	if (kmem_alloc_contig(kernel_map, &shared, SHARED_SIZE, 0xfffffu, (ppnum_t)(0xffffc000ULL >> PAGE_SHIFT), 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)shared);
++	for (uint32_t i = 0; i < SHARED_SIZE / PAGE_SIZE; i++) {
++		if (first == 0 || pmap_find_phys(kernel_pmap, (addr64_t)(shared + i * PAGE_SIZE)) != first + i) {
++			return false;
++		}
++	}
++	for (uint32_t i = 0; i < SHARED_SIZE / PAGE_SIZE; i++) {
++		pmap_set_cache_attributes(first + i, MAP_COMBINED);
++	}
++	video.shared_pa = (uint32_t)ptoa_64(first);
++	video.shared = shared;
++	return true;
++}
++
 +static bool
 +queues_make(void)
 +{
@@ -4316,7 +4344,7 @@ index 0000000..3326ef9
 +	wr32(video.shared, CRASH_AT, CRASH_BYTES);
 +	for (uint32_t q = 0; q < QUEUES; q++) {
 +		wr32(video.shared, queue_at(q, Q_STATUS), 1);
-+		wr32(video.shared, queue_at(q, Q_PLACE), SHARED_PA + QUEUES_AT + q * QUEUE_BYTES);
++		wr32(video.shared, queue_at(q, Q_PLACE), video.shared_pa + QUEUES_AT + q * QUEUE_BYTES);
 +		wr32(video.shared, queue_at(q, Q_TYPE), 0x01010000u | q);
 +		wr32(video.shared, queue_at(q, Q_SIZE), QUEUE_WORDS);
 +		wr32(video.shared, queue_at(q, Q_RX_MARK), 1);
@@ -4453,11 +4481,11 @@ index 0000000..3326ef9
 +	for (uint32_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
 +		wr32(video.regs, presets[i].at, presets[i].value);
 +	}
-+	wr32(video.regs, VIDEO_SHARED_PLACE, SHARED_PA);
++	wr32(video.regs, VIDEO_SHARED_PLACE, video.shared_pa);
 +	wr32(video.regs, VIDEO_SHARED_SIZE, SHARED_SIZE);
-+	wr32(video.regs, VIDEO_ARGUMENT2, SHARED_PA);
++	wr32(video.regs, VIDEO_ARGUMENT2, video.shared_pa);
 +	wr32(video.regs, VIDEO_ARGUMENT1, 1);
-+	wr32(video.regs, VIDEO_CRASH_PLACE, SHARED_PA + CRASH_AT);
++	wr32(video.regs, VIDEO_CRASH_PLACE, video.shared_pa + CRASH_AT);
 +	wr32(video.regs, VIDEO_IRQ_MASK, 8);
 +	wr32(video.regs, VIDEO_INIT, 1);
 +	for (; ms < 1000 && status == 0; ms++) {
@@ -4503,8 +4531,7 @@ index 0000000..3326ef9
 +	video.clocks = ml_io_map_unmappable(CLOCKS_PA, CLOCKS_SIZE, MAP_DEVICE);
 +	video.regs = ml_io_map_unmappable(VIDEO_PA, VIDEO_SIZE, MAP_DEVICE);
 +	video.smmu = ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, MAP_DEVICE);
-+	video.shared = ml_io_map_unmappable(SHARED_PA, SHARED_SIZE, MAP_COMBINED);
-+	if (video.clocks == 0 || video.regs == 0 || video.smmu == 0 || video.shared == 0) {
++	if (video.clocks == 0 || video.regs == 0 || video.smmu == 0) {
 +		printf("SWEET VIDEO: [V1] no room for its registers\n");
 +		return false;
 +	}
@@ -4524,6 +4551,7 @@ index 0000000..3326ef9
 +	if (!smmu_open()) {
 +		goto done;
 +	}
++	printf("SWEET VIDEO: [V1] its queues are at %#x, in the kernel's own memory\n", video.shared_pa);
 +	announce("the memory for its queues");
 +	if (!queues_make()) {
 +		printf("SWEET VIDEO: [V1] the memory for the queues does not keep what is written\n");
@@ -4574,6 +4602,10 @@ index 0000000..3326ef9
 +	thread_t thread;
 +
 +	if (!PE_parse_boot_argn("-vid", &wanted, sizeof(wanted))) {
++		return;
++	}
++	if (!shared_make()) {
++		printf("SWEET VIDEO: [V1] no memory for the queues\n");
 +		return;
 +	}
 +	if (kernel_thread_start(video_thread, NULL, &thread) == KERN_SUCCESS) {

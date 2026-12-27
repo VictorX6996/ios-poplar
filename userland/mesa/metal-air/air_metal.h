@@ -1226,6 +1226,8 @@ struct rwa_fetch_counts {
    uint64_t made, kept, pixels;
 };
 void rwa_fetch_counts(struct rwa_fetch_counts *out);
+/* The colour attachments a pipeline writes (bits 0 to 7) and those its fragment stage reads (bits 8 to 15). */
+unsigned rwa_render_touches(const struct rwa_render *render);
 #define RWA_RENDER_TIMES 5
 void rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIMES]);
 
@@ -1490,6 +1492,10 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+	/* How many of the attachments this draw's part of the pass draws into or clears, from the
+	 * first: the rest are not bound, so they take no room in the GPU's own memory and are neither
+	 * read in nor written out (rwa_render_touches). 0: all of them. */
+	unsigned color_bound;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

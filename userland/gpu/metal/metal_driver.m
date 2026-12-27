@@ -447,6 +447,8 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+	/* how many of the colour attachments are bound; 0: all (air_metal.h) */
+	unsigned color_bound;
 };
 
 /*
@@ -750,6 +752,7 @@ static struct {
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3], char *, size_t);
 	int (*half_test)(struct rwa_device *, char *, size_t);
 	int (*texture_discard)(struct rwa_texture *);
+	unsigned (*render_touches)(const struct rwa_render *);
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, uint8_t, char *, size_t);
 	int (*buffer_texture_copy)(struct rwa_buffer *, size_t, size_t, size_t, struct rwa_texture *, unsigned,
@@ -839,6 +842,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.half_test = dlsym(mesa.handle, "rwa_half_test");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
+	*(void **)&mesa.render_touches = dlsym(mesa.handle, "rwa_render_touches");
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
 	*(void **)&mesa.buffer_texture_copy = dlsym(mesa.handle, "rwa_buffer_texture_copy");
@@ -1528,6 +1532,10 @@ rw_bisect_within(void)
 	unsigned colorLevel[8], colorSlice[8];  /* each attachment's mip level and slice */
 	float clearColor[8][4];
 	unsigned clearMask;
+	/* rw_plan_passes: the pass a draw belongs to, how many of its attachments are bound for it (0: all),
+	 * and, in a pass's first draw, the attachments the pass does not keep */
+	uint64_t pass;
+	unsigned colorBound, unkeptMask;
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -5757,9 +5765,62 @@ rw_clip_before(HakiosMetalWork *work, struct rwa_texture *const *color, const ch
 
 /* One blit (HakiosMetalBlitEncoder), at the commit, in its place among the draws and dispatches. */
 enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS,
-	RW_BLIT_DISCARD /* blitTo is the depth/stencil texture of a pass that keeps neither */ };
+	RW_BLIT_DISCARD /* blitTo is an attachment whose contents a pass does not start from, or does not keep */ };
 
 static unsigned rw_draws_made, rw_draws_failed;
+
+/*
+ * CoreAnimation gives every pass a second attachment of the screen's size, and most passes never touch it: bound, it
+ * doubles the tiles the GPU draws in, and is read in and written out with them. So a draw binds the attachments its part
+ * of the pass needs. The parts are those the GPU has anyway: a framebuffer fetch is a copy, and a copy ends a render.
+ */
+static void
+rw_plan_passes(NSArray *works)
+{
+	NSUInteger n = [works count];
+
+	if (mesa.render_touches == NULL) {
+		return;
+	}
+	for (NSUInteger from = 0, to; from < n; from = to) {
+		HakiosMetalWork *first = works[from];
+		unsigned all = 0;
+
+		to = from + 1;
+		if (first->pass == 0) {
+			continue;
+		}
+		for (to = from; to < n && ((HakiosMetalWork *)works[to])->pass == first->pass; to++) {
+			unsigned touches = mesa.render_touches([((HakiosMetalWork *)works[to])->render render]);
+
+			all |= touches | touches >> 8;
+		}
+		/* a clear nobody sees is not made */
+		first->clearMask &= all | ~first->unkeptMask;
+		for (NSUInteger part = from, end; part < to; part = end) {
+			unsigned needs = 0;
+
+			for (end = part; end < to; end++) {
+				HakiosMetalWork *w = works[end];
+				unsigned touches = mesa.render_touches([w->render render]);
+
+				if (end != part && touches >> 8 != 0) {
+					break;
+				}
+				needs |= (touches & 0xff) | w->clearMask;
+			}
+			unsigned bound = needs != 0 ? 32 - (unsigned)__builtin_clz(needs) : 1;
+
+			for (NSUInteger i = part; i < end; i++) {
+				((HakiosMetalWork *)works[i])->colorBound = bound;
+			}
+			if (first->colorCount > 1) {
+				RW_AGAIN("Stage 10C.52 a pass's %lu draws bind %u of its %u colour attachments (touched in it 0x%x, not kept 0x%x)\n",
+				    (unsigned long)(end - part), bound, first->colorCount, all, first->unkeptMask);
+			}
+		}
+	}
+}
 
 /* What Maps' 4x frame holds once it is resolved, at five points: the map drawn black, or a black
  * that comes later. Reading waits for the GPU, so the first eight and then ever fewer. */
@@ -5818,7 +5879,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	if (w->blit == RW_BLIT_DISCARD) {
 		int dropped = mesa.texture_discard != NULL && MESA(texture_discard, [w->blitTo mesaTexture]);
 
-		RW_AGAIN("Stage 10C.2 depth %s %lux%lu samples=%lu format=%lu\n", dropped ? "not stored" : "kept",
+		RW_AGAIN("Stage 10C.2 attachment %s %lux%lu samples=%lu format=%lu\n", dropped ? "forgotten" : "kept",
 		    (unsigned long)[w->blitTo width], (unsigned long)[w->blitTo height],
 		    (unsigned long)[w->blitTo sampleCount], (unsigned long)[w->blitTo pixelFormat]);
 		return YES;
@@ -5903,6 +5964,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
+	rw_plan_passes(_work);
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -6314,6 +6376,7 @@ rw_bisect_skipped_group(void)
 		.color_count = work->colorCount,
 		.color_level = work->colorLevel,
 		.color_layer = work->colorSlice,
+		.color_bound = work->colorBound,
 		.clear_colors = work->clearColor,
 		.clear_mask = work->clearMask,
 		/* The depth attachment, its two load actions, the state that was bound and
@@ -6689,6 +6752,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	unsigned _resolveLevel[8], _resolveSlice[8];
 	float _clearColor[8][4];
 	unsigned _clearMask;
+	unsigned _freshMask;            /* the attachments the pass does not start from (MTLLoadActionDontCare) */
+	NSUInteger _colorStore[8];
+	uint64_t _pass;
+	HakiosMetalWork *_first;        /* the pass's first draw; the command buffer holds it */
 	BOOL _drew;                     /* a draw has been recorded in this pass */
 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
 	NSUInteger _indirectOffset;
@@ -6731,6 +6798,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		return nil;
 	}
 	_commandBuffer = commandBuffer;
+	static uint64_t passes;
+	_pass = __atomic_add_fetch(&passes, 1, __ATOMIC_RELAXED);
 
 	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
 	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
@@ -6758,6 +6827,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		 * nothing has asked for yet.
 		 */
 		NSUInteger store = [attachment storeAction];
+
+		_colorStore[i] = store;
+		if ([attachment loadAction] == MTLLoadActionDontCare) {
+			_freshMask |= 1u << i;
+		}
 
 		/* THE RESOLVE, as a copy into the resolveTexture once the pass is drawn (endEncoding):
 		 * the library's texture copy blits a multisample source, which is Gallium's resolve.
@@ -6982,6 +7056,22 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	(void)r; (void)g; (void)b; (void)a;
 }
 
+/* the colour attachments of `mask`: what they hold is not wanted (an IOSurface is left as it is) */
+- (void)hakiosForget:(unsigned)mask
+{
+	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
+		if (_color[i] == nil || !(mask & (1u << i))) {
+			continue;
+		}
+		HakiosMetalWork *w = [[HakiosMetalWork alloc] init];
+
+		w->blit = RW_BLIT_DISCARD;
+		w->blitTo = _color[i];
+		[_commandBuffer recordWork:w];
+		[w release];
+	}
+}
+
 - (void)recordDraw:(NSUInteger)primitive
        vertexStart:(NSUInteger)start
 	     count:(NSUInteger)count
@@ -7086,6 +7176,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		work->samplerClamped[i] = _fragmentSamplerClamped[i];
 		work->samplerLod[i][0] = _fragmentSamplerLod[i][0];
 		work->samplerLod[i][1] = _fragmentSamplerLod[i][1];
+	}
+	work->pass = _colorCount != 0 ? _pass : 0;
+	if (!_drew) {
+		[self hakiosForget:_freshMask];
+		_first = work;
 	}
 	[_commandBuffer recordWork:work];
 	[work release];
@@ -7399,13 +7494,16 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 }
 
 /*
- * What was drawn is always stored, except a depth/stencil texture neither half of which the pass keeps
- * (endEncoding): writing Maps' 4x one back is 55 MB a pass. For everything else storing is a superset
+ * What was drawn is always stored, except a colour attachment that the pass does not keep and that is no
+ * IOSurface, and a depth/stencil texture neither half of which it keeps (endEncoding): writing Maps' 4x
+ * one back is 55 MB a pass. For everything else storing is a superset
  * of every store action Metal has.
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
-	(void)action; (void)index;
+	if (index < 8) {
+		_colorStore[index] = action;
+	}
 }
 - (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
 - (void)setStencilStoreAction:(NSUInteger)action               { _stencilStore = action; }
@@ -8173,6 +8271,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			    (unsigned long)_depthStore, _hasStencil, (unsigned long)_stencilStore);
 		}
 		_depth = nil;
+	}
+	if (_first != nil) {
+		unsigned unkept = 0;
+
+		for (unsigned i = 0; i < _colorCount && i < 8; i++) {
+			unkept |= _colorStore[i] == MTLStoreActionDontCare && _resolveTo[i] == nil ? 1u << i : 0;
+		}
+		_first->unkeptMask = unkept;
+		_first = nil;
+		[self hakiosForget:unkept];
 	}
 	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
 		id from = _color[i], to = _resolveTo[i];

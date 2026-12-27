@@ -7555,6 +7555,7 @@ struct rwa_render {
    /* the attachments the fragment stage reads with a framebuffer fetch, copied
     * before each draw for it to read (fbfetch_instr) */
    unsigned fbfetch;
+   unsigned color_outputs;  /* the attachments the fragment stage has an output for */
    unsigned color_writes;   /* what it may write of them: four bits each, as Gallium's colormask */
    bool stores;             /* a stage writes textures itself */
 
@@ -9152,6 +9153,8 @@ rwa_render_create(struct rwa_device *device,
    locked = true;
    double t_cso = render_now_ms();
    render->fbfetch = fbfetch_mask(fs);
+   render->color_outputs = fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)
+                              ? 0xff : (fs->info.outputs_written >> FRAG_RESULT_DATA0) & 0xff;
    render->stores = fs->info.num_images != 0 || vs->info.num_images != 0;
    for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
       const struct air_resource *res = &render->finfo.resources[i];
@@ -9735,7 +9738,8 @@ rwa_half_test(struct rwa_device *device, char *out, size_t out_size)
    return rc;
 }
 
-/* The end of a pass that keeps neither its depth nor its stencil (MTLStoreActionDontCare): what is
+/* A texture whose contents a pass does not start from (MTLLoadActionDontCare) or does not keep
+ * (MTLStoreActionDontCare): what is
  * drawn and not yet flushed is not written back to memory, nor read in again. Gallium forgets the
  * whole texture, so one with other levels or slices is left alone. Whether it was forgotten. */
 int
@@ -9744,11 +9748,23 @@ rwa_texture_discard(struct rwa_texture *texture)
    struct pipe_resource *res = texture ? texture->res : NULL;
    struct pipe_context *pipe = texture ? texture->device->pipe : NULL;
 
-   if (!res || !pipe->invalidate_resource || res->last_level || res->array_size > 1 || res->depth0 > 1)
+   /* (an IOSurface is seen through other textures of it) */
+   if (!res || texture->surface || !pipe->invalidate_resource || res->last_level || res->array_size > 1 || res->depth0 > 1)
       return 0;
    fetch_kept_drop(texture->device, res);
    pipe->invalidate_resource(pipe, res);
    return 1;
+}
+
+unsigned
+rwa_render_touches(const struct rwa_render *render)
+{
+   unsigned mask = (render->fbfetch & 0xff) << 8;
+
+   for (unsigned i = 0; i < 8; i++)
+      if ((render->color_outputs & (1u << i)) && (render->color_writes >> (4 * i) & 0xf))
+         mask |= 1u << i;
+   return mask;
 }
 
 int
@@ -10061,6 +10077,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * description held by value in the framebuffer state (no create_surface, no reference to
     * give back): the texture, its format, level 0 and layer 0.
     */
+   const unsigned bound = draw->color_bound ? MIN2(draw->color_bound, draw->color_count)
+                                            : draw->color_count;
    /* pipe_framebuffer_state.samples is filled in although nothing here reads it: both
     * drivers take the pass's sample count off the attachments instead
     * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
@@ -10068,9 +10086,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * the next driver rather than by this comment.
     */
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
-                                        .nr_cbufs = draw->color_count,
+                                        .nr_cbufs = bound,
                                         .samples = samples };
-   for (unsigned i = 0; i < draw->color_count; i++) {
+   for (unsigned i = 0; i < bound; i++) {
       fb.cbufs[i].texture = draw->color[i]->res;
       fb.cbufs[i].format = TEXFMT(draw->color[i]);
       fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
@@ -10346,7 +10364,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * colour for all of them otherwise */
       if (draw->clear_colors) {
          mask &= ~PIPE_CLEAR_COLOR;
-         for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
+         for (unsigned i = 0; i < bound && i < 8; i++) {
             if (!(draw->clear_mask & (1u << i)))
                continue;
             union pipe_color_union one;

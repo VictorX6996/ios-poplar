@@ -636,3 +636,33 @@
     }
  
     rsc->valid = false;
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -399,6 +399,13 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+    OUT_PKT4(ring, REG_A5XX_VFD_POWER_CNTL, 1);
+    OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* VFD_POWER_CNTL */
+ 
++   /* (poplar) What was drawn before without tiles goes to memory, and nothing of it stays in the
++    * colour cache, whose layout changes now (fd5_emit_sysmem_prep() does so for the other way).
++    */
++   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
++   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++   fd_reset_wfi(batch);
++
+    /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
+    fd_wfi(batch, ring);
+    OUT_PKT4(ring, REG_A5XX_RB_CCU_CNTL, 1);
+@@ -691,6 +698,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+ 
+    fd5_emit_lrz_flush(batch, ring);
+ 
++   /* (poplar) The tiles' way to memory goes through the colour cache as well. Without this the next
++    * pass now and then loaded a tile from before this one: a panel of Maps' was gone for a picture.
++    */
++   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
++   if (batch->framebuffer.zsbuf)
++      fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++
+    fd5_cache_flush(batch, ring);
+    fd5_set_render_mode(batch->ctx, ring, BYPASS);
+ }

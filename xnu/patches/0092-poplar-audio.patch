@@ -1,4 +1,4 @@
-Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: the firmware of the decoder and encoder (Venus) is started and asked for its version.
+Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: the firmware of the decoder and encoder (Venus) is started and decodes a few test pictures.
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
@@ -3915,20 +3915,22 @@ index 0000000..3d30b61
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..5b05537
+index 0000000..80ef7b7
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,1464 @@
 +/*
-+ * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
-+ * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
++ * The video chip (Venus, "video decoder and encoder"). Step 1: its firmware is started and asked for its version. Step 2
++ * (Stage 10C.56): it decodes four small H.264 pictures, which are compared with what they have to be. Then it is shut down
++ * again. No program has anything of it yet, and nothing is written to storage: the log is all that comes of it.
 + *
 + * Only with the boot argument -vid. A thread waits vid_delay seconds (default 90), long after the audio DSP's start, then:
 + *   1  gives the chip power and clocks and reads its version
 + *   2  looks at how the multimedia SMMU treats what the chip asks of memory, and lets it pass where it would be refused
 + *   3  has TrustZone check and start the firmware out of the modem partition (as for the audio DSP)
 + *   4  gives it three queues in memory, says hello, asks for the version, and logs what it answers
-+ *   5  halts its way to memory, has TrustZone shut it down, and takes clocks and power back
++ *   5  has it decode (sweet_poplar_video_clip.h)
++ *   6  halts its way to memory, has TrustZone shut it down, and takes clocks and power back
 + *
 + * Sources for registers and messages: the phone's device tree (qcom,vidc@cc00000, qcom,venus@cce0000), Linux's
 + * mmcc-msm8998.c, gdsc.c, arm-smmu-qcom.c, and venus/hfi_venus.c with its headers.
@@ -3943,6 +3945,7 @@ index 0000000..5b05537
 +#include <pexpert/pexpert.h>
 +#include <stdbool.h>
 +#include <stdint.h>
++#include "sweet_poplar_video_clip.h"
 +
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -4026,6 +4029,56 @@ index 0000000..5b05537
 +#define PROPERTY_LOG            1u
 +#define PROPERTY_VERSION        6u
 +
++/* Step 2: a decoder's session. What we say to it, */
++#define COMMAND_OPEN            0x10007u
++#define COMMAND_CLOSE           0x10008u
++#define COMMAND_PROPERTY        0x11001u
++#define COMMAND_BUFFERS         0x11002u
++#define COMMAND_LOAD            0x211001u
++#define COMMAND_START           0x211002u
++#define COMMAND_STOP            0x211003u
++#define COMMAND_EMPTY           0x211004u       /* take this buffer's H.264 */
++#define COMMAND_FILL            0x211005u       /* put a picture into this one */
++#define COMMAND_FLUSH           0x211008u
++#define COMMAND_ASK             0x211009u
++#define COMMAND_FORGET_BUFFERS  0x21100bu
++#define COMMAND_UNLOAD          0x21100cu
++#define COMMAND_GO_ON           0x21100du
++/* what it says of its own accord, */
++#define ANSWER_EVENT            0x21001u
++#define ANSWER_EMPTIED          0x221007u
++#define ANSWER_FILLED           0x221008u
++#define EVENT_CHIP_FAILED       1u
++#define EVENT_SESSION_FAILED    2u
++#define EVENT_SIZE_KNOWN        0x1000003u      /* it has read the H.264's header */
++#define SIZE_FITS               0x1000001u
++/* and the properties. */
++#define PROPERTY_FRAME_SIZE     0x1001u
++#define PROPERTY_FORMAT         0x1003u
++#define PROPERTY_COUNT          0x201001u
++#define PROPERTY_MODE           0x201008u
++#define PROPERTY_MODES          0x20100bu
++#define PROPERTY_ROOM           0x20100cu
++#define PROPERTY_NEEDS          0x202001u
++#define PROPERTY_ORDER          0x1203005u
++#define FORMAT_NV12             2u
++#define ORDER_DECODED           0x1000002u
++#define MODE_DYNAMIC            0x1000003u      /* an output buffer is told of when it is to be filled, not before the start */
++#define FLUSH_OUTPUT            0x1000002u
++#define BUFFER_INPUT            1u
++#define BUFFER_OUTPUT           2u
++#define FLAG_END                1u
++#define DECODER                 2u
++#define H264                    2u
++#define VIDEO_DECODER_POWER     0xe0048u        /* 0: the inner core may work */
++#define VIDEO_ENCODER_POWER     0xe004cu
++#define POOL_SIZE               0x01000000u     /* for all of the session's buffers */
++#define HIGHEST                 0xddc00000u     /* the chip's addresses end here (Linux) */
++#define OUTPUTS                 40u
++#define ROW                     ((CLIP_WIDTH + 127u) & ~127u)
++#define ROWS                    ((CLIP_HEIGHT + 31u) & ~31u)
++#define PICTURE_BYTES           ((ROW * ROWS + ROW * ((CLIP_HEIGHT / 2u + 15u) & ~15u) + 4095u) & ~4095u)
++
 +_Static_assert(QUEUES_AT == (6 + QUEUES * Q_WORDS) * 4, "the queues' headers");
 +_Static_assert(QUEUES_AT + QUEUES * QUEUE_BYTES <= CRASH_AT && CRASH_AT + CRASH_BYTES <= SHARED_SIZE, "the shared memory");
 +
@@ -4061,6 +4114,10 @@ index 0000000..5b05537
 +	uint32_t old_axi;
 +	bool axi_on;
 +	bool answered, version_known;
++	vm_offset_t pool;
++	uint32_t pool_pa, pool_used;
++	bool dynamic;                           /* it knows MODE_DYNAMIC */
++	uint32_t pace;                          /* ms of quiet before a step that is said first */
 +} video;
 +static uint32_t packet[PACKET_WORDS];
 +
@@ -4085,12 +4142,18 @@ index 0000000..5b05537
 +	delay_for_interval(ms, NSEC_PER_MSEC);
 +}
 +
-+/* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
++/*
++ * The log reaches the disk once a second: what is about to be done is there if the phone resets. What went well in 10C.55
++ * is hurried through.
++ */
++#define PACE_KNOWN      300u
++#define PACE_NEW        2200u
++
 +static void
 +announce(const char *what)
 +{
 +	printf("SWEET VIDEO: [V1] next: %s\n", what);
-+	sleep_ms(2200);
++	sleep_ms(video.pace);
 +}
 +
 +/* Stage 10C.54: 10C.53 froze somewhere in these writes, so each is said first, and read back. */
@@ -4098,7 +4161,7 @@ index 0000000..5b05537
 +write_said(uint32_t at, uint32_t value, const char *what)
 +{
 +	printf("SWEET VIDEO: [V1] next: %s, %#x becomes %#x\n", what, at, value);
-+	sleep_ms(2200);
++	sleep_ms(video.pace);
 +	wr32(video.regs, at, value);
 +	uint32_t back = rd32(video.regs, at);
 +	printf("SWEET VIDEO: [V1] %#x is %#x%s\n", at, back, back == value ? "" : ", NOT what was written");
@@ -4108,7 +4171,7 @@ index 0000000..5b05537
 +read_said(uint32_t at, const char *what)
 +{
 +	printf("SWEET VIDEO: [V1] next: %s, %#x is read\n", what, at);
-+	sleep_ms(2200);
++	sleep_ms(video.pace);
 +	uint32_t value = rd32(video.regs, at);
 +	printf("SWEET VIDEO: [V1] %#x is %#x\n", at, value);
 +	return value;
@@ -4464,26 +4527,29 @@ index 0000000..5b05537
 + * piece that large.
 + */
 +static bool
-+shared_make(void)
++memory_make(uint32_t size, vm_offset_t *place, uint32_t *place_pa)
 +{
-+	vm_offset_t shared = 0;
++	vm_offset_t memory = 0;
 +
-+	if (kmem_alloc_contig(kernel_map, &shared, SHARED_SIZE, PAGE_MASK, (ppnum_t)(0xffffc000ULL >> PAGE_SHIFT),
++	if (kmem_alloc_contig(kernel_map, &memory, size, PAGE_MASK, (ppnum_t)((HIGHEST - 1) >> PAGE_SHIFT),
 +	    (1u << (20 - PAGE_SHIFT)) - 1,      /* on a border of 1 MB */
 +	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		return false;
 +	}
-+	ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)shared);
-+	for (uint32_t i = 0; i < SHARED_SIZE / PAGE_SIZE; i++) {
-+		if (first == 0 || pmap_find_phys(kernel_pmap, (addr64_t)(shared + i * PAGE_SIZE)) != first + i) {
++	ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)memory);
++	for (uint32_t i = 0; i < size / PAGE_SIZE; i++) {
++		if (first == 0 || pmap_find_phys(kernel_pmap, (addr64_t)(memory + i * PAGE_SIZE)) != first + i) {
 +			return false;
 +		}
 +	}
-+	for (uint32_t i = 0; i < SHARED_SIZE / PAGE_SIZE; i++) {
++	if (ptoa_64(first) + size > HIGHEST) {
++		return false;
++	}
++	for (uint32_t i = 0; i < size / PAGE_SIZE; i++) {
 +		pmap_set_cache_attributes(first + i, MAP_COMBINED);
 +	}
-+	video.shared_pa = (uint32_t)ptoa_64(first);
-+	video.shared = shared;
++	*place_pa = (uint32_t)ptoa_64(first);
++	*place = memory;
 +	return true;
 +}
 +
@@ -4511,7 +4577,7 @@ index 0000000..5b05537
 +	return rd32(video.shared, 4) == QUEUES_AT && rd32(video.shared, queue_at(FROM_VIDEO, Q_SIZE)) == QUEUE_WORDS;
 +}
 +
-+/* The few commands of this step never reach the queue's end. */
++/* The few commands of these steps never reach the queue's end. */
 +static void
 +tell(const uint32_t *words)
 +{
@@ -4578,6 +4644,120 @@ index 0000000..5b05537
 +	}
 +}
 +
++/* ---- a session's side of the talk ---- */
++
++enum { OPENED, CLOSED, NEEDS_TOLD, LOADED, STARTED, STOPPED, UNLOADED, FLUSHED, FORGOTTEN, ANSWERS };
++static const struct { uint32_t type; const char *name; } session_answers[ANSWERS] = {
++	[OPENED] = { 0x20006, "opened" }, [CLOSED] = { 0x20007, "closed" }, [NEEDS_TOLD] = { 0x221009, "its needs" },
++	[LOADED] = { 0x221001, "loaded" }, [STARTED] = { 0x221002, "started" }, [STOPPED] = { 0x221003, "stopped" },
++	[UNLOADED] = { 0x22100a, "unloaded" }, [FLUSHED] = { 0x221006, "flushed" }, [FORGOTTEN] = { 0x22100c, "buffer forgotten" },
++};
++/* Its need of one kind of buffer, as it tells it. */
++struct need { uint32_t kind, size, region, held, least, count, together, border; };
++#define NEEDS           16u
++#define OWN_BUFFERS     8u
++#define SESSION         0x56494431u
++
++static struct {
++	bool answered[ANSWERS], failed;
++	uint32_t error[ANSWERS];
++	struct need needs[NEEDS];
++	uint32_t need_count;
++	struct { uint32_t kind, size, at; } own[OWN_BUFFERS];           /* what the firmware works in */
++	struct { uint32_t at, size; bool with_it, filled; uint32_t flags, offset, bytes, input; } out[OUTPUTS];
++	uint32_t outs, inputs_back, pictures;
++	uint32_t change;                        /* the event about the H.264's size that waits for us: how it fits */
++	bool ended;
++} session;
++
++static void
++session_filled(uint32_t count)
++{
++	uint32_t tag = count > 21 ? packet[21] : 0;
++
++	if (tag == 0 || tag > session.outs || !session.out[tag - 1].with_it) {
++		printf("SWEET VIDEO: [V2] a picture in a buffer that is not ours to get back: %#x\n", tag);
++		say_packet(count);
++		return;
++	}
++	__typeof__(session.out[0]) *o = &session.out[tag - 1];
++	o->with_it = false;
++	o->flags = packet[8];
++	o->bytes = packet[13];
++	o->offset = packet[14];
++	o->input = packet[19];
++	o->filled = packet[5] == 0 && o->bytes != 0;
++	session.pictures += o->filled;
++	session.ended |= (o->flags & FLAG_END) != 0;
++	printf("SWEET VIDEO: [V2] buffer %u is back: error %#x, flags %#x, %u bytes at %u, %ux%u, from input %u, kind %#x\n", tag, packet[5],
++	    o->flags, o->bytes, o->offset, packet[15], packet[16], o->input, count > 22 ? packet[22] : 0);
++}
++
++/* A packet of the session's, or an event: false if it is neither. */
++static bool
++session_heard(uint32_t count)
++{
++	if (count < 4) {
++		return false;
++	}
++	if (packet[1] == ANSWER_EVENT && count >= 6) {
++		printf("SWEET VIDEO: [V2] event %#x: %#x %#x\n", packet[3], packet[4], packet[5]);
++		if (packet[3] == EVENT_SIZE_KNOWN) {
++			session.change = packet[4];
++			say_packet(count);
++		} else if (packet[3] == EVENT_CHIP_FAILED || packet[3] == EVENT_SESSION_FAILED) {
++			session.failed = true;
++		}
++		return true;
++	}
++	if (packet[2] != SESSION) {
++		return false;
++	}
++	if (packet[1] == ANSWER_EMPTIED) {
++		session.inputs_back++;
++		printf("SWEET VIDEO: [V2] input %u is taken: error %#x, %u bytes\n", count > 6 ? packet[6] : 0, packet[3],
++		    count > 5 ? packet[5] : 0);
++		return true;
++	}
++	if (packet[1] == ANSWER_FILLED) {
++		session_filled(count);
++		return true;
++	}
++	for (uint32_t i = 0; i < ANSWERS; i++) {
++		if (packet[1] != session_answers[i].type) {
++			continue;
++		}
++		if (i == NEEDS_TOLD) {          /* the third word is how many properties there are, not an error */
++			session.error[i] = count > 4 && packet[4] == PROPERTY_NEEDS ? 0 : 1;
++			session.need_count = session.error[i] != 0 ? 0 : MIN((count - 5) / 8, NEEDS);
++			memcpy(session.needs, &packet[5], session.need_count * sizeof(struct need));
++		} else {
++			session.error[i] = packet[3];
++			printf("SWEET VIDEO: [V2] %s: error %#x\n", session_answers[i].name, packet[3]);
++		}
++		session.answered[i] = true;
++		return true;
++	}
++	return false;
++}
++
++/* Does its hello name MODE_DYNAMIC for output: the property, the kind of buffer, how many modes, the modes. */
++static bool
++hello_dynamic(uint32_t count)
++{
++	for (uint32_t i = 4; i + 3 < count; i++) {
++		if (packet[i] != PROPERTY_MODES || packet[i + 1] != BUFFER_OUTPUT || packet[i + 2] > 4) {
++			continue;
++		}
++		for (uint32_t k = 0; k < packet[i + 2] && i + 3 + k < count; k++) {
++			if (packet[i + 3 + k] == MODE_DYNAMIC) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
 +static void
 +listen(void)
 +{
@@ -4588,21 +4768,22 @@ index 0000000..5b05537
 +		wr32(video.regs, VIDEO_IRQ_CLEAR, 1);
 +		wr32(video.regs, VIDEO_IRQ_DONE, status);
 +	}
-+	while (told < 200 && (count = hear(FROM_VIDEO)) != 0) {
-+		told++;
++	while ((count = hear(FROM_VIDEO)) != 0) {
 +		if (packet[1] == ANSWER_INIT && count >= 4) {
 +			video.answered = packet[2] == 0;
 +			printf("SWEET VIDEO: [V1] its hello: error %#x, %u properties\n", packet[2], packet[3]);
-+			say_packet(count);
++			video.dynamic = hello_dynamic(count);
 +		} else if (packet[1] == ANSWER_PROPERTY && count > 4 && packet[3] == PROPERTY_VERSION) {
 +			video.version_known = true;
 +			say_text("THE FIRMWARE'S VERSION", &packet[4], count - 4);
-+		} else {
++		} else if (!session_heard(count)) {
 +			say_packet(count);
 +		}
 +	}
-+	while (told < 200 && (count = hear(FROM_VIDEO_LOG)) != 0) {
-+		told++;
++	while ((count = hear(FROM_VIDEO_LOG)) != 0) {
++		if (told++ >= 200) {
++			continue;               /* (enough said, but its queue is not to fill up) */
++		}
 +		if (packet[1] == ANSWER_LOG && count > 6) {
 +			say_text("it says", &packet[6], count - 6);
 +		} else {
@@ -4717,6 +4898,366 @@ index 0000000..5b05537
 +	return good;
 +}
 +
++/* ---- step 2: four pictures ---- */
++
++static void
++command(uint32_t type, const uint32_t *words, uint32_t count)
++{
++	uint32_t whole[16] = { (3 + count) * 4, type, SESSION };
++
++	memcpy(&whole[3], words, count * 4);
++	tell(whole);
++}
++#define COMMAND(type, ...) do { \
++	const uint32_t words_[] = { __VA_ARGS__ }; \
++	command(type, words_, sizeof(words_) / 4); \
++} while (0)
++#define PROPERTY(what, ...)     COMMAND(COMMAND_PROPERTY, 1, what, __VA_ARGS__)
++
++/* Has it answered well? What was asked before must not count: session.answered[] is cleared by whoever asks. */
++static bool
++session_wait(uint32_t answer, uint32_t ms)
++{
++	for (; !session.answered[answer] && !session.failed && ms > 0; ms--) {
++		listen();
++		sleep_ms(1);
++	}
++	bool good = session.answered[answer] && session.error[answer] == 0;
++	if (!good) {
++		printf("SWEET VIDEO: [V2] NOT \"%s\": %s, error %#x; the firmware's status %#x\n", session_answers[answer].name,
++		    session.answered[answer] ? "answered" : "no answer", session.error[answer], rd32(video.regs, VIDEO_STATUS));
++	}
++	return good;
++}
++
++static bool
++session_ask(uint32_t type, uint32_t answer)
++{
++	session.answered[answer] = false;
++	command(type, NULL, 0);
++	return session_wait(answer, 3000);
++}
++
++static bool
++needs_ask(void)
++{
++	session.answered[NEEDS_TOLD] = false;
++	COMMAND(COMMAND_ASK, 1, PROPERTY_NEEDS);
++	if (!session_wait(NEEDS_TOLD, 3000)) {
++		return false;
++	}
++	for (uint32_t i = 0; i < session.need_count; i++) {
++		const struct need *n = &session.needs[i];
++		printf("SWEET VIDEO: [V2] needs of kind %#x: %u bytes, at least %u, %u of them, %u kept, border %u\n", n->kind, n->size, n->least,
++		    n->count, n->held, n->border);
++	}
++	return true;
++}
++
++static const struct need *
++need_of(uint32_t kind)
++{
++	static const struct need none;
++
++	for (uint32_t i = 0; i < session.need_count; i++) {
++		if (session.needs[i].kind == kind) {
++			return &session.needs[i];
++		}
++	}
++	return &none;
++}
++
++/* A piece of the pool, on a border of 64 KB; ~0 if there is no more. */
++static uint32_t
++pool_take(uint32_t size)
++{
++	uint32_t at = video.pool_used;
++
++	if (size == 0 || size > POOL_SIZE - at) {
++		printf("SWEET VIDEO: [V2] NO ROOM for %u bytes more, %u of %u are given\n", size, at, POOL_SIZE);
++		return ~0u;
++	}
++	video.pool_used = MIN((at + size + 0xffffu) & ~0xffffu, POOL_SIZE);
++	return at;
++}
++
++/* Buffers the firmware works in: those of one picture size are changed when that is known, the lasting ones stay. */
++static bool
++own_buffers_make(bool again)
++{
++	static const struct { uint32_t kind; bool lasts; } kinds[] = {
++		{ 0x1000001, false }, { 0x1000005, false }, { 0x1000006, false }, { 4, true }, { 5, true },
++	};
++
++	for (uint32_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
++		uint32_t kind = kinds[i].kind, size = need_of(kind)->size;
++		__typeof__(session.own[0]) *own = &session.own[i];
++
++		if (size == 0 || (again && (kinds[i].lasts || size <= own->size))) {
++			continue;
++		}
++		if (own->size != 0) {
++			session.answered[FORGOTTEN] = false;
++			COMMAND(COMMAND_FORGET_BUFFERS, kind, own->size, 0, 1, 1, video.pool_pa + own->at);
++			if (!session_wait(FORGOTTEN, 1000)) {
++				return false;
++			}
++			own->size = 0;
++		}
++		uint32_t at = pool_take(size);
++		if (at == ~0u) {
++			return false;
++		}
++		own->kind = kind;
++		own->size = size;
++		own->at = at;
++		COMMAND(COMMAND_BUFFERS, kind, size, 0, size, 1, video.pool_pa + at);
++	}
++	return true;
++}
++
++/* How many output buffers and how large; more than it asks for, as none is given a second time. */
++static bool
++outputs_make(void)
++{
++	const struct need *in = need_of(BUFFER_INPUT), *out = need_of(BUFFER_OUTPUT);
++	uint32_t size = MAX(out->size, PICTURE_BYTES);
++	uint32_t count = MAX((out->least != 0 ? out->least : out->count) + CLIP_PICTURES, session.outs);
++
++	if (count > OUTPUTS) {
++		printf("SWEET VIDEO: [V2] it wants %u output buffers: more than there is place for\n", count);
++		return false;
++	}
++	PROPERTY(PROPERTY_ROOM, BUFFER_OUTPUT, size);
++	if (video.dynamic) {
++		PROPERTY(PROPERTY_MODE, BUFFER_OUTPUT, MODE_DYNAMIC);
++	}
++	PROPERTY(PROPERTY_COUNT, BUFFER_INPUT, MAX(MAX(in->least, in->count), CLIP_PICTURES + 1));
++	PROPERTY(PROPERTY_COUNT, BUFFER_OUTPUT, count);
++	for (uint32_t i = 0; i < count; i++) {
++		if (session.out[i].size < size) {
++			uint32_t at = pool_take(size);
++			if (at == ~0u) {
++				return false;
++			}
++			session.out[i].at = at;
++			session.out[i].size = size;
++		}
++	}
++	session.outs = count;
++	return true;
++}
++
++/* An older way than MODE_DYNAMIC: it is told of all output buffers before the start. */
++static void
++outputs_tell(void)
++{
++	for (uint32_t i = 0; !video.dynamic && i < session.outs; i++) {
++		COMMAND(COMMAND_BUFFERS, BUFFER_OUTPUT, session.out[i].size, 0, session.out[i].size, 1, video.pool_pa + session.out[i].at, 0);
++	}
++}
++
++static void
++outputs_give(void)
++{
++	for (uint32_t i = 0; i < session.outs; i++) {
++		if (!session.out[i].with_it && !session.out[i].filled) {
++			session.out[i].with_it = true;
++			COMMAND(COMMAND_FILL, 0, 0, session.out[i].size, 0, i + 1, video.pool_pa + session.out[i].at, 0, 0);
++		}
++	}
++}
++
++/* Its H.264: each picture in a buffer of its own, then an empty one that says there is no more. */
++static bool
++inputs_give(void)
++{
++	uint32_t room = MAX(need_of(BUFFER_INPUT)->size, 0x10000u);
++
++	for (uint32_t i = 0; i <= CLIP_PICTURES; i++) {
++		uint32_t at = pool_take(room), size = i < CLIP_PICTURES ? clip_pictures[i].size : 0, word;
++
++		if (at == ~0u) {
++			return false;
++		}
++		for (uint32_t k = 0; k < size; k += 4) {
++			word = 0;
++			memcpy(&word, &clip[clip_pictures[i].at + k], MIN(size - k, 4));
++			wr32(video.pool, at + k, word);
++		}
++		COMMAND(COMMAND_EMPTY, 0, i * 66667, size == 0 ? FLAG_END : 0, 0, 0, 0, room, size, i + 1, video.pool_pa + at, 0, 0);
++	}
++	return true;
++}
++
++/* It has read the H.264's header. If what it was given does not do, it gets more; then it is told to go on. */
++static bool
++size_known(void)
++{
++	bool fits = session.change == SIZE_FITS;
++
++	session.change = 0;
++	printf("SWEET VIDEO: [V2] the size it found %s\n", fits ? "fits" : "asks for other buffers");
++	if (!fits) {
++		session.answered[FLUSHED] = false;
++		COMMAND(COMMAND_FLUSH, FLUSH_OUTPUT);
++		if (!session_wait(FLUSHED, 3000) || !needs_ask()) {
++			return false;
++		}
++		if (!video.dynamic && need_of(BUFFER_OUTPUT)->size > session.out[0].size) {
++			printf("SWEET VIDEO: [V2] larger output buffers without the dynamic way: not written\n");
++			return false;
++		}
++		uint32_t before = session.outs;
++		if (!outputs_make() || !needs_ask() || !own_buffers_make(true)) {
++			return false;
++		}
++		if (!video.dynamic) {
++			session.outs = before;  /* (only those it was told of) */
++		}
++	}
++	command(COMMAND_GO_ON, NULL, 0);
++	outputs_give();
++	return true;
++}
++
++/* The CRC-32 of every ISO text and of zlib. */
++static uint32_t
++rows_sum(uint32_t at, uint32_t rows)
++{
++	uint32_t sum = ~0u;
++
++	for (uint32_t y = 0; y < rows; y++) {
++		for (uint32_t x = 0; x < CLIP_WIDTH; x += 4) {
++			sum ^= rd32(video.pool, at + y * ROW + x);
++			for (uint32_t bit = 0; bit < 32; bit++) {
++				sum = sum >> 1 ^ (0xedb88320u & (0u - (sum & 1)));
++			}
++		}
++	}
++	return ~sum;
++}
++
++/* How many of the four came out as they must be, each once. */
++static uint32_t
++pictures_compare(void)
++{
++	uint32_t right = 0, seen = 0;
++
++	for (uint32_t i = 0; i < session.outs; i++) {
++		uint32_t offset = session.out[i].offset, which = 0;
++
++		if (!session.out[i].filled) {
++			continue;
++		}
++		if ((offset & 3) != 0 || offset > session.out[i].size - PICTURE_BYTES) {
++			printf("SWEET VIDEO: [V2] buffer %u: a picture at %#x does not fit\n", i + 1, offset);
++			continue;
++		}
++		uint32_t at = session.out[i].at + offset, luma = rows_sum(at, CLIP_HEIGHT);
++		uint32_t chroma = rows_sum(at + ROW * ROWS, CLIP_HEIGHT / 2);
++		while (which < CLIP_PICTURES && (clip_pictures[which].luma != luma || clip_pictures[which].chroma != chroma)) {
++			which++;
++		}
++		if (which < CLIP_PICTURES && !(seen >> which & 1)) {
++			seen |= 1u << which;
++			right++;
++			printf("SWEET VIDEO: [V2] buffer %u: PICTURE %u, EVERY PIXEL RIGHT\n", i + 1, which + 1);
++			continue;
++		}
++		printf("SWEET VIDEO: [V2] buffer %u: NOT a picture it should be: brightness %#x, colour %#x; from input %u\n", i + 1, luma,
++		    chroma, session.out[i].input);
++		for (uint32_t y = 0; y < CLIP_HEIGHT; y += 60) {
++			printf("SWEET VIDEO: [V2]   row %3u: %08x %08x %08x %08x\n", y, rd32(video.pool, at + y * ROW),
++			    rd32(video.pool, at + y * ROW + 80), rd32(video.pool, at + y * ROW + 160), rd32(video.pool, at + y * ROW + 240));
++		}
++	}
++	return right;
++}
++
++static void
++session_close(bool started)
++{
++	if (!session_ask(started ? COMMAND_STOP : COMMAND_UNLOAD, started ? STOPPED : UNLOADED) ||
++	    (started && !session_ask(COMMAND_UNLOAD, UNLOADED))) {
++		return;                         /* the firmware is shut down next, whatever it still holds */
++	}
++	for (uint32_t i = 0; i < OWN_BUFFERS; i++) {
++		if (session.own[i].size != 0) {
++			session.answered[FORGOTTEN] = false;
++			COMMAND(COMMAND_FORGET_BUFFERS, session.own[i].kind, session.own[i].size, 0, 1, 1, video.pool_pa + session.own[i].at);
++			if (!session_wait(FORGOTTEN, 1000)) {
++				return;
++			}
++		}
++	}
++	(void)session_ask(COMMAND_CLOSE, CLOSED);
++}
++
++static bool
++video_step2(void)
++{
++	uint32_t ms = 0;
++
++	if (video.pool == 0) {
++		printf("SWEET VIDEO: [V2] no memory for its buffers\n");
++		return false;
++	}
++	video.pace = PACE_NEW;
++	printf("SWEET VIDEO: [V2] [10C.56] start: %u pictures; its buffers at %#x; output buffers %s\n", CLIP_PICTURES, video.pool_pa,
++	    video.dynamic ? "as they are filled" : "before the start");
++	if (read_said(VIDEO_DECODER_POWER, "the decoder's core") != 0) {
++		write_said(VIDEO_DECODER_POWER, 0, "the decoder's core may work");
++	}
++	if (read_said(VIDEO_ENCODER_POWER, "the encoder's core") != 0) {
++		write_said(VIDEO_ENCODER_POWER, 0, "the encoder's core may work");
++	}
++	announce("a session is opened");
++	COMMAND(COMMAND_OPEN, DECODER, H264);
++	if (!session_wait(OPENED, 3000)) {
++		return false;
++	}
++	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_INPUT, CLIP_WIDTH, CLIP_HEIGHT);
++	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_OUTPUT, CLIP_WIDTH, CLIP_HEIGHT);
++	PROPERTY(PROPERTY_FORMAT, BUFFER_OUTPUT, FORMAT_NV12);
++	PROPERTY(PROPERTY_ORDER, ORDER_DECODED);
++	if (!needs_ask() || !outputs_make() || !needs_ask() || !own_buffers_make(false)) {
++		(void)session_ask(COMMAND_CLOSE, CLOSED);
++		return false;
++	}
++	outputs_tell();
++	announce("the session is loaded");
++	if (!session_ask(COMMAND_LOAD, LOADED)) {
++		return false;
++	}
++	announce("the session is started");
++	if (!session_ask(COMMAND_START, STARTED)) {
++		session_close(false);
++		return false;
++	}
++	announce("THE FOUR PICTURES ARE GIVEN TO IT");
++	bool good = inputs_give();
++	outputs_give();
++	for (; good && ms < 5000 && !session.failed && session.pictures < CLIP_PICTURES; ms++) {
++		listen();
++		if (session.change != 0) {
++			good = size_known();
++		}
++		sleep_ms(1);
++	}
++	for (uint32_t i = 0; i < 200; i++) {    /* what else it has to say */
++		listen();
++		sleep_ms(1);
++	}
++	printf("SWEET VIDEO: [V2] %u pictures, %u inputs taken, after about %u ms; the end %s\n", session.pictures, session.inputs_back, ms,
++	    session.ended ? "was told" : "was not told");
++	uint32_t right = pictures_compare();
++	printf("SWEET VIDEO: [V2] %u OF %u PICTURES ARE RIGHT\n", right, CLIP_PICTURES);
++	announce("the session is closed");
++	session_close(true);
++	return right == CLIP_PICTURES;
++}
++
 +/* False: it still runs, or may still reach for memory: then its clocks, power and way to memory have to stay. */
 +static bool
 +stop(void)
@@ -4730,10 +5271,11 @@ index 0000000..5b05537
 +}
 +
 +static bool
-+video_step1(bool fresh)
++video_steps(bool fresh)
 +{
 +	bool good = false, off = true;
 +
++	video.pace = PACE_KNOWN;
 +	video.clocks = ml_io_map_unmappable(CLOCKS_PA, CLOCKS_SIZE, MAP_DEVICE);
 +	video.regs = ml_io_map_unmappable(VIDEO_PA, VIDEO_SIZE, MAP_DEVICE);
 +	video.smmu = ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, MAP_DEVICE);
@@ -4776,6 +5318,8 @@ index 0000000..5b05537
 +	good = smmu_kept();
 +	if (good) {
 +		good = talk();
++		printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
++		good = good && video_step2();
 +	}
 +	if (!good && !video.smmu_lost && rd32(video.shared, CRASH_AT + 4) != 0) {
 +		for (uint32_t i = 0; i < 40; i++) {
@@ -4800,18 +5344,6 @@ index 0000000..5b05537
 +	return good;
 +}
 +
-+/*
-+ * A boot that hangs is not repeated: the first try's marker, then the second's. A first try that came to its end, well or
-+ * not, uses up the second's as well. 0: no more.
-+ */
-+static const char *const video_tries[2] = { "/poplar/.vid_10C.55_1", "/poplar/.vid_10C.55_2" };
-+
-+static uint32_t
-+video_try(void)
-+{
-+	return poplar_once(video_tries[0]) ? 1 : poplar_once(video_tries[1]) ? 2 : 0;
-+}
-+
 +static void
 +video_thread(__unused void *parameter, __unused wait_result_t result)
 +{
@@ -4819,18 +5351,14 @@ index 0000000..5b05537
 +
 +	(void)PE_parse_boot_argn("vid_delay", &wait, sizeof(wait));
 +	sleep_ms(MIN(wait, 600) * 1000);
-+	uint32_t try = video_try();
-+	if (try == 0) {
-+		printf("SWEET VIDEO: [V1] [10C.55] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
++	/* a boot that hangs is not repeated */
++	if (!poplar_once("/poplar/.vid_10C.56")) {
++		printf("SWEET VIDEO: [V1] [10C.56] was tried before on this phone, or that cannot be noted: NOT AGAIN\n");
 +		thread_terminate(current_thread());
 +		return;
 +	}
-+	printf("SWEET VIDEO: [V1] [10C.55] start, try %u of 2\n", try);
-+	bool good = video_step1(try == 2);
-+	if (try == 1) {
-+		(void)poplar_once(video_tries[1]);
-+	}
-+	printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
++	printf("SWEET VIDEO: [V1] [10C.56] start, this one time\n");
++	printf("SWEET VIDEO: [V2] step 2 %s\n", video_steps(false) ? "PASSED" : "FAILED");
 +	thread_terminate(current_thread());
 +}
 +
@@ -4843,12 +5371,282 @@ index 0000000..5b05537
 +	if (!PE_parse_boot_argn("-vid", &wanted, sizeof(wanted))) {
 +		return;
 +	}
-+	if (!shared_make()) {
++	if (!memory_make(SHARED_SIZE, &video.shared, &video.shared_pa)) {
 +		printf("SWEET VIDEO: [V1] no memory for the queues\n");
 +		return;
++	}
++	if (!memory_make(POOL_SIZE, &video.pool, &video.pool_pa)) {
++		video.pool = 0;                 /* then step 1 alone */
 +	}
 +	if (kernel_thread_start(video_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_set_thread_name(thread, "poplar-video");
 +		thread_deallocate(thread);
 +	}
 +}
+diff --git a/bsd/dev/sweet_poplar_video_clip.h b/bsd/dev/sweet_poplar_video_clip.h
+new file mode 100644
+index 0000000..a4a912c
+--- /dev/null
++++ b/bsd/dev/sweet_poplar_video_clip.h
+@@ -0,0 +1,261 @@
++/*
++ * Four pictures of a test chart of ffmpeg's (testsrc2, 320x240) as H.264, High profile, CABAC: one whole, three that go on
++ * from the one before. With them the CRC-32 of each decoded picture's brightness and colour (NV12), as ffmpeg has them. Made
++ * for bsd/dev/sweet_poplar_video.c.
++ */
++#include <stdint.h>
++
++#define CLIP_WIDTH      320u
++#define CLIP_HEIGHT     240u
++#define CLIP_PICTURES   4u
++
++static const struct { uint32_t at, size, luma, chroma; } clip_pictures[CLIP_PICTURES] = {
++	{ 0, 2893, 0x1e63333b, 0xd6f50670 },
++	{ 2893, 995, 0xbe6c2def, 0xdbd2d332 },
++	{ 3888, 929, 0xe09129e8, 0x7bde68f1 },
++	{ 4817, 965, 0x94203c59, 0xc342b5c3 },
++};
++
++static const uint8_t clip[5782] = {
++	0, 0, 0, 1, 103, 100, 0, 12, 172, 180, 10, 15, 216, 8, 128, 0, 0, 3, 0, 128, 0, 0, 15, 7,
++	138, 21, 80, 0, 0, 0, 1, 104, 239, 4, 75, 34, 192, 0, 0, 1, 101, 136, 132, 21, 255, 217, 251, 186,
++	111, 145, 170, 186, 208, 236, 42, 116, 104, 126, 81, 107, 196, 195, 192, 64, 31, 125, 188, 1, 99, 224, 123, 107,
++	133, 225, 87, 87, 242, 75, 221, 232, 186, 134, 186, 162, 218, 1, 13, 192, 180, 3, 8, 168, 197, 40, 66, 77,
++	184, 16, 133, 87, 222, 85, 213, 137, 64, 101, 130, 125, 139, 39, 244, 113, 100, 214, 177, 25, 23, 88, 23, 107,
++	245, 191, 255, 233, 114, 16, 231, 2, 220, 244, 16, 241, 225, 250, 59, 255, 5, 160, 123, 201, 2, 31, 51, 99,
++	74, 191, 181, 14, 163, 209, 152, 126, 209, 173, 185, 96, 97, 241, 234, 167, 74, 33, 226, 24, 250, 13, 220, 161,
++	184, 220, 69, 152, 252, 26, 2, 16, 120, 140, 209, 111, 216, 185, 209, 136, 195, 111, 183, 205, 137, 109, 25, 217,
++	120, 124, 127, 235, 103, 128, 246, 106, 79, 103, 114, 98, 155, 39, 37, 244, 0, 201, 33, 39, 67, 120, 4, 177,
++	218, 146, 169, 214, 75, 82, 245, 238, 207, 229, 5, 24, 213, 90, 215, 28, 211, 154, 24, 6, 158, 57, 90, 172,
++	86, 99, 196, 161, 190, 215, 17, 57, 205, 231, 81, 3, 39, 71, 141, 36, 124, 247, 29, 98, 236, 181, 147, 254,
++	80, 92, 103, 221, 253, 248, 143, 30, 197, 2, 69, 248, 176, 50, 125, 127, 14, 121, 14, 244, 146, 75, 232, 223,
++	62, 238, 202, 115, 11, 215, 54, 155, 67, 49, 155, 176, 87, 77, 185, 47, 221, 6, 89, 180, 74, 149, 23, 180,
++	76, 38, 0, 201, 124, 98, 183, 15, 112, 31, 218, 132, 109, 39, 250, 176, 113, 43, 16, 185, 160, 47, 251, 117,
++	51, 113, 97, 15, 102, 154, 200, 31, 33, 181, 12, 32, 237, 255, 118, 111, 223, 219, 241, 60, 243, 201, 49, 97,
++	6, 208, 135, 127, 86, 239, 32, 81, 104, 218, 82, 11, 127, 234, 167, 217, 149, 122, 83, 192, 163, 64, 136, 212,
++	73, 108, 142, 103, 225, 78, 133, 220, 217, 254, 178, 203, 220, 158, 132, 180, 144, 172, 212, 247, 166, 170, 135, 241,
++	211, 184, 124, 8, 65, 51, 81, 191, 107, 56, 38, 20, 2, 29, 159, 248, 192, 139, 34, 31, 18, 119, 221, 224,
++	158, 75, 109, 229, 83, 147, 8, 147, 138, 183, 197, 118, 199, 179, 79, 227, 223, 186, 15, 200, 254, 51, 135, 175,
++	220, 209, 246, 61, 31, 159, 81, 249, 90, 252, 102, 188, 214, 196, 136, 85, 175, 54, 55, 19, 50, 217, 211, 50,
++	180, 176, 26, 100, 197, 10, 206, 102, 94, 108, 140, 164, 212, 250, 239, 168, 190, 75, 145, 6, 121, 244, 20, 235,
++	26, 169, 68, 166, 46, 178, 8, 91, 15, 139, 28, 229, 138, 63, 125, 3, 10, 67, 156, 151, 243, 233, 228, 2,
++	246, 72, 114, 44, 31, 139, 90, 212, 75, 133, 162, 117, 59, 220, 227, 165, 239, 22, 197, 27, 42, 167, 246, 232,
++	38, 249, 24, 249, 155, 194, 37, 154, 243, 253, 21, 18, 8, 29, 62, 229, 155, 14, 107, 3, 194, 211, 198, 211,
++	216, 139, 60, 95, 133, 15, 228, 6, 206, 131, 133, 251, 27, 150, 10, 222, 171, 186, 139, 23, 59, 3, 252, 69,
++	236, 3, 139, 252, 14, 122, 66, 101, 141, 62, 99, 110, 199, 154, 231, 70, 107, 44, 241, 175, 37, 185, 42, 96,
++	227, 111, 154, 55, 8, 0, 140, 214, 190, 247, 90, 216, 106, 118, 114, 229, 114, 234, 253, 155, 143, 136, 96, 250,
++	11, 24, 121, 65, 77, 104, 105, 213, 163, 121, 100, 137, 214, 56, 128, 152, 215, 121, 150, 209, 102, 234, 137, 183,
++	206, 248, 163, 193, 83, 49, 3, 61, 219, 5, 196, 181, 10, 22, 217, 255, 64, 180, 248, 44, 98, 147, 109, 133,
++	62, 160, 66, 106, 229, 41, 225, 116, 3, 108, 160, 195, 130, 115, 144, 253, 204, 1, 7, 196, 74, 107, 204, 57,
++	66, 181, 150, 78, 118, 97, 54, 157, 240, 255, 154, 69, 9, 139, 142, 145, 12, 152, 105, 37, 72, 243, 60, 222,
++	90, 150, 179, 255, 221, 30, 26, 242, 88, 203, 114, 155, 139, 0, 227, 152, 232, 7, 165, 83, 250, 7, 86, 111,
++	210, 138, 139, 226, 46, 213, 139, 191, 217, 228, 127, 87, 229, 161, 116, 188, 244, 139, 231, 117, 100, 103, 160, 23,
++	91, 175, 136, 249, 141, 74, 86, 142, 85, 58, 119, 151, 239, 235, 161, 15, 3, 10, 164, 168, 210, 86, 80, 116,
++	199, 83, 70, 53, 12, 49, 187, 139, 214, 66, 140, 100, 94, 247, 222, 251, 214, 63, 111, 170, 15, 2, 170, 243,
++	110, 51, 228, 152, 171, 117, 16, 97, 207, 130, 52, 93, 4, 184, 26, 234, 17, 254, 127, 195, 180, 213, 225, 190,
++	45, 211, 245, 181, 184, 152, 248, 192, 201, 113, 126, 210, 175, 39, 212, 93, 84, 191, 250, 14, 24, 14, 182, 67,
++	213, 180, 53, 212, 130, 220, 115, 108, 24, 95, 245, 113, 98, 129, 183, 124, 93, 151, 215, 62, 45, 43, 75, 213,
++	61, 77, 171, 249, 126, 43, 63, 231, 103, 186, 89, 129, 109, 159, 196, 63, 247, 143, 91, 78, 150, 133, 125, 28,
++	81, 124, 10, 242, 59, 58, 60, 119, 203, 42, 75, 109, 243, 173, 93, 6, 20, 66, 194, 8, 92, 178, 199, 41,
++	184, 225, 126, 123, 64, 59, 250, 252, 153, 4, 114, 131, 47, 190, 55, 235, 227, 74, 48, 178, 22, 50, 234, 89,
++	112, 74, 179, 147, 125, 93, 25, 196, 91, 191, 232, 223, 166, 225, 36, 95, 152, 81, 14, 152, 128, 115, 61, 48,
++	171, 84, 252, 172, 80, 241, 107, 174, 168, 144, 131, 56, 90, 55, 104, 86, 45, 101, 200, 227, 1, 231, 35, 31,
++	227, 127, 147, 157, 6, 58, 158, 197, 55, 48, 14, 255, 202, 90, 11, 34, 15, 47, 9, 101, 144, 116, 121, 151,
++	41, 99, 76, 252, 68, 31, 183, 110, 211, 227, 16, 18, 144, 194, 74, 154, 45, 194, 45, 164, 181, 190, 129, 117,
++	9, 138, 251, 25, 141, 118, 105, 2, 208, 22, 4, 220, 81, 80, 155, 239, 68, 3, 141, 167, 145, 226, 21, 154,
++	209, 201, 84, 178, 193, 166, 186, 169, 14, 221, 27, 195, 24, 227, 247, 96, 161, 250, 69, 161, 74, 50, 185, 19,
++	200, 158, 223, 238, 163, 96, 48, 139, 112, 211, 212, 73, 251, 3, 44, 113, 26, 241, 43, 40, 141, 69, 244, 160,
++	17, 57, 187, 117, 190, 58, 248, 60, 39, 53, 158, 38, 137, 219, 83, 111, 107, 141, 62, 9, 59, 28, 93, 173,
++	91, 151, 174, 28, 152, 67, 126, 28, 50, 96, 238, 184, 187, 128, 110, 89, 143, 10, 120, 7, 213, 103, 205, 178,
++	70, 98, 157, 193, 38, 210, 168, 216, 134, 159, 131, 143, 169, 71, 134, 173, 175, 237, 215, 185, 237, 235, 181, 70,
++	131, 112, 59, 34, 145, 69, 210, 210, 246, 40, 91, 45, 163, 21, 237, 123, 176, 163, 168, 204, 77, 66, 153, 47,
++	11, 254, 39, 109, 137, 227, 8, 247, 117, 210, 24, 184, 186, 249, 88, 188, 38, 232, 106, 100, 127, 169, 136, 216,
++	113, 62, 193, 138, 145, 28, 184, 216, 207, 167, 185, 244, 135, 161, 109, 128, 158, 59, 111, 79, 87, 145, 67, 104,
++	49, 20, 57, 193, 106, 210, 153, 62, 178, 135, 111, 182, 128, 241, 83, 6, 202, 54, 134, 156, 200, 214, 130, 198,
++	15, 131, 147, 81, 64, 242, 66, 253, 252, 193, 45, 169, 79, 198, 9, 204, 193, 169, 10, 84, 233, 214, 200, 205,
++	58, 193, 125, 129, 23, 85, 74, 3, 98, 213, 31, 244, 251, 166, 50, 55, 64, 203, 30, 6, 221, 27, 25, 193,
++	123, 92, 3, 35, 175, 170, 190, 75, 24, 56, 181, 235, 203, 124, 161, 145, 2, 157, 101, 160, 87, 160, 211, 109,
++	56, 85, 44, 117, 206, 203, 22, 33, 94, 31, 168, 213, 235, 87, 139, 185, 197, 204, 171, 13, 67, 28, 213, 224,
++	222, 27, 152, 170, 188, 156, 22, 95, 184, 176, 139, 80, 122, 172, 92, 119, 84, 184, 2, 23, 31, 168, 83, 4,
++	170, 121, 220, 11, 83, 36, 96, 1, 172, 183, 20, 45, 249, 36, 238, 66, 78, 135, 52, 121, 188, 226, 91, 111,
++	124, 145, 26, 224, 54, 94, 46, 203, 3, 91, 45, 155, 135, 36, 21, 70, 6, 158, 6, 169, 87, 171, 163, 189,
++	32, 208, 190, 204, 247, 167, 115, 189, 240, 23, 120, 121, 161, 219, 106, 189, 127, 154, 36, 85, 100, 27, 41, 32,
++	200, 144, 15, 51, 88, 5, 43, 119, 245, 93, 137, 204, 178, 221, 175, 41, 242, 6, 39, 74, 220, 122, 102, 125,
++	4, 187, 102, 108, 135, 17, 49, 254, 62, 52, 9, 114, 184, 37, 127, 48, 222, 59, 12, 141, 163, 113, 97, 159,
++	105, 145, 235, 79, 155, 71, 23, 140, 162, 173, 200, 154, 101, 53, 29, 24, 11, 147, 32, 164, 39, 5, 218, 204,
++	74, 191, 191, 239, 210, 57, 109, 185, 89, 216, 27, 29, 251, 116, 161, 172, 6, 156, 23, 15, 105, 145, 185, 184,
++	75, 126, 138, 146, 86, 148, 232, 98, 36, 222, 156, 93, 254, 174, 242, 40, 38, 199, 250, 106, 107, 50, 182, 114,
++	235, 30, 8, 33, 24, 24, 68, 109, 181, 66, 47, 202, 85, 254, 119, 166, 116, 106, 139, 96, 66, 219, 89, 191,
++	6, 75, 148, 157, 92, 141, 135, 189, 35, 93, 6, 129, 108, 18, 133, 197, 62, 204, 228, 79, 226, 102, 160, 215,
++	89, 203, 27, 52, 213, 120, 30, 69, 129, 100, 255, 88, 116, 126, 76, 81, 122, 106, 115, 70, 227, 169, 66, 0,
++	202, 235, 252, 2, 27, 151, 140, 41, 67, 32, 78, 79, 255, 248, 37, 84, 134, 175, 216, 112, 241, 170, 235, 233,
++	35, 17, 206, 59, 119, 81, 207, 15, 123, 48, 90, 30, 175, 100, 154, 70, 151, 43, 34, 26, 90, 13, 227, 28,
++	240, 156, 75, 228, 239, 171, 126, 209, 91, 50, 128, 124, 70, 22, 114, 153, 184, 246, 1, 185, 62, 43, 80, 118,
++	88, 58, 87, 41, 205, 17, 122, 133, 182, 38, 219, 182, 219, 53, 115, 118, 17, 66, 141, 128, 252, 55, 240, 99,
++	194, 148, 60, 222, 8, 218, 199, 171, 74, 144, 51, 155, 190, 83, 61, 29, 123, 141, 107, 250, 127, 109, 152, 28,
++	188, 132, 110, 89, 187, 177, 197, 103, 166, 73, 75, 172, 202, 213, 142, 104, 163, 228, 160, 20, 223, 156, 234, 74,
++	7, 206, 188, 146, 243, 205, 15, 81, 45, 96, 133, 32, 58, 91, 251, 111, 225, 106, 203, 243, 245, 128, 158, 122,
++	99, 30, 218, 0, 10, 132, 225, 193, 5, 251, 245, 170, 191, 197, 51, 27, 153, 147, 243, 216, 200, 66, 72, 44,
++	57, 91, 77, 153, 108, 173, 104, 231, 145, 82, 238, 146, 252, 1, 69, 124, 244, 184, 164, 171, 229, 117, 210, 33,
++	30, 15, 218, 137, 70, 81, 233, 213, 31, 168, 100, 53, 129, 185, 148, 176, 62, 81, 24, 9, 141, 105, 103, 22,
++	36, 156, 156, 250, 64, 149, 197, 220, 112, 59, 75, 92, 59, 236, 206, 28, 132, 93, 20, 220, 120, 147, 131, 201,
++	177, 50, 131, 83, 34, 23, 112, 86, 155, 10, 81, 188, 159, 187, 89, 1, 31, 49, 246, 14, 165, 176, 248, 39,
++	150, 31, 27, 32, 250, 127, 167, 79, 109, 66, 162, 215, 69, 96, 231, 235, 194, 0, 105, 203, 117, 15, 12, 136,
++	186, 244, 158, 177, 199, 43, 28, 145, 75, 254, 31, 1, 0, 67, 155, 116, 176, 10, 74, 92, 227, 14, 51, 228,
++	13, 129, 44, 66, 218, 162, 28, 132, 21, 82, 81, 190, 55, 235, 34, 10, 241, 247, 164, 82, 178, 119, 131, 10,
++	205, 42, 70, 105, 53, 229, 243, 137, 225, 22, 13, 231, 159, 166, 194, 147, 164, 172, 253, 128, 244, 157, 106, 231,
++	91, 221, 141, 246, 102, 178, 83, 160, 175, 24, 8, 22, 109, 116, 41, 190, 71, 114, 104, 47, 81, 142, 109, 196,
++	114, 179, 104, 131, 97, 152, 176, 227, 226, 144, 72, 102, 26, 100, 254, 67, 172, 134, 39, 207, 155, 38, 211, 148,
++	136, 49, 104, 73, 146, 242, 73, 13, 17, 224, 117, 162, 254, 250, 178, 19, 102, 194, 245, 251, 114, 164, 127, 97,
++	241, 190, 186, 128, 154, 174, 148, 20, 216, 76, 235, 251, 241, 12, 100, 147, 31, 98, 65, 234, 132, 107, 76, 72,
++	197, 102, 241, 193, 42, 221, 153, 16, 183, 250, 146, 240, 187, 41, 197, 243, 161, 170, 201, 253, 205, 225, 63, 34,
++	115, 195, 134, 57, 90, 82, 135, 209, 253, 155, 240, 51, 53, 248, 152, 44, 205, 134, 8, 185, 36, 10, 7, 149,
++	66, 16, 55, 235, 100, 133, 223, 90, 179, 27, 198, 9, 122, 15, 232, 145, 91, 240, 93, 48, 195, 11, 220, 80,
++	239, 222, 153, 100, 175, 94, 254, 226, 177, 56, 199, 219, 16, 224, 216, 129, 31, 6, 4, 232, 252, 103, 61, 54,
++	75, 211, 123, 200, 135, 243, 224, 255, 26, 52, 221, 181, 43, 106, 231, 27, 202, 122, 149, 209, 39, 91, 243, 100,
++	198, 195, 130, 24, 159, 250, 29, 105, 44, 108, 226, 13, 56, 101, 165, 168, 143, 170, 180, 60, 1, 20, 236, 169,
++	106, 78, 40, 58, 185, 42, 151, 56, 254, 119, 91, 145, 33, 234, 235, 16, 140, 204, 130, 47, 231, 139, 176, 248,
++	93, 128, 144, 63, 182, 87, 121, 75, 35, 199, 65, 111, 12, 56, 210, 251, 203, 124, 139, 209, 189, 230, 90, 151,
++	128, 18, 243, 94, 235, 62, 208, 206, 15, 137, 18, 161, 152, 209, 236, 47, 232, 14, 212, 138, 144, 112, 34, 191,
++	140, 147, 232, 51, 7, 12, 128, 236, 133, 215, 77, 191, 136, 235, 60, 52, 4, 93, 222, 51, 145, 73, 238, 3,
++	213, 105, 18, 130, 36, 134, 232, 22, 238, 76, 59, 20, 17, 88, 145, 182, 44, 222, 188, 104, 224, 20, 192, 20,
++	1, 101, 224, 41, 239, 188, 92, 6, 73, 119, 77, 85, 247, 81, 173, 2, 73, 111, 83, 160, 235, 177, 198, 53,
++	151, 127, 206, 78, 191, 234, 82, 182, 26, 166, 115, 202, 110, 154, 92, 59, 230, 135, 185, 36, 21, 220, 131, 227,
++	59, 191, 113, 239, 110, 178, 215, 242, 248, 84, 53, 181, 86, 248, 241, 212, 162, 174, 110, 208, 93, 218, 144, 18,
++	120, 77, 197, 77, 126, 247, 253, 4, 179, 255, 69, 153, 90, 180, 7, 105, 182, 32, 67, 178, 94, 70, 174, 89,
++	38, 195, 230, 239, 230, 87, 232, 171, 33, 150, 160, 17, 215, 70, 199, 242, 33, 64, 253, 51, 129, 67, 24, 11,
++	224, 53, 41, 152, 213, 111, 126, 116, 227, 62, 228, 129, 17, 108, 79, 131, 136, 206, 87, 149, 142, 207, 158, 41,
++	177, 42, 14, 59, 169, 60, 182, 215, 75, 90, 170, 126, 234, 195, 119, 39, 23, 193, 158, 13, 226, 44, 37, 247,
++	235, 116, 224, 60, 102, 63, 66, 0, 105, 108, 249, 169, 240, 146, 27, 96, 255, 61, 190, 125, 33, 49, 202, 178,
++	184, 112, 69, 24, 74, 223, 46, 103, 114, 131, 156, 179, 167, 49, 202, 194, 32, 44, 249, 86, 196, 133, 164, 194,
++	34, 93, 208, 165, 13, 136, 239, 102, 131, 37, 15, 216, 228, 126, 91, 24, 223, 235, 169, 184, 176, 245, 219, 95,
++	86, 40, 10, 230, 169, 220, 15, 167, 218, 252, 130, 16, 249, 231, 208, 101, 112, 70, 80, 59, 114, 185, 255, 143,
++	23, 234, 121, 195, 64, 120, 30, 207, 9, 202, 227, 234, 53, 43, 124, 201, 61, 250, 4, 19, 16, 15, 113, 139,
++	61, 209, 186, 180, 9, 134, 114, 174, 125, 166, 207, 202, 96, 20, 23, 144, 35, 157, 98, 161, 133, 152, 172, 196,
++	242, 186, 72, 237, 238, 170, 223, 132, 131, 151, 91, 250, 114, 11, 198, 54, 84, 234, 23, 249, 139, 94, 75, 235,
++	99, 135, 82, 162, 132, 224, 101, 95, 58, 186, 130, 218, 168, 161, 219, 98, 67, 104, 221, 249, 5, 162, 234, 227,
++	129, 62, 246, 65, 31, 181, 99, 237, 119, 197, 228, 119, 138, 227, 148, 174, 223, 154, 231, 5, 59, 77, 134, 217,
++	18, 226, 238, 228, 240, 9, 11, 36, 32, 29, 163, 13, 97, 102, 232, 202, 78, 30, 111, 62, 119, 188, 96, 194,
++	43, 195, 177, 232, 93, 2, 98, 56, 187, 216, 220, 13, 250, 161, 49, 135, 82, 90, 255, 109, 137, 42, 215, 27,
++	254, 224, 141, 137, 129, 0, 140, 42, 154, 189, 54, 92, 225, 0, 0, 0, 1, 65, 154, 38, 35, 63, 220, 210,
++	101, 80, 151, 195, 6, 117, 10, 3, 250, 203, 180, 31, 248, 183, 245, 151, 160, 227, 177, 103, 75, 44, 19, 200,
++	145, 93, 172, 140, 117, 66, 11, 229, 234, 232, 245, 77, 56, 236, 230, 127, 250, 82, 152, 26, 79, 86, 207, 140,
++	116, 39, 201, 114, 221, 16, 35, 235, 192, 171, 173, 153, 197, 212, 196, 239, 169, 253, 68, 194, 219, 134, 166, 92,
++	148, 56, 6, 163, 144, 104, 74, 2, 94, 172, 0, 102, 234, 56, 112, 193, 110, 97, 85, 119, 1, 36, 0, 244,
++	240, 131, 73, 226, 79, 188, 88, 139, 221, 113, 246, 110, 40, 65, 6, 34, 200, 221, 137, 89, 101, 101, 76, 170,
++	237, 247, 243, 248, 103, 67, 105, 146, 40, 255, 83, 133, 7, 225, 154, 71, 120, 151, 150, 195, 124, 8, 32, 145,
++	221, 249, 51, 104, 218, 102, 114, 174, 67, 90, 36, 40, 148, 83, 132, 151, 210, 45, 54, 154, 243, 233, 103, 220,
++	222, 174, 34, 185, 165, 245, 214, 198, 72, 23, 187, 255, 247, 239, 32, 54, 178, 121, 255, 200, 87, 133, 126, 134,
++	39, 159, 77, 12, 137, 57, 129, 104, 137, 101, 116, 109, 206, 198, 31, 165, 19, 41, 207, 172, 94, 134, 170, 67,
++	152, 102, 187, 253, 121, 123, 120, 31, 101, 54, 201, 98, 36, 121, 202, 199, 149, 12, 41, 96, 168, 19, 253, 116,
++	48, 191, 100, 255, 21, 128, 220, 34, 121, 153, 47, 71, 70, 39, 98, 123, 121, 182, 45, 27, 160, 27, 162, 60,
++	50, 43, 49, 141, 37, 213, 73, 237, 140, 38, 127, 147, 255, 18, 1, 203, 240, 93, 98, 162, 166, 151, 216, 250,
++	36, 143, 214, 66, 95, 101, 67, 246, 159, 203, 45, 246, 255, 184, 90, 175, 122, 196, 20, 137, 64, 15, 208, 188,
++	196, 185, 238, 112, 153, 167, 171, 147, 158, 194, 64, 11, 159, 76, 207, 143, 190, 74, 85, 67, 160, 253, 161, 102,
++	198, 152, 7, 250, 251, 146, 153, 213, 237, 180, 169, 200, 108, 63, 150, 12, 108, 168, 227, 104, 186, 18, 203, 176,
++	174, 230, 45, 3, 17, 101, 206, 103, 17, 173, 34, 246, 56, 149, 238, 170, 32, 139, 52, 117, 19, 10, 250, 140,
++	179, 249, 46, 19, 6, 120, 15, 163, 225, 230, 88, 28, 213, 18, 224, 226, 58, 242, 115, 189, 184, 227, 188, 113,
++	218, 23, 156, 42, 34, 29, 144, 65, 254, 175, 193, 30, 124, 124, 88, 169, 85, 173, 208, 214, 126, 59, 100, 180,
++	156, 225, 153, 139, 47, 123, 245, 157, 179, 110, 208, 29, 45, 54, 253, 145, 207, 89, 10, 80, 78, 133, 250, 238,
++	204, 145, 129, 184, 175, 129, 207, 64, 191, 148, 187, 54, 194, 29, 82, 65, 252, 3, 100, 31, 228, 221, 50, 57,
++	110, 217, 73, 62, 227, 215, 106, 171, 208, 204, 225, 128, 226, 107, 130, 95, 183, 245, 233, 229, 232, 9, 46, 51,
++	52, 116, 127, 213, 16, 141, 189, 174, 255, 82, 45, 107, 145, 200, 24, 222, 201, 248, 251, 226, 5, 37, 176, 189,
++	193, 110, 192, 44, 93, 115, 9, 203, 252, 114, 170, 179, 109, 22, 17, 189, 124, 71, 99, 154, 177, 203, 223, 45,
++	169, 218, 148, 193, 118, 3, 242, 141, 71, 218, 98, 134, 138, 91, 246, 189, 147, 186, 157, 61, 8, 234, 105, 217,
++	116, 12, 134, 75, 184, 140, 189, 69, 46, 33, 129, 40, 62, 119, 70, 109, 96, 81, 119, 175, 243, 28, 173, 9,
++	63, 52, 1, 173, 73, 189, 148, 90, 136, 33, 196, 239, 232, 95, 61, 174, 144, 110, 70, 225, 51, 151, 198, 254,
++	47, 153, 86, 16, 57, 32, 15, 37, 12, 152, 88, 84, 173, 177, 85, 101, 123, 246, 127, 79, 224, 62, 102, 88,
++	38, 81, 65, 148, 19, 68, 46, 66, 192, 114, 107, 69, 46, 139, 25, 253, 199, 87, 223, 193, 21, 201, 238, 37,
++	75, 60, 75, 74, 72, 203, 18, 200, 152, 212, 138, 98, 186, 66, 237, 211, 189, 90, 248, 83, 232, 9, 46, 192,
++	163, 202, 19, 52, 126, 253, 33, 97, 122, 50, 153, 74, 118, 219, 3, 207, 142, 244, 11, 208, 147, 246, 122, 246,
++	146, 227, 128, 47, 70, 94, 226, 240, 77, 46, 188, 48, 41, 62, 58, 225, 242, 124, 194, 132, 158, 159, 143, 106,
++	98, 153, 65, 207, 57, 146, 237, 167, 59, 59, 80, 143, 238, 133, 145, 248, 1, 168, 59, 92, 89, 174, 191, 164,
++	27, 145, 43, 1, 247, 38, 251, 48, 138, 48, 211, 103, 186, 42, 220, 119, 35, 106, 88, 2, 126, 166, 71, 151,
++	132, 158, 55, 249, 66, 114, 96, 187, 231, 92, 20, 188, 177, 93, 19, 33, 75, 149, 64, 2, 254, 190, 106, 3,
++	108, 7, 89, 42, 24, 92, 39, 253, 169, 188, 154, 141, 229, 162, 207, 134, 115, 193, 174, 62, 232, 54, 95, 44,
++	129, 251, 146, 17, 78, 10, 166, 205, 235, 102, 246, 128, 252, 133, 166, 63, 29, 117, 237, 56, 147, 113, 21, 182,
++	175, 38, 220, 4, 186, 7, 36, 182, 146, 70, 189, 226, 191, 99, 120, 222, 166, 121, 253, 212, 138, 163, 11, 137,
++	7, 221, 96, 62, 117, 39, 138, 116, 131, 22, 82, 197, 148, 29, 95, 83, 223, 254, 112, 66, 215, 38, 101, 120,
++	41, 132, 157, 113, 106, 107, 11, 72, 201, 74, 233, 159, 93, 186, 20, 182, 14, 85, 116, 94, 111, 232, 86, 142,
++	189, 15, 89, 200, 243, 242, 98, 124, 35, 127, 123, 27, 243, 128, 172, 232, 39, 91, 60, 26, 75, 99, 7, 48,
++	240, 191, 105, 6, 45, 125, 92, 101, 169, 212, 163, 15, 145, 229, 158, 99, 79, 37, 164, 55, 148, 234, 0, 160,
++	0, 0, 0, 1, 65, 154, 70, 35, 191, 219, 207, 17, 238, 143, 46, 118, 74, 243, 248, 91, 89, 86, 101, 180,
++	9, 243, 58, 150, 151, 245, 5, 121, 223, 40, 112, 148, 6, 56, 7, 34, 4, 137, 176, 4, 165, 84, 240, 75,
++	42, 126, 25, 172, 56, 10, 127, 35, 223, 51, 147, 166, 198, 71, 78, 175, 118, 69, 25, 85, 192, 61, 153, 234,
++	78, 148, 116, 109, 61, 51, 237, 202, 219, 70, 133, 66, 220, 161, 228, 162, 138, 235, 144, 129, 106, 123, 120, 197,
++	47, 171, 117, 231, 180, 196, 147, 182, 203, 200, 68, 63, 167, 63, 220, 242, 249, 92, 193, 186, 80, 239, 114, 51,
++	26, 130, 230, 150, 142, 186, 138, 29, 27, 118, 167, 113, 113, 207, 213, 2, 101, 44, 252, 204, 55, 14, 111, 6,
++	209, 35, 106, 156, 55, 75, 99, 40, 91, 111, 202, 75, 218, 145, 133, 29, 74, 73, 135, 32, 205, 98, 51, 186,
++	4, 159, 193, 156, 147, 50, 239, 72, 99, 14, 76, 242, 155, 218, 172, 106, 76, 10, 157, 176, 134, 135, 48, 19,
++	119, 69, 133, 203, 2, 140, 196, 142, 14, 120, 174, 8, 247, 188, 23, 152, 65, 178, 233, 208, 78, 52, 191, 137,
++	216, 190, 44, 24, 204, 46, 164, 7, 255, 103, 143, 162, 148, 215, 103, 179, 105, 112, 225, 209, 236, 33, 124, 239,
++	192, 114, 239, 248, 38, 53, 165, 231, 41, 182, 67, 132, 146, 21, 164, 138, 152, 34, 72, 210, 22, 193, 128, 130,
++	114, 169, 161, 229, 39, 226, 76, 123, 20, 230, 242, 164, 33, 68, 211, 75, 106, 65, 162, 138, 61, 39, 41, 201,
++	132, 132, 18, 91, 238, 199, 14, 233, 128, 116, 59, 208, 3, 146, 25, 108, 171, 80, 7, 10, 230, 31, 42, 121,
++	34, 214, 225, 229, 210, 162, 31, 175, 134, 49, 216, 206, 169, 67, 211, 156, 50, 5, 4, 81, 61, 50, 86, 227,
++	216, 162, 214, 52, 253, 156, 0, 254, 108, 117, 205, 206, 71, 101, 255, 187, 142, 119, 114, 40, 37, 27, 30, 68,
++	171, 32, 119, 211, 61, 49, 212, 12, 224, 146, 3, 83, 227, 236, 74, 18, 150, 66, 188, 6, 238, 192, 111, 135,
++	47, 15, 112, 80, 175, 86, 194, 116, 160, 30, 239, 187, 50, 121, 82, 11, 232, 255, 223, 113, 165, 211, 109, 79,
++	197, 249, 11, 27, 27, 185, 58, 76, 209, 232, 49, 2, 178, 194, 247, 146, 192, 126, 186, 169, 124, 75, 126, 77,
++	37, 237, 186, 36, 252, 224, 124, 12, 31, 119, 117, 122, 54, 124, 7, 128, 87, 149, 50, 79, 107, 255, 122, 217,
++	145, 221, 98, 47, 85, 46, 202, 90, 68, 128, 213, 15, 93, 10, 251, 177, 249, 66, 47, 252, 137, 247, 197, 233,
++	57, 82, 46, 170, 5, 59, 114, 172, 225, 154, 96, 97, 240, 230, 142, 113, 197, 199, 97, 69, 24, 32, 211, 14,
++	197, 49, 104, 81, 118, 170, 208, 109, 208, 137, 53, 177, 143, 104, 117, 10, 205, 4, 50, 81, 226, 40, 236, 232,
++	122, 144, 185, 143, 57, 117, 128, 252, 63, 232, 4, 19, 107, 160, 243, 229, 80, 200, 123, 215, 143, 51, 128, 77,
++	45, 104, 242, 158, 147, 135, 251, 185, 86, 146, 132, 208, 46, 106, 141, 206, 218, 53, 183, 103, 184, 43, 1, 20,
++	176, 140, 229, 72, 226, 253, 166, 68, 207, 3, 101, 66, 101, 169, 136, 38, 45, 73, 254, 228, 89, 210, 181, 138,
++	61, 146, 110, 195, 143, 30, 5, 208, 236, 213, 192, 144, 99, 209, 72, 40, 39, 45, 110, 125, 80, 133, 127, 17,
++	87, 166, 7, 171, 236, 226, 79, 127, 161, 77, 171, 36, 103, 157, 129, 138, 212, 140, 14, 248, 229, 92, 117, 64,
++	52, 138, 115, 143, 60, 225, 64, 122, 218, 103, 100, 225, 79, 200, 110, 105, 215, 21, 115, 194, 227, 165, 121, 56,
++	94, 161, 26, 147, 178, 143, 110, 33, 230, 169, 51, 25, 19, 226, 134, 196, 28, 61, 190, 119, 99, 254, 255, 250,
++	30, 6, 176, 119, 10, 47, 89, 78, 222, 26, 113, 174, 70, 155, 248, 100, 148, 190, 18, 131, 153, 95, 202, 252,
++	22, 198, 173, 115, 155, 194, 48, 54, 232, 42, 151, 39, 5, 91, 171, 254, 223, 45, 77, 34, 62, 212, 153, 149,
++	22, 54, 255, 73, 238, 37, 118, 190, 100, 44, 63, 45, 105, 208, 199, 218, 155, 146, 18, 173, 75, 59, 112, 254,
++	36, 27, 89, 221, 211, 87, 85, 150, 159, 105, 250, 55, 63, 192, 194, 16, 193, 126, 175, 10, 90, 158, 245, 65,
++	5, 228, 144, 15, 19, 88, 223, 1, 166, 137, 71, 186, 202, 251, 92, 133, 138, 140, 155, 228, 2, 161, 94, 122,
++	57, 99, 163, 251, 44, 138, 162, 16, 224, 135, 125, 46, 242, 206, 255, 21, 195, 207, 164, 211, 140, 201, 26, 199,
++	92, 210, 240, 185, 54, 98, 107, 207, 122, 201, 24, 145, 186, 111, 255, 146, 174, 157, 59, 97, 51, 223, 36, 46,
++	252, 56, 23, 100, 47, 157, 243, 255, 80, 36, 242, 61, 53, 53, 210, 0, 31, 39, 214, 193, 4, 4, 7, 192,
++	247, 108, 225, 222, 250, 91, 144, 3, 37, 167, 82, 199, 98, 8, 58, 189, 105, 32, 145, 201, 85, 126, 89, 22,
++	71, 68, 250, 187, 68, 170, 44, 203, 5, 181, 148, 130, 49, 40, 139, 241, 137, 0, 0, 0, 1, 65, 154, 102,
++	33, 47, 140, 123, 97, 176, 63, 40, 99, 72, 7, 248, 58, 39, 47, 57, 158, 105, 213, 10, 78, 0, 68, 159,
++	37, 29, 113, 153, 112, 59, 203, 53, 103, 119, 50, 230, 181, 0, 185, 98, 81, 154, 50, 144, 161, 162, 243, 38,
++	78, 216, 33, 238, 10, 124, 108, 192, 79, 32, 148, 165, 6, 237, 119, 22, 154, 221, 160, 146, 188, 34, 21, 168,
++	240, 143, 207, 210, 109, 112, 229, 26, 206, 156, 67, 149, 33, 215, 133, 189, 210, 78, 79, 253, 217, 33, 28, 210,
++	213, 20, 186, 40, 232, 231, 174, 183, 121, 143, 237, 220, 230, 16, 200, 115, 144, 1, 103, 158, 90, 80, 191, 87,
++	209, 144, 69, 201, 34, 254, 230, 94, 93, 109, 88, 66, 169, 193, 164, 12, 48, 6, 103, 201, 109, 144, 101, 148,
++	128, 181, 29, 1, 255, 226, 129, 196, 189, 154, 73, 95, 202, 184, 45, 42, 255, 131, 239, 243, 157, 133, 147, 210,
++	38, 223, 117, 69, 224, 146, 77, 147, 225, 212, 110, 203, 203, 167, 30, 217, 248, 117, 191, 212, 227, 141, 103, 235,
++	18, 37, 226, 162, 236, 74, 109, 115, 162, 185, 185, 124, 243, 245, 228, 198, 83, 10, 243, 193, 160, 55, 166, 166,
++	45, 165, 38, 112, 112, 189, 64, 137, 93, 196, 207, 36, 140, 211, 95, 17, 164, 255, 92, 254, 98, 71, 36, 102,
++	169, 109, 119, 37, 218, 111, 9, 46, 81, 112, 125, 176, 7, 182, 254, 188, 237, 58, 99, 191, 62, 104, 96, 1,
++	161, 233, 99, 23, 238, 2, 200, 29, 95, 108, 218, 43, 41, 194, 124, 149, 203, 116, 32, 6, 75, 40, 99, 51,
++	19, 229, 86, 8, 37, 54, 253, 161, 109, 39, 114, 80, 90, 184, 80, 195, 29, 231, 89, 199, 237, 255, 71, 253,
++	214, 190, 0, 23, 18, 213, 21, 26, 245, 159, 21, 32, 34, 167, 222, 209, 253, 138, 146, 130, 92, 191, 111, 185,
++	168, 131, 183, 95, 73, 96, 152, 123, 227, 179, 116, 64, 180, 48, 102, 223, 102, 214, 69, 251, 129, 92, 241, 163,
++	129, 14, 91, 152, 111, 150, 144, 143, 234, 201, 236, 89, 129, 227, 177, 138, 235, 38, 105, 192, 140, 50, 254, 87,
++	231, 54, 221, 204, 144, 204, 65, 18, 67, 228, 88, 24, 182, 233, 183, 92, 99, 243, 22, 7, 216, 59, 239, 178,
++	143, 195, 10, 37, 66, 156, 160, 7, 61, 207, 192, 132, 200, 197, 143, 255, 159, 204, 63, 63, 248, 60, 195, 148,
++	133, 101, 102, 115, 197, 12, 81, 78, 166, 199, 55, 241, 216, 208, 24, 3, 153, 8, 62, 9, 47, 81, 109, 26,
++	137, 19, 135, 78, 185, 190, 188, 254, 83, 57, 114, 110, 246, 174, 85, 192, 21, 54, 151, 251, 5, 30, 97, 90,
++	122, 101, 32, 157, 155, 185, 117, 170, 67, 172, 209, 168, 251, 176, 244, 239, 172, 89, 60, 239, 85, 158, 216, 128,
++	188, 21, 113, 25, 254, 81, 246, 25, 25, 136, 59, 222, 124, 62, 19, 108, 76, 15, 79, 142, 26, 100, 40, 147,
++	8, 145, 219, 112, 92, 157, 157, 110, 55, 143, 236, 152, 193, 55, 111, 90, 106, 200, 236, 241, 156, 184, 87, 65,
++	131, 104, 111, 236, 88, 217, 41, 82, 53, 126, 91, 150, 212, 0, 216, 37, 79, 154, 233, 51, 150, 171, 128, 95,
++	49, 160, 203, 110, 149, 208, 222, 80, 149, 187, 114, 71, 34, 255, 0, 190, 104, 28, 14, 34, 21, 194, 142, 124,
++	225, 153, 58, 246, 238, 252, 243, 188, 58, 77, 71, 166, 5, 92, 52, 134, 62, 10, 24, 36, 130, 137, 129, 119,
++	130, 54, 141, 112, 25, 142, 190, 253, 171, 159, 115, 92, 88, 49, 23, 193, 210, 87, 155, 201, 194, 172, 226, 0,
++	238, 61, 170, 19, 92, 19, 131, 51, 96, 72, 133, 27, 139, 0, 211, 51, 45, 96, 64, 94, 234, 219, 5, 149,
++	184, 226, 150, 239, 179, 132, 65, 32, 27, 107, 197, 78, 50, 34, 49, 37, 93, 141, 49, 162, 129, 122, 100, 176,
++	191, 126, 201, 149, 183, 209, 60, 63, 240, 66, 128, 136, 8, 111, 219, 221, 58, 123, 160, 63, 76, 175, 173, 33,
++	131, 222, 85, 68, 187, 1, 203, 8, 226, 210, 157, 62, 187, 211, 211, 165, 131, 145, 142, 59, 248, 232, 8, 59,
++	39, 189, 43, 45, 203, 1, 23, 24, 160, 245, 105, 235, 249, 158, 79, 57, 246, 102, 170, 77, 137, 110, 19, 100,
++	63, 27, 229, 213, 220, 9, 60, 240, 203, 8, 78, 174, 233, 59, 112, 193, 128, 211, 68, 192, 82, 120, 192, 237,
++	29, 97, 229, 105, 28, 130, 143, 23, 123, 112, 99, 54, 72, 28, 128, 69, 98, 252, 102, 157, 118, 1, 170, 38,
++	226, 20, 187, 180, 233, 253, 133, 64, 113, 3, 186, 148, 122, 52, 174, 152, 214, 214, 175, 18, 16, 3, 45, 192,
++	45, 23, 115, 59, 187, 103, 113, 42, 37, 232, 246, 116, 128, 84, 124, 200, 95, 33, 72, 149, 165, 45, 229, 115,
++	36, 227, 83, 88, 64, 87, 216, 67, 24, 47, 152, 87, 9, 237, 167, 54, 102, 70, 2, 147, 111, 148, 68, 72,
++	57, 244, 161, 117, 249, 236, 219, 2, 97, 173, 84, 169, 63, 17, 22, 30, 154, 69, 252, 208, 10, 154, 198, 180,
++	176, 12, 42, 46, 206, 51, 202, 107, 156, 91, 1, 179, 235, 220, 168, 2, 254, 232, 90, 207, 204, 121, 197, 188,
++	221, 19, 187, 90, 14, 55, 210, 228, 191, 50, 19, 7, 170, 131, 96, 210, 79, 50, 73, 149, 61, 96,
++};

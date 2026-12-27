@@ -1,10 +1,10 @@
 What iOS needs from the kernel: the boot image's files put in place, code signing, tweaks, helper programs, crash reports, a root volume that grows.
 
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index 291a546..8577971 100644
+index 291a546..964d817 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -164,14 +164,44 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+@@ -164,14 +164,51 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
   */
  static char sweet_null_names[128];
  static int sweet_null_parsed;
@@ -12,9 +12,12 @@ index 291a546..8577971 100644
 +static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines, sweet_webgpu_lines, sweet_webcontent_lines;
 +uint32_t poplar_video_seen;
 +static uint32_t sweet_null_max = 600;
-+static uint32_t sweet_kept_lines;
++static uint32_t sweet_kept_lines, sweet_why_lines;
 +
-+/* Stage 10C.27: lines that have a count of their own, so that what was said before cannot use it up. */
++/*
++ * Stage 10C.27: lines that have a count of their own, so that what was said before cannot use it up.
++ * Stage 10C.48: and what a program says of itself ("poplar-why:") has one apart from the pictures'.
++ */
 +static bool
 +sweet_null_kept(struct uio *uio)
 +{
@@ -24,13 +27,17 @@ index 291a546..8577971 100644
 +	user_size_t length = uio_curriovlen(uio);
 +
 +	if (!uio_isuserspace(uio) || length < sizeof(start) ||
-+	    __atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u ||
++	    (__atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u &&
++	    __atomic_load_n(&sweet_why_lines, __ATOMIC_RELAXED) >= 800u) ||
 +	    copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
 +		return false;
 +	}
 +	for (unsigned i = 0; i < sizeof(begins) / sizeof(begins[0]); i++) {
 +		if (strncmp(start, begins[i], strlen(begins[i])) == 0) {
-+			return __atomic_fetch_add(&sweet_kept_lines, 1u, __ATOMIC_RELAXED) < 2400u;
++			bool why = strncmp(start, "poplar-gl:", 10) != 0;
++
++			return __atomic_fetch_add(why ? &sweet_why_lines : &sweet_kept_lines, 1u, __ATOMIC_RELAXED) <
++			       (why ? 800u : 2400u);
 +		}
 +	}
 +	return false;
@@ -50,7 +57,7 @@ index 291a546..8577971 100644
  		sweet_null_parsed = 1;
  	}
  	proc_selfname(name, (int)len);
-@@ -180,7 +210,19 @@ sweet_null_tee(char *name, size_t len)
+@@ -180,7 +217,19 @@ sweet_null_tee(char *name, size_t len)
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
  		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
@@ -71,7 +78,7 @@ index 291a546..8577971 100644
  		}
  		if (!end) {
  			break;
-@@ -257,7 +299,11 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -257,7 +306,11 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  			{
  				char name[32];
@@ -2532,10 +2539,63 @@ index 163fce1..08d79ab 100644
  		sweet_iolog_parsed = 1;
  	}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index a20a764..da64e52 100644
+index a20a764..ce67961 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -876,13 +876,17 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+@@ -824,6 +824,52 @@ exception_triage(
+ #include <vm/vm_shared_region.h>
+ #include <arm/thread.h>
+ 
++/*
++ * Stage 10C.48: libobjc keeps the methods it has found in a cache, and writes an entry (method ^ class, name) with one
++ * stp and reads it with one ldp, without a lock: Apple's processors do such 16 bytes at once. ARMv8.0 does not promise
++ * it. A reader that gets the new name with the method not yet there (0) jumps to 0 ^ class, the class itself, which is
++ * data. Such a jump is known by its registers (x17 the target, x16 the class) and by libobjc's own code; the thread goes
++ * on where objc_msgSend goes with a name that is not in the cache (it takes the class from x15, and the arguments and the
++ * return address are as they were), which looks the method up with the lock held. The places are this iOS's, 16.7.16's;
++ * with other code there the program ends as before.
++ */
++#define SWEET_OBJC_JUMP         0x0ba438ull     /* in the shared cache: eor x17, x17, x16; br x17 */
++#define SWEET_OBJC_UNCACHED     0x0ba7c0ull     /* __objc_msgSend_uncached */
++
++bool sweet_objc_torn(arm_saved_state_t *state, uint64_t address);
++bool
++sweet_objc_torn(arm_saved_state_t *state, uint64_t address)
++{
++	static const uint32_t jump[2] = { 0xca100231u, 0xd61f0220u }, uncached[2] = { 0xa9bf7bfdu, 0x910003fdu };
++	static uint32_t count;
++	uint32_t code[2];
++	uint64_t base = 0;
++
++	if (!is_saved_state64(state) || address == 0 || get_saved_state_pc(state) != address ||
++	    get_saved_state_reg(state, 17) != address || get_saved_state_reg(state, 16) != address || (address & 7) != 0) {
++		return false;
++	}
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	if (sr != NULL) {
++		base = sr->sr_base_address + sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	if (base == 0 ||
++	    copyin((user_addr_t)(base + SWEET_OBJC_JUMP), code, sizeof(code)) != 0 || memcmp(code, jump, sizeof(code)) != 0 ||
++	    copyin((user_addr_t)(base + SWEET_OBJC_UNCACHED), code, sizeof(code)) != 0 ||
++	    memcmp(code, uncached, sizeof(code)) != 0) {
++		return false;
++	}
++	set_saved_state_pc(state, base + SWEET_OBJC_UNCACHED);
++	uint32_t n = os_atomic_inc(&count, relaxed);
++	if (n <= 40u || n % 64u == 0u) {
++		printf("SWEET OBJC: [10C.48] %s: a method was read from the cache half written, class 0x%llx, lr 0x%llx: looked up "
++		    "again (%u since boot)\n", proc_name_address(get_bsdtask_info(current_task())), address,
++		    get_saved_state_lr(state), n);
++	}
++	return true;
++}
++
+ /*
+  * SWEET crash report on the console. The phone has no way to get crash
+  * logs off the device, and corpses stop after a few crashes, so print what
+@@ -876,13 +922,17 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
  	if (sig == 11 || sig == 10) {
  		/* Which mapping the faulting address is in, or which two it falls between. */
  		uint64_t far = (uint64_t)saved_state64(ss)->far;
@@ -2554,7 +2614,7 @@ index a20a764..da64e52 100644
  			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
  			    entry->max_protection, (int)VME_ALIAS(entry));
  			if (inside) {
-@@ -1001,7 +1005,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1001,7 +1051,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
  {
  	vm_map_t map = get_task_map(task);
  	uint64_t slide = 0;
@@ -2563,7 +2623,7 @@ index a20a764..da64e52 100644
  	thread_t thread;
  	vm_shared_region_t sr = vm_shared_region_get(task);
  
-@@ -1018,6 +1022,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1018,6 +1068,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
  		int n;
  		uint64_t fp;
  

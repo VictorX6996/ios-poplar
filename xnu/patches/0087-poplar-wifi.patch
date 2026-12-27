@@ -11736,7 +11736,7 @@ index 7a7cf4d..2939344 100644
  ifneq ($(filter T6000 T8101 VMAPPLE T6000 T8101 VMAPPLE,$(CURRENT_MACHINE_CONFIG)),)
  	LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index a2a8c1b..03e8d9a 100644
+index a2a8c1b..23f7905 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -33,6 +33,9 @@
@@ -11749,7 +11749,29 @@ index a2a8c1b..03e8d9a 100644
  #include <arm/trap.h> /* for IS_ARM_GDB_TRAP() et al */
  #include <arm64/proc_reg.h>
  #include <arm64/machine_machdep.h>
-@@ -1960,7 +1963,9 @@ sleh_irq(arm_saved_state_t *state)
+@@ -172,6 +175,9 @@ static int is_alignment_fault(fault_status_t);
+ 
+ typedef void (*abort_handler_t)(arm_saved_state_t *, uint32_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
+ static void handle_user_abort(arm_saved_state_t *, uint32_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern bool sweet_objc_torn(arm_saved_state_t *state, uint64_t address);
++#endif
+ static void handle_kernel_abort(arm_saved_state_t *, uint32_t, vm_offset_t, fault_status_t, vm_prot_t, expected_fault_handler_t);
+ 
+ static void handle_pc_align(arm_saved_state_t *ss) __dead2;
+@@ -1486,6 +1492,11 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 		if (result == KERN_SUCCESS || result == KERN_ABORTED) {
+ 			return;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if ((fault_type & VM_PROT_EXECUTE) && result == KERN_PROTECTION_FAILURE && sweet_objc_torn(state, fault_addr)) {
++			return;
++		}
++#endif
+ 
+ 		/*
+ 		 * vm_fault() should never return KERN_FAILURE for page faults from user space.
+@@ -1960,7 +1971,9 @@ sleh_irq(arm_saved_state_t *state)
  		cpu_signal_handler();
  	} else {
  		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);

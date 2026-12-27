@@ -1213,7 +1213,7 @@ index fbcdfac..db953ac 100644
  /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
  mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 00568d3..aa0a351 100644
+index 00568d3..845a9dd 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -884,6 +884,24 @@ typedef struct {
@@ -1276,7 +1276,7 @@ index 00568d3..aa0a351 100644
  		} else if ((fault_type & VM_PROT_READ) && ((spte & ARM_PTE_AF) != ARM_PTE_AF)) {
  			tmplate = spte | ARM_PTE_AF;
  
-@@ -14299,3 +14322,91 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
+@@ -14299,3 +14322,98 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
  }
  
  #endif /* DEVELOPMENT || DEBUG */
@@ -1334,6 +1334,9 @@ index 00568d3..aa0a351 100644
 + * Stage 10C.29: a mark that stays said -1 for good of a picture that was drawn and then made read-only.
 + * Such a page is asked in another way: write access is taken from all its mappings, and as long as none
 + * has got it back (sweet_pmap_watched) nobody has written.
++ *
++ * Stage 10C.48: most pages are asked in vain, some hundreds a picture, and need no lock for that: a mark that is set just
++ * then stays, and is found the next time.
 + */
 +extern int sweet_pmap_written(ppnum_t page, bool take);
 +int
@@ -1344,6 +1347,10 @@ index 00568d3..aa0a351 100644
 +
 +	if (!pa_valid(pa)) {
 +		return -1;
++	}
++	if (!ppattr_pa_test_bits(pa, PP_ATTR_MODIFIED) ||
++	    (!take && sweet_pmap_watched != NULL && *(volatile uint8_t *)&sweet_pmap_watched[pa_index(pa)] != 0)) {
++		return 0;
 +	}
 +	pvh_lock(pa_index(pa));
 +	if (ppattr_pa_test_bits(pa, PP_ATTR_MODIFIED)) {

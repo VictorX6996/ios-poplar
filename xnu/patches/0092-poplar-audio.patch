@@ -1,11 +1,11 @@
-Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers.
+Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: the firmware of the decoder and encoder (Venus) is started and asked for its version.
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
-index 0000000..870444a
+index 0000000..3d30b61
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_adsp.c
-@@ -0,0 +1,3837 @@
+@@ -0,0 +1,3907 @@
 +/*
 + * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
 + *
@@ -69,6 +69,9 @@ index 0000000..870444a
 +/* bsd/dev/sweet_poplar_wifi_probe.c: files of the modem partition's /IMAGE directory */
 +extern bool poplar_modem_image_file(const char *name, uint32_t *cluster, uint32_t *size);
 +extern int poplar_modem_image_read(uint32_t cluster, uint32_t size, void *to);
++/* for bsd/dev/sweet_poplar_video.c */
++extern bool poplar_image_start(const char *name, uint32_t processor, uint32_t place, uint32_t room);
++extern bool poplar_image_stop(const char *name, uint32_t processor);
 +#endif
 +extern void sweet_poplar_adsp_init(void);
 +
@@ -188,12 +191,20 @@ index 0000000..870444a
 +}
 +#endif
 +
++#ifndef ADSP_TEST
++static LCK_GRP_DECLARE(trustzone_group, "poplar_trustzone");
++static LCK_MTX_DECLARE(trustzone_lock, &trustzone_group);
++#endif
++
 +/* Sony's scm_call2(): a call TrustZone broke off is taken up again, one it was too busy for is made again. */
 +static bool
-+trustzone(const char *what, uint32_t command, uint32_t arguments, uint64_t a, uint64_t b, uint64_t c)
++trustzone(const char *who, const char *what, uint32_t command, uint32_t arguments, uint64_t a, uint64_t b, uint64_t c)
 +{
 +	uint64_t r[8] = { 0 };
 +
++#ifndef ADSP_TEST
++	lck_mtx_lock(&trustzone_lock);
++#endif
 +	for (unsigned tries = 0; tries < 20; tries++) {
 +		uint64_t session = 0;
 +		r[0] = 0x42000200u | command;
@@ -210,7 +221,10 @@ index 0000000..870444a
 +		}
 +		sleep_ms(30);
 +	}
-+	printf("SWEET ADSP: TrustZone, %s: %d, answer %#llx\n", what, (int32_t)r[0], r[1]);
++#ifndef ADSP_TEST
++	lck_mtx_unlock(&trustzone_lock);
++#endif
++	printf("SWEET ADSP: TrustZone, %s, %s: %d, answer %#llx\n", who, what, (int32_t)r[0], r[1]);
 +	return r[0] == 0 && r[1] == 0;
 +}
 +
@@ -466,10 +480,19 @@ index 0000000..870444a
 +};
 +
 +#define MAX_SEGMENTS            32u
-+static uint8_t image_header[16384] __attribute__((aligned(4096)));
-+static uint32_t image_header_size, image_base, image_size;
-+static struct segment image_segment[MAX_SEGMENTS];
-+static uint32_t image_cluster[MAX_SEGMENTS], image_segments;
++#define MAX_HEADER              16384u
++
++/* A processor's program in the modem partition: NAME.mdt, its header, and NAME.bNN, its segments. */
++struct image {
++	uint8_t header[MAX_HEADER] __attribute__((aligned(4096)));
++	const char *name;
++	uint32_t processor;                     /* TrustZone's number for it */
++	uint32_t place, room;                   /* the memory it runs in */
++	uint32_t header_size, base, size, segments;
++	struct segment segment[MAX_SEGMENTS];
++	uint32_t cluster[MAX_SEGMENTS];
++};
++static struct image adsp_image = { .name = "adsp", .processor = PAS_ADSP, .place = ADSP_PA, .room = ADSP_SIZE };
 +
 +static bool
 +loaded(const struct segment *s)
@@ -478,119 +501,166 @@ index 0000000..870444a
 +}
 +
 +static bool
-+check_image(void)
++check_image(struct image *image)
 +{
 +	uint32_t cluster = 0, size = 0, low = ~0u, high = 0, files = 0;
 +	uint16_t entry_size, entries;
 +	uint32_t table;
++	char name[16];
 +
-+	if (!poplar_modem_image_file("adsp.mdt", &cluster, &size) || size < 52 || size > sizeof(image_header) ||
-+	    poplar_modem_image_read(cluster, size, image_header) != 0) {
-+		printf("SWEET ADSP: adsp.mdt cannot be read\n");
++	snprintf(name, sizeof(name), "%s.mdt", image->name);
++	if (!poplar_modem_image_file(name, &cluster, &size) || size < 52 || size > MAX_HEADER ||
++	    poplar_modem_image_read(cluster, size, image->header) != 0) {
++		printf("SWEET ADSP: %s cannot be read\n", name);
 +		return false;
 +	}
-+	image_header_size = size;
-+	memcpy(&table, image_header + 28, 4);
-+	memcpy(&entry_size, image_header + 42, 2);
-+	memcpy(&entries, image_header + 44, 2);
-+	if (memcmp(image_header, "\177ELF\1", 5) != 0 || entry_size != sizeof(struct segment) || entries == 0 ||
++	image->header_size = size;
++	memcpy(&table, image->header + 28, 4);
++	memcpy(&entry_size, image->header + 42, 2);
++	memcpy(&entries, image->header + 44, 2);
++	if (memcmp(image->header, "\177ELF\1", 5) != 0 || entry_size != sizeof(struct segment) || entries == 0 ||
 +	    entries > MAX_SEGMENTS || table > size || entries * sizeof(struct segment) > size - table) {
-+		printf("SWEET ADSP: adsp.mdt is not such a header\n");
++		printf("SWEET ADSP: %s is not such a header\n", name);
 +		return false;
 +	}
-+	memcpy(image_segment, image_header + table, entries * sizeof(struct segment));
-+	image_segments = entries;
++	memcpy(image->segment, image->header + table, entries * sizeof(struct segment));
++	image->segments = entries;
 +	for (uint32_t i = 0; i < entries; i++) {
-+		const struct segment *s = &image_segment[i];
++		const struct segment *s = &image->segment[i];
 +		if (!loaded(s)) {
 +			continue;
 +		}
 +		if (s->file_size > s->memory_size || s->paddr + s->memory_size < s->paddr || !(s->flags & 0x08000000u)) {
-+			printf("SWEET ADSP: segment %u makes no sense\n", i);
++			printf("SWEET ADSP: %s: segment %u makes no sense\n", image->name, i);
 +			return false;
 +		}
 +		low = MIN(low, s->paddr);
 +		high = MAX(high, s->paddr + s->memory_size);
 +		if (s->file_size != 0) {
-+			char name[16];
-+			snprintf(name, sizeof(name), "adsp.b%02u", i);
-+			if (!poplar_modem_image_file(name, &image_cluster[i], &size) || size != s->file_size) {
++			snprintf(name, sizeof(name), "%s.b%02u", image->name, i);
++			if (!poplar_modem_image_file(name, &image->cluster[i], &size) || size != s->file_size) {
 +				printf("SWEET ADSP: %s is missing or has another size\n", name);
 +				return false;
 +			}
 +			files += size;
 +		}
 +	}
-+	image_base = low;
-+	image_size = high > low ? (high - low + 0xfff) & ~0xfffu : 0;
-+	if (image_size == 0 || image_size > ADSP_SIZE) {
-+		printf("SWEET ADSP: the image does not fit (%#x bytes)\n", image_size);
++	image->base = low;
++	image->size = high > low ? (high - low + 0xfff) & ~0xfffu : 0;
++	if (image->size == 0 || image->size > image->room) {
++		printf("SWEET ADSP: the image %s does not fit (%#x bytes)\n", image->name, image->size);
 +		return false;
 +	}
-+	printf("SWEET ADSP: image whole: %u segments, %u bytes of files, %#x from %#x goes to %#x\n", entries, files, image_size,
-+	    low, ADSP_PA);
++	printf("SWEET ADSP: image %s whole: %u segments, %u bytes of files, %#x from %#x goes to %#x\n", image->name, entries, files,
++	    image->size, low, image->place);
 +	return true;
 +}
 +
 +static bool
-+copy_image(void)
++copy_image(const struct image *image)
 +{
-+	vm_offset_t to = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, MAP_COMBINED);
++	vm_offset_t to = ml_io_map_unmappable(image->place, image->room, MAP_COMBINED);
 +	bool good = to != 0;
 +
 +	if (!good) {
 +		return false;
 +	}
-+	for (uint32_t i = 0; i < ADSP_SIZE; i += 8) {
++	for (uint32_t i = 0; i < image->room; i += 8) {
 +		*(volatile uint64_t *)(to + i) = 0;
 +	}
-+	for (uint32_t i = 0; i < image_segments && good; i++) {
-+		const struct segment *s = &image_segment[i];
++	for (uint32_t i = 0; i < image->segments && good; i++) {
++		const struct segment *s = &image->segment[i];
 +		if (loaded(s) && s->file_size != 0) {
-+			int error = poplar_modem_image_read(image_cluster[i], s->file_size, (void *)(to + (s->paddr - image_base)));
++			int error = poplar_modem_image_read(image->cluster[i], s->file_size, (void *)(to + (s->paddr - image->base)));
 +			if (error != 0) {
-+				printf("SWEET ADSP: adsp.b%02u: error %d\n", i, error);
++				printf("SWEET ADSP: %s.b%02u: error %d\n", image->name, i, error);
 +				good = false;
 +			}
 +		}
 +	}
 +	__sync_synchronize();
-+	ml_io_unmap(to, ADSP_SIZE);             /* before TrustZone closes this memory to us */
++	ml_io_unmap(to, image->room);           /* before TrustZone closes this memory to us */
 +	return good;
 +}
 +
 +static void
++stop_image(const struct image *image)
++{
++	(void)trustzone(image->name, "shut it down", 6, 1, image->processor, 0, 0);
++}
++
++/* TrustZone takes the header and the memory, and the image is copied there: what is left is for it to be started. */
++static bool
++place_image(struct image *image)
++{
++	uint32_t header = header_to_memory(image->header, image->header_size);
++
++	if (header == 0) {
++		printf("SWEET ADSP: the header of %s has no 32-bit address\n", image->name);
++		return false;
++	}
++	if (!trustzone(image->name, "take the header", 1, 2 | 2u << 6, image->processor, header, 0)) {
++		return false;
++	}
++	if (!trustzone(image->name, "take its place", 2, 3, image->processor, image->place, image->size) || !copy_image(image)) {
++		stop_image(image);
++		return false;
++	}
++	return true;
++}
++
++static bool
++start_image(const struct image *image)
++{
++	if (trustzone(image->name, "check and start", 5, 1, image->processor, 0, 0)) {
++		return true;
++	}
++	stop_image(image);
++	return false;
++}
++
++#ifndef ADSP_TEST
++/* Another processor's image, started the same way: one caller at a time. */
++bool
++poplar_image_start(const char *name, uint32_t processor, uint32_t place, uint32_t room)
++{
++	static struct image other;
++
++	other.name = name;
++	other.processor = processor;
++	other.place = place;
++	other.room = room;
++	return check_image(&other) && place_image(&other) && start_image(&other);
++}
++
++bool
++poplar_image_stop(const char *name, uint32_t processor)
++{
++	return trustzone(name, "shut it down", 6, 1, processor, 0, 0);
++}
++#endif
++
++static void
 +shut_down(void)
 +{
-+	(void)trustzone("shut it down", 6, 1, PAS_ADSP, 0, 0);
++	stop_image(&adsp_image);
 +	adsp.started = false;
 +}
 +
 +static bool
 +start_dsp(void)
 +{
-+	uint32_t header = header_to_memory(image_header, image_header_size);
-+
-+	if (header == 0) {
-+		printf("SWEET ADSP: the header has no 32-bit address\n");
-+		return false;
-+	}
 +	announce("power votes, and TrustZone takes the image's header");
 +	if (!poplar_rpm_mss_proxy_votes()) {
 +		return false;
 +	}
-+	if (!trustzone("take the header", 1, 2 | 2u << 6, PAS_ADSP, header, 0)) {
-+		return false;
-+	}
-+	if (!trustzone("take its place", 2, 3, PAS_ADSP, ADSP_PA, image_size) || !copy_image()) {
-+		shut_down();
++	if (!place_image(&adsp_image)) {
 +		return false;
 +	}
 +	announce("TrustZone checks the image and starts the audio DSP");
 +	uint64_t began = now_ms();
-+	adsp.started = trustzone("check and start", 5, 1, PAS_ADSP, 0, 0);
++	adsp.started = start_image(&adsp_image);
 +	if (!adsp.started) {
-+		shut_down();
 +		return false;
 +	}
 +	while (now_ms() - began < 10000 && !(adsp.state & (DSP_READY | DSP_FATAL))) {
@@ -3777,7 +3847,7 @@ index 0000000..870444a
 +		printf("SWEET ADSP: it has run since the phone was reset: left alone\n");
 +		return false;
 +	}
-+	if (!check_image()) {
++	if (!check_image(&adsp_image)) {
 +		return false;
 +	}
 +	announce("our items in shared memory");
@@ -3843,3 +3913,607 @@ index 0000000..870444a
 +	}
 +}
 +#endif
+diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
+new file mode 100644
+index 0000000..3ce07a9
+--- /dev/null
++++ b/bsd/dev/sweet_poplar_video.c
+@@ -0,0 +1,598 @@
++/*
++ * The video chip (Venus, "video decoder and encoder"), step 1: its firmware is started, asked for its version, and shut
++ * down again. Nothing is decoded, nothing is written to storage; the log is all that comes of it.
++ *
++ * Only with the boot argument -vid. A thread waits vid_delay seconds (default 90), long after the audio DSP's start, then:
++ *   1  gives the chip power and clocks and reads its version
++ *   2  looks at how the multimedia SMMU treats what the chip asks of memory, and lets it pass where it would be refused
++ *   3  has TrustZone check and start the firmware out of the modem partition (as for the audio DSP)
++ *   4  gives it three queues in memory, says hello, asks for the version, and logs what it answers
++ *   5  halts its way to memory, has TrustZone shut it down, and takes clocks and power back
++ *
++ * Sources for registers and messages: the phone's device tree (qcom,vidc@cc00000, qcom,venus@cce0000), Linux's
++ * mmcc-msm8998.c, gdsc.c, and venus/hfi_venus.c with its headers.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/vm_types.h>
++#include <pexpert/pexpert.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern bool poplar_rpm_mss_proxy_votes(void);
++/* bsd/dev/sweet_poplar_adsp.c */
++extern bool poplar_image_start(const char *name, uint32_t processor, uint32_t place, uint32_t room);
++extern bool poplar_image_stop(const char *name, uint32_t processor);
++extern void sweet_poplar_video_init(void);
++
++#define MAP_DEVICE              7u              /* VM_WIMG_IO */
++#define MAP_COMBINED            6u              /* VM_WIMG_WCOMB */
++
++#define VIDEO_PA                0x0cc00000u
++#define VIDEO_SIZE              0x100000u
++#define VIDEO_IRQ_CLEAR         0xd201cu
++#define VIDEO_INIT              0xd2048u
++#define VIDEO_STATUS            0xd204cu        /* bit 0: up; bits 1 to 7: what is wrong */
++#define VIDEO_ARGUMENT1         0xd2050u
++#define VIDEO_ARGUMENT2         0xd2054u
++#define VIDEO_CRASH_PLACE       0xd205cu
++#define VIDEO_SHARED_PLACE      0xd2064u
++#define VIDEO_SHARED_SIZE       0xd2068u
++#define VIDEO_BELL              0xdf018u
++#define VIDEO_VERSION           0xe0000u
++#define VIDEO_IRQ_STATUS        0xe000cu
++#define VIDEO_IRQ_MASK          0xe0010u
++#define VIDEO_IRQ_DONE          0xe0014u
++#define VIDEO_HALT              0x80208u
++#define VIDEO_HALTED            0x8020cu
++
++#define CLOCKS_PA               0x0c8c0000u     /* the multimedia clock controller */
++#define CLOCKS_SIZE             0x10000u
++#define CORE_SOURCE             0x1000u
++#define MAXI_SOURCE             0xf020u
++#define VIDEO_POWER             0x1024u
++#define SMMU_AHB                0xe004u
++#define SMMU_POWER              0xe020u
++
++#define SMMU_PA                 0x0cd00000u
++#define SMMU_SIZE               0x40000u
++
++#define PAS_VIDEO               9u
++#define FIRMWARE_PA             0x93c00000u     /* pil_video_mem */
++#define FIRMWARE_SIZE           0x00500000u
++/* pil_slpi_mem, kept from iOS and used by nobody: the sensor DSP is never started. */
++#define SHARED_PA               0x94300000u
++#define SHARED_SIZE             0x00300000u
++
++#define QUEUE_BYTES             (1024u * 50u * 16u)
++#define QUEUE_WORDS             (QUEUE_BYTES / 4u)
++#define QUEUES_AT               192u            /* the table's header (6 words) and the queues' (14 words each) */
++#define CRASH_AT                0x25a000u       /* the first page behind the queues */
++#define CRASH_BYTES             4096u
++#define PACKET_WORDS            (12u * 1024u / 4u)
++enum { TO_VIDEO, FROM_VIDEO, FROM_VIDEO_LOG, QUEUES };
++enum { Q_STATUS, Q_PLACE, Q_TYPE, Q_SIZE, Q_PACKET, Q_DROPPED, Q_RX_MARK, Q_TX_MARK, Q_RX_ASKED, Q_TX_ASKED, Q_RX_IRQ, Q_TX_IRQ,
++	Q_READ, Q_WRITE, Q_WORDS };
++
++#define COMMAND_INIT            0x10001u
++#define COMMAND_SET             0x10005u
++#define COMMAND_GET             0x10006u
++#define ANSWER_INIT             0x20001u
++#define ANSWER_LOG              0x20004u
++#define ANSWER_PROPERTY         0x2000au
++#define PROPERTY_LOG            1u
++#define PROPERTY_VERSION        6u
++
++_Static_assert(QUEUES_AT == (6 + QUEUES * Q_WORDS) * 4, "the queues' headers");
++_Static_assert(QUEUES_AT + QUEUES * QUEUE_BYTES <= CRASH_AT && CRASH_AT + CRASH_BYTES <= SHARED_SIZE, "the shared memory");
++
++/* In the order they are switched on; the last of them carry data and keep their memories. */
++static const struct { uint16_t at; bool memories; const char *name; } video_clocks[] = {
++	{ 0x5024, false, "bus registers" }, { 0xf004, false, "bus to the chip's own memory" }, { 0x1028, true, "core" },
++	{ 0x1030, false, "registers" }, { 0x1034, true, "memory" }, { 0x1038, true, "own memory" },
++};
++#define VIDEO_CLOCKS            (sizeof(video_clocks) / sizeof(video_clocks[0]))
++#define KEEP_MEMORIES           (3u << 13)
++
++/* The device tree's venus_ns; what the firmware itself is read through is TrustZone's. */
++static const uint16_t video_streams[] = {
++	0x400, 0x401, 0x40a, 0x407, 0x40e, 0x40f, 0x408, 0x409, 0x40b, 0x40c, 0x40d, 0x410, 0x421, 0x428, 0x429, 0x42b, 0x42c, 0x42d,
++	0x411, 0x431,
++};
++#define VIDEO_STREAMS           (sizeof(video_streams) / sizeof(video_streams[0]))
++
++static struct {
++	vm_offset_t regs, clocks, smmu, shared;
++	uint32_t old_power, old_clock[VIDEO_CLOCKS];
++	uint32_t clocks_on;                     /* how many of them */
++	bool powered;
++	struct { uint32_t at, smr, s2cr; } opened[VIDEO_STREAMS];
++	uint32_t opens;
++	bool answered, version_known;
++} video;
++static uint32_t packet[PACKET_WORDS];
++
++static uint32_t
++rd32(vm_offset_t base, uint32_t offset)
++{
++	uint32_t value = *(volatile uint32_t *)(base + offset);
++	__asm__ volatile ("dmb osh" ::: "memory");
++	return value;
++}
++
++static void
++wr32(vm_offset_t base, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(base + offset) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++/* The log reaches the disk once a second: what is about to be done is there if the phone resets. */
++static void
++announce(const char *what)
++{
++	printf("SWEET VIDEO: [V1] next: %s\n", what);
++	sleep_ms(2200);
++}
++
++static bool
++wait_bits(vm_offset_t base, uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
++{
++	for (; (rd32(base, at) & mask) != want; ms--) {
++		if (ms == 0) {
++			return false;
++		}
++		sleep_ms(1);
++	}
++	return true;
++}
++
++/* ---- power and clocks ---- */
++
++/* Source 5 is GPLL0, 600 MHz, which the display uses too; divided by (divider + 1) / 2. */
++static bool
++clock_source(const char *name, uint32_t at, uint32_t divider)
++{
++	uint32_t old = rd32(video.clocks, at + 4);
++
++	wr32(video.clocks, at + 4, 5u << 8 | divider);
++	wr32(video.clocks, at, rd32(video.clocks, at) | 1);
++	bool good = wait_bits(video.clocks, at, 1, 0, 20);
++	printf("SWEET VIDEO: [V1] %s clock: from %#x to %#x%s\n", name, old, rd32(video.clocks, at + 4), good ? "" : ": NOT TAKEN");
++	return good;
++}
++
++static bool
++power_on(void)
++{
++	video.old_power = rd32(video.clocks, VIDEO_POWER);
++	printf("SWEET VIDEO: [V1] power %#x, the SMMU's %#x, its clock %#x\n", video.old_power, rd32(video.clocks, SMMU_POWER),
++	    rd32(video.clocks, SMMU_AHB));
++	video.powered = true;
++	wr32(video.clocks, VIDEO_POWER, video.old_power & ~3u);
++	if (!wait_bits(video.clocks, VIDEO_POWER, 1u << 31, 1u << 31, 20)) {
++		printf("SWEET VIDEO: [V1] its power does not come on: %#x\n", rd32(video.clocks, VIDEO_POWER));
++		return false;
++	}
++	if (!clock_source("core", CORE_SOURCE, 5) || !clock_source("own memory", MAXI_SOURCE, 6)) {
++		return false;
++	}
++	for (uint32_t i = 0; i < VIDEO_CLOCKS; i++) {
++		uint32_t at = video_clocks[i].at;
++
++		video.old_clock[i] = rd32(video.clocks, at);
++		video.clocks_on = i + 1;
++		wr32(video.clocks, at, video.old_clock[i] | 1 | (video_clocks[i].memories ? KEEP_MEMORIES : 0));
++		/* on is 0, or 2 in the upper four bits; one the hardware switches by itself may say off */
++		if (!(video.old_clock[i] & 2) && !wait_bits(video.clocks, at, 0xd0000000u, 0, 20)) {
++			printf("SWEET VIDEO: [V1] clock %#x (%s) does not come on: %#x\n", at, video_clocks[i].name, rd32(video.clocks, at));
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++power_off(void)
++{
++	while (video.clocks_on > 0) {
++		video.clocks_on--;
++		wr32(video.clocks, video_clocks[video.clocks_on].at, video.old_clock[video.clocks_on]);
++	}
++	if (video.powered) {
++		wr32(video.clocks, VIDEO_POWER, video.old_power);
++		video.powered = false;
++		sleep_ms(5);
++		printf("SWEET VIDEO: [V1] clocks and power are as before: %#x\n", rd32(video.clocks, VIDEO_POWER));
++	}
++}
++
++/* ---- the way to memory ---- */
++
++/* The match register a stream goes by, or how many there are. */
++static uint32_t
++stream_match(uint32_t stream, uint32_t matches)
++{
++	uint32_t i = 0;
++
++	for (; i < matches; i++) {
++		uint32_t smr = rd32(video.smmu, 0x800 + 4 * i);
++		if ((smr >> 31) && (((smr & 0x7fff) ^ stream) & ~(smr >> 16 & 0x7fff)) == 0) {
++			break;
++		}
++	}
++	return i;
++}
++
++/* The firmware is told physical addresses, as the display is: a stream that is refused is let pass, others' stay as they are. */
++static bool
++smmu_open(void)
++{
++	uint32_t control = rd32(video.smmu, 0), id0 = rd32(video.smmu, 0x20), id1 = rd32(video.smmu, 0x24), matches = id0 & 0xff, used = 0;
++	bool good = true;
++
++	for (uint32_t i = 0; i < matches; i++) {
++		used += rd32(video.smmu, 0x800 + 4 * i) >> 31;
++	}
++	printf("SWEET VIDEO: [V1] SMMU: control %#x, %#x %#x, refused %#x: %u match registers, %u used\n", control, id0, id1,
++	    rd32(video.smmu, 0x48), matches, used);
++	if (control & 1) {
++		printf("SWEET VIDEO: [V1] the SMMU is off: all passes\n");
++		return true;
++	}
++	if (!(id0 & 1u << 27) || matches == 0 || matches > 128) {
++		printf("SWEET VIDEO: [V1] ... which is not the SMMU this is written for\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < VIDEO_STREAMS; i++) {
++		uint32_t stream = video_streams[i], match = stream_match(stream, matches), at = 0;
++
++		if (match < matches) {
++			uint32_t s2cr = rd32(video.smmu, 0xc00 + 4 * match);
++			printf("SWEET VIDEO: [V1] stream %#x is by match %u: %#x%s\n", stream, match, s2cr,
++			    (s2cr >> 16 & 3) == 1 ? ", passes" : ", somebody's: LEFT ALONE");
++			good = good && (s2cr >> 16 & 3) == 1;
++			continue;
++		}
++		if (!(control & 1u << 10)) {
++			continue;               /* without a match it passes */
++		}
++		while (at < matches && (rd32(video.smmu, 0x800 + 4 * at) >> 31)) {
++			at++;
++		}
++		if (at == matches) {
++			printf("SWEET VIDEO: [V1] no match register is free for stream %#x\n", stream);
++			good = good && i >= 2;  /* the first two are the firmware's own processor's */
++			break;
++		}
++		video.opened[video.opens].at = at;
++		video.opened[video.opens].smr = rd32(video.smmu, 0x800 + 4 * at);
++		video.opened[video.opens].s2cr = rd32(video.smmu, 0xc00 + 4 * at);
++		video.opens++;
++		wr32(video.smmu, 0xc00 + 4 * at, 1u << 16);
++		wr32(video.smmu, 0x800 + 4 * at, 1u << 31 | stream);
++		if (rd32(video.smmu, 0x800 + 4 * at) != (1u << 31 | stream) || (rd32(video.smmu, 0xc00 + 4 * at) >> 16 & 3) != 1) {
++			printf("SWEET VIDEO: [V1] match %u is not ours to set: %#x %#x\n", at, rd32(video.smmu, 0x800 + 4 * at),
++			    rd32(video.smmu, 0xc00 + 4 * at));
++			return false;
++		}
++	}
++	printf("SWEET VIDEO: [V1] streams without a match %s; %u let pass by us\n", control & 1u << 10 ? "are refused" : "pass", video.opens);
++	return good;
++}
++
++static void
++smmu_say(const char *when)
++{
++	printf("SWEET VIDEO: [V1] %s: SMMU refused %#x, stream %#x, syndrome %#x, address %#x%08x\n", when, rd32(video.smmu, 0x48),
++	    rd32(video.smmu, 0x54), rd32(video.smmu, 0x50), rd32(video.smmu, 0x44), rd32(video.smmu, 0x40));
++}
++
++static void
++smmu_close(void)
++{
++	while (video.opens > 0) {
++		video.opens--;
++		wr32(video.smmu, 0x800 + 4 * video.opened[video.opens].at, video.opened[video.opens].smr);
++		wr32(video.smmu, 0xc00 + 4 * video.opened[video.opens].at, video.opened[video.opens].s2cr);
++	}
++}
++
++/* ---- the queues ---- */
++
++static uint32_t
++queue_at(uint32_t queue, uint32_t field)
++{
++	return (6 + queue * Q_WORDS + field) * 4;
++}
++
++static bool
++queues_make(void)
++{
++	static const uint32_t table[6] = { 0, QUEUES_AT, 6 * 4, Q_WORDS * 4, QUEUES, QUEUES };
++
++	for (uint32_t i = 0; i < QUEUES_AT; i += 4) {
++		wr32(video.shared, i, i < sizeof(table) ? table[i / 4] : 0);
++	}
++	for (uint32_t i = 0; i < CRASH_BYTES; i += 4) {
++		wr32(video.shared, CRASH_AT + i, 0);
++	}
++	wr32(video.shared, CRASH_AT, CRASH_BYTES);
++	for (uint32_t q = 0; q < QUEUES; q++) {
++		wr32(video.shared, queue_at(q, Q_STATUS), 1);
++		wr32(video.shared, queue_at(q, Q_PLACE), SHARED_PA + QUEUES_AT + q * QUEUE_BYTES);
++		wr32(video.shared, queue_at(q, Q_TYPE), 0x01010000u | q);
++		wr32(video.shared, queue_at(q, Q_SIZE), QUEUE_WORDS);
++		wr32(video.shared, queue_at(q, Q_RX_MARK), 1);
++		wr32(video.shared, queue_at(q, Q_TX_MARK), 1);
++		wr32(video.shared, queue_at(q, Q_RX_ASKED), q != FROM_VIDEO_LOG);
++	}
++	return rd32(video.shared, 4) == QUEUES_AT && rd32(video.shared, queue_at(FROM_VIDEO, Q_SIZE)) == QUEUE_WORDS;
++}
++
++/* The few commands of this step never reach the queue's end. */
++static void
++tell(const uint32_t *words)
++{
++	uint32_t count = words[0] / 4, write = rd32(video.shared, queue_at(TO_VIDEO, Q_WRITE));
++
++	for (uint32_t i = 0; i < count; i++) {
++		wr32(video.shared, QUEUES_AT + TO_VIDEO * QUEUE_BYTES + (write + i) * 4, words[i]);
++	}
++	wr32(video.shared, queue_at(TO_VIDEO, Q_WRITE), write + count);
++	wr32(video.regs, VIDEO_BELL, 1u << 15);
++}
++
++/* One packet, if there is one: its words, 0 if there is none or it makes no sense (all up to the writer is dropped then). */
++static uint32_t
++hear(uint32_t queue)
++{
++	uint32_t read = rd32(video.shared, queue_at(queue, Q_READ)), write = rd32(video.shared, queue_at(queue, Q_WRITE));
++	uint32_t place = QUEUES_AT + queue * QUEUE_BYTES;
++
++	if (read == write || read >= QUEUE_WORDS || write >= QUEUE_WORDS) {
++		return 0;
++	}
++	uint32_t there = (write + QUEUE_WORDS - read) % QUEUE_WORDS, bytes = rd32(video.shared, place + read * 4), count = bytes / 4;
++	if (count < 2 || count > there || count > PACKET_WORDS) {
++		printf("SWEET VIDEO: [V1] queue %u: a packet of %#x bytes, %u words there: dropped\n", queue, bytes, there);
++		wr32(video.shared, queue_at(queue, Q_READ), write);
++		return 0;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		packet[i] = rd32(video.shared, place + (read + i) % QUEUE_WORDS * 4);
++	}
++	wr32(video.shared, queue_at(queue, Q_READ), (read + count) % QUEUE_WORDS);
++	return count;
++}
++
++/* Text of the firmware's: what cannot be printed is a space. */
++static void
++say_text(const char *what, const uint32_t *words, uint32_t count)
++{
++	char text[161];
++	uint32_t length = MIN(count * 4, (uint32_t)sizeof(text) - 1);
++
++	memcpy(text, words, length);
++	for (uint32_t i = 0; i < length; i++) {
++		if (text[i] < ' ' || text[i] > '~') {
++			text[i] = ' ';
++		}
++	}
++	while (length > 0 && text[length - 1] == ' ') {
++		length--;
++	}
++	text[length] = '\0';
++	printf("SWEET VIDEO: [V1] %s: %s\n", what, text);
++}
++
++static void
++say_packet(uint32_t count)
++{
++	printf("SWEET VIDEO: [V1] packet %#x, %u words\n", packet[1], count);
++	for (uint32_t i = 2; i < MIN(count, 98); i += 8) {
++		uint32_t w[8] = { 0 };
++		memcpy(w, &packet[i], MIN(count - i, 8) * 4);
++		printf("SWEET VIDEO: [V1]   %3u: %x %x %x %x %x %x %x %x\n", i, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++	}
++}
++
++static void
++listen(void)
++{
++	static uint32_t told;
++	uint32_t count, status = rd32(video.regs, VIDEO_IRQ_STATUS);
++
++	if (status != 0) {
++		wr32(video.regs, VIDEO_IRQ_CLEAR, 1);
++		wr32(video.regs, VIDEO_IRQ_DONE, status);
++	}
++	while (told < 200 && (count = hear(FROM_VIDEO)) != 0) {
++		told++;
++		if (packet[1] == ANSWER_INIT && count >= 4) {
++			video.answered = packet[2] == 0;
++			printf("SWEET VIDEO: [V1] its hello: error %#x, %u properties\n", packet[2], packet[3]);
++			say_packet(count);
++		} else if (packet[1] == ANSWER_PROPERTY && count > 4 && packet[3] == PROPERTY_VERSION) {
++			video.version_known = true;
++			say_text("THE FIRMWARE'S VERSION", &packet[4], count - 4);
++		} else {
++			say_packet(count);
++		}
++	}
++	while (told < 200 && (count = hear(FROM_VIDEO_LOG)) != 0) {
++		told++;
++		if (packet[1] == ANSWER_LOG && count > 6) {
++			say_text("it says", &packet[6], count - 6);
++		} else {
++			say_packet(count);
++		}
++	}
++}
++
++static bool
++listen_for(const bool *answer, uint32_t ms)
++{
++	for (; !*answer && ms > 0; ms--) {
++		listen();
++		sleep_ms(1);
++	}
++	return *answer;
++}
++
++/* ---- the steps ---- */
++
++static bool
++talk(void)
++{
++	static const struct { uint32_t at, value; } presets[] = {
++		{ 0x80124, 3 }, { 0x80550, 0x01111111 }, { 0x80560, 0x01111111 }, { 0x80568, 0x01111111 }, { 0x80570, 0x01111111 },
++		{ 0x80580, 0x01111111 }, { 0x80588, 0x01111111 }, { 0xe2010, 0 },
++	};
++	static const uint32_t hello[] = { 12, COMMAND_INIT, 1 };
++	static const uint32_t log[] = { 24, COMMAND_SET, 1, PROPERTY_LOG, 0x1c, 1 };     /* errors and the most important, by queue */
++	static const uint32_t version[] = { 16, COMMAND_GET, 1, PROPERTY_VERSION };
++	uint32_t status = 0, ms = 0;
++
++	for (uint32_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
++		wr32(video.regs, presets[i].at, presets[i].value);
++	}
++	wr32(video.regs, VIDEO_SHARED_PLACE, SHARED_PA);
++	wr32(video.regs, VIDEO_SHARED_SIZE, SHARED_SIZE);
++	wr32(video.regs, VIDEO_ARGUMENT2, SHARED_PA);
++	wr32(video.regs, VIDEO_ARGUMENT1, 1);
++	wr32(video.regs, VIDEO_CRASH_PLACE, SHARED_PA + CRASH_AT);
++	wr32(video.regs, VIDEO_IRQ_MASK, 8);
++	wr32(video.regs, VIDEO_INIT, 1);
++	for (; ms < 1000 && status == 0; ms++) {
++		sleep_ms(1);
++		status = rd32(video.regs, VIDEO_STATUS);
++	}
++	printf("SWEET VIDEO: [V1] the firmware's status after %u ms: %#x\n", ms, status);
++	if ((status & 0xff) != 1) {
++		return false;
++	}
++	tell(hello);
++	if (!listen_for(&video.answered, 3000)) {
++		printf("SWEET VIDEO: [V1] NO good answer to our hello\n");
++		return false;
++	}
++	tell(log);
++	tell(version);
++	bool good = listen_for(&video.version_known, 3000);
++	for (ms = 0; ms < 200; ms++) {          /* what else it has to say */
++		listen();
++		sleep_ms(1);
++	}
++	return good;
++}
++
++/* False: it still runs, or may still reach for memory: then its clocks, power and way to memory have to stay. */
++static bool
++stop(void)
++{
++	wr32(video.regs, VIDEO_HALT, rd32(video.regs, VIDEO_HALT) | 1);
++	bool halted = wait_bits(video.regs, VIDEO_HALTED, 1, 1, 500);
++	bool stopped = poplar_image_stop("venus", PAS_VIDEO);
++
++	printf("SWEET VIDEO: [V1] its way to memory is %s, the firmware is %s\n", halted ? "halted" : "NOT halted", stopped ? "off" : "NOT off");
++	return halted && stopped;
++}
++
++static bool
++video_step1(void)
++{
++	bool good = false, off = true;
++
++	video.clocks = ml_io_map_unmappable(CLOCKS_PA, CLOCKS_SIZE, MAP_DEVICE);
++	video.regs = ml_io_map_unmappable(VIDEO_PA, VIDEO_SIZE, MAP_DEVICE);
++	video.smmu = ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, MAP_DEVICE);
++	video.shared = ml_io_map_unmappable(SHARED_PA, SHARED_SIZE, MAP_COMBINED);
++	if (video.clocks == 0 || video.regs == 0 || video.smmu == 0 || video.shared == 0) {
++		printf("SWEET VIDEO: [V1] no room for its registers\n");
++		return false;
++	}
++	announce("votes, power and clocks");
++	if (!poplar_rpm_mss_proxy_votes() || !power_on()) {
++		goto done;
++	}
++	announce("its registers are read");
++	uint32_t version = rd32(video.regs, VIDEO_VERSION);
++	printf("SWEET VIDEO: [V1] the chip: version %u.%u.%u (%#x), status %#x\n", version >> 28, version >> 16 & 0xfff, version & 0xffff,
++	    version, rd32(video.regs, VIDEO_STATUS));
++	if ((rd32(video.clocks, SMMU_AHB) & 0x80000001u) != 1 || !(rd32(video.clocks, SMMU_POWER) >> 31)) {
++		printf("SWEET VIDEO: [V1] the SMMU has no clock or no power: not touched\n");
++		goto done;
++	}
++	announce("the SMMU is read, and set where it refuses the chip");
++	if (!smmu_open()) {
++		goto done;
++	}
++	announce("the memory for its queues");
++	if (!queues_make()) {
++		printf("SWEET VIDEO: [V1] the memory for the queues does not keep what is written\n");
++		goto done;
++	}
++	announce("TrustZone checks the firmware and starts it");
++	if (!poplar_image_start("venus", PAS_VIDEO, FIRMWARE_PA, FIRMWARE_SIZE)) {
++		goto done;
++	}
++	announce("queues and hello");
++	good = talk();
++	if (!good && rd32(video.shared, CRASH_AT + 4) != 0) {
++		for (uint32_t i = 0; i < 40; i++) {
++			packet[i] = rd32(video.shared, CRASH_AT + 4 + 4 * i);
++		}
++		say_text("why it stopped", packet, 40);
++	}
++	smmu_say("after the talk");
++	announce("it is shut down");
++	off = stop();
++done:
++	if (off) {
++		smmu_close();
++		power_off();
++	} else {
++		printf("SWEET VIDEO: [V1] clocks and power stay on until the next boot\n");
++	}
++	return good;
++}
++
++static void
++video_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint32_t wait = 90;
++
++	(void)PE_parse_boot_argn("vid_delay", &wait, sizeof(wait));
++	sleep_ms(MIN(wait, 600) * 1000);
++	printf("SWEET VIDEO: [V1] start\n");
++	bool good = video_step1();
++	printf("SWEET VIDEO: [V1] step 1 %s\n", good ? "PASSED" : "FAILED");
++	thread_terminate(current_thread());
++}
++
++void
++sweet_poplar_video_init(void)
++{
++	uint32_t wanted = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("-vid", &wanted, sizeof(wanted))) {
++		return;
++	}
++	if (kernel_thread_start(video_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "poplar-video");
++		thread_deallocate(thread);
++	}
++}

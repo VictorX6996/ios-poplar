@@ -1,10 +1,10 @@
 The board: memory map, early screen, watchdog, processors, caches, boot-time holds, the lists of files to build.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 6630131..8731683 100644
+index 6630131..f438f6b 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -110,7 +110,17 @@ bsd/dev/sweet_keys.c			standard
+@@ -110,7 +110,18 @@ bsd/dev/sweet_keys.c			standard
  bsd/dev/sweet_touch.c			standard
  bsd/dev/sweet_rpmh.c			standard
  bsd/dev/sweet_spmi.c			standard
@@ -13,6 +13,7 @@ index 6630131..8731683 100644
 +bsd/dev/sweet_poplar_touch.c		standard
 +bsd/dev/sweet_poplar_wifi_probe.c	standard
 +bsd/dev/sweet_poplar_adsp.c	standard
++bsd/dev/sweet_poplar_video.c	standard
 +bsd/dev/poplar_gic.c		standard
 +bsd/dev/poplar_qmi.c		standard
 +bsd/dev/poplar_lx.c			standard
@@ -22,7 +23,7 @@ index 6630131..8731683 100644
  bsd/dev/mem.c				standard
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
-@@ -389,6 +399,7 @@ bsd/kern/kern_credential.c		standard
+@@ -389,6 +400,7 @@ bsd/kern/kern_credential.c		standard
  bsd/kern/kern_crossarch.c		standard
  bsd/kern/kern_cs.c			standard
  bsd/kern/sweet_amfi.c			standard

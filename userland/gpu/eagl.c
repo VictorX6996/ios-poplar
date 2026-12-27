@@ -239,7 +239,19 @@ enum { GROUP_NONE, GROUP_FRESH, GROUP_VIBRANT };
 struct group_texture {
 	uint8_t state;                  /* GROUP_FRESH: cleared, nothing drawn in it since; GROUP_VIBRANT: a vibrant layer's coverage */
 	GLfloat colours[20];            /* ... and that layer's colour matrix */
+	bool nothing;                   /* what it was cleared to is see-through: what is behind it counts */
+	bool boxed;                     /* only a part of it was cleared, this one; the rest holds what was drawn before */
+	GLint box[4];
 };
+#define VEILS           4
+struct veil {                           /* what vibrant layers in a group cover (veil_for()) */
+	GLuint of;                      /* the group (0: unused) */
+	GLuint texture, framebuffer;    /* ours, as large as the group */
+	GLsizei width, height;
+	GLfloat colours[20];            /* the layers' colour matrix */
+	unsigned used;                  /* the frame it was last used in */
+};
+static unsigned veil_covered, veil_taken;       /* layers so kept; draws that took away from them */
 static int group_vibrant_on = 1;        /* boot-arg glgroup=0 */
 static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) this frame's */
 
@@ -302,6 +314,10 @@ struct eagl {
 	GLint group_flat_matrix, group_flat_colour;
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
+	struct veil veils[VEILS], veil_screen;  /* and the one that is being laid, as it is on the screen */
+	GLuint veil_over;
+	bool veil_failed;
+	GLint veil_over_matrix, veil_over_colours;
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint halve, vblur;            /* and two for the blur whose radius varies (vblur_level(), vblur_draw_begin()) */
@@ -409,6 +425,7 @@ static unsigned layer_seen[64];
 static int trace_listed;                        /* the draw at hand is one of them */
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
+static void veil_clear(struct eagl *e);
 static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
@@ -2617,7 +2634,14 @@ my_glClear(void *context, GLbitfield mask)
 		struct group_texture *g = group_of(e, e->colour);
 
 		if (g != NULL) {
+			GLfloat colour[4] = { 0 };
+
+			g->boxed = glIsEnabled(GL_SCISSOR_TEST) && g->state != GROUP_VIBRANT;
+			glGetIntegerv(GL_SCISSOR_BOX, g->box);
 			g->state = GROUP_FRESH;         /* (a group about to be drawn: see group_draw_begin()) */
+			glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
+			g->nothing = colour[3] == 0;
+			veil_clear(e);
 		}
 	}
 	if (e->colour != 0) {
@@ -4361,6 +4385,17 @@ static const char group_over_under_fragment[] =
     "  mediump vec4 layer = color * texture(texture0, texcoord * texmat.xy + texmat.zw);\n"
     UNDER_MATRIX
     "}\n";
+/* (a veil as it is on the screen, each pixel to its own place: see veil_lay()) */
+static const char veil_over_fragment[] =
+    "#version 300 es\n"
+    "uniform mediump sampler2D texture0;\n"
+    UNDER_READS
+    "uniform mediump vec4 colours[5];\n"
+    "out mediump vec4 result;\n"
+    "void main() {\n"
+    "  mediump vec4 layer = texelFetch(texture0, ivec2(gl_FragCoord.xy), 0);\n"
+    UNDER_MATRIX
+    "}\n";
 /* (blended with what is there by its opacity: see group_flatten()) */
 static const char group_flat_under_fragment[] =
     "#version 300 es\n"
@@ -4584,7 +4619,7 @@ group_programs(struct eagl *e)
 /*
  * A group that holds a vibrant layer's coverage made what CoreAnimation drew into it: the colour
  * matrix of nothing (its numbers added, opacity and all), by the coverage. Drawn through a
- * framebuffer of ours, the whole texture; everything of CoreAnimation's put back after.
+ * framebuffer of ours, all that was cleared for it; everything of CoreAnimation's put back after.
  */
 static void
 group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
@@ -4617,7 +4652,8 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 	glBindFramebuffer(GL_FRAMEBUFFER, e->reader);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 	glViewport(0, 0, width, height);
-	glDisable(GL_SCISSOR_TEST);
+	(g->boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);     /* (Stage 10C.44: all of it was cleared, the other part's icons too) */
+	glScissor(g->box[0], g->box[1], g->box[2], g->box[3]);
 	if (flat[3] == 0) {
 		GLfloat colour[4];
 
@@ -4665,6 +4701,8 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 	(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
 }
 
+static void veil_forget(struct eagl *e, GLuint group);
+
 /* A texture's contents are made anew (an upload, a copy into it): whatever it held is gone. */
 static void
 group_forget(struct eagl *e, GLuint texture)
@@ -4673,6 +4711,8 @@ group_forget(struct eagl *e, GLuint texture)
 
 	if (g != NULL) {
 		g->state = GROUP_NONE;
+		g->nothing = false;
+		veil_forget(e, texture);
 	}
 }
 
@@ -4727,9 +4767,397 @@ driver_has_fb_fetch(void)
 }
 
 /*
+ * Stage 10C.44: a vibrant layer in a group with more in it. App Library's boxes are vibrant; as soon as its list is
+ * scrolled, iOS shows gradient layers that fade the list out under the search field, and the list is a group: boxes,
+ * icons, labels, then the gradient that takes away. The matrix of nothing is nothing, and the boxes were gone.
+ *
+ * What such a layer covers is kept beside the group, in a texture of ours for each matrix (a veil), and what takes away
+ * from the group takes away from that too. When the group is laid over a picture, CoreAnimation's own program draws the
+ * veil the same way, mask and all, into another texture; by that the matrix is put over what is there, and then
+ * the group is laid. The layer is drawn into the group as well: with B = g + (1 - a) S behind it, the matrix of B is that
+ * of g in the group plus (1 - a) times that of S, so both together are what the layer does without a group.
+ */
+static struct veil *
+veil_for(struct eagl *e, GLuint group, const GLfloat *colours, bool make)
+{
+	struct veil *found = NULL;
+	GLfloat clear[4];
+	GLboolean scissored;
+	GLint width = 0, height = 0;
+
+	for (unsigned i = 0; i < VEILS; i++) {
+		struct veil *v = &e->veils[i];
+
+		if (v->of == group && memcmp(v->colours, colours, sizeof(v->colours)) == 0) {
+			v->used = e->frames;
+			return v;
+		}
+	}
+	if (!make) {
+		return NULL;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, group);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	for (unsigned i = 0; i < VEILS; i++) {
+		struct veil *v = &e->veils[i];
+
+		/* (one whose group was not cleared again since the frame before is of a group that is no more) */
+		if ((v->of == 0 || v->used + 1 < e->frames) && (found == NULL || (v->width == width && v->height == height))) {
+			found = v;
+		}
+	}
+	if (found != NULL && width > 0 && height > 0) {
+		if (found->texture == 0) {
+			glGenTextures(1, &found->texture);
+			glGenFramebuffers(1, &found->framebuffer);
+		}
+		glBindTexture(GL_TEXTURE_2D, found->texture);
+		if (found->width != width || found->height != height) {
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812f /* GL_CLAMP_TO_EDGE */);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812f);
+			found->width = width;
+			found->height = height;
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, found->framebuffer);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, found->texture, 0);
+		scissored = glIsEnabled(GL_SCISSOR_TEST);
+		glDisable(GL_SCISSOR_TEST);
+		glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+		glClearColor(0, 0, 0, 0);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glClearColor(clear[0], clear[1], clear[2], clear[3]);
+		(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+		found->of = group;
+		found->used = e->frames;
+		memcpy(found->colours, colours, sizeof(found->colours));
+	}
+	glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	return width > 0 && height > 0 ? found : NULL;
+}
+
+static bool
+veiled(const struct eagl *e, GLuint group)
+{
+	for (unsigned i = 0; i < VEILS && group != 0; i++) {
+		if (e->veils[i].of == group) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+veil_forget(struct eagl *e, GLuint group)
+{
+	for (unsigned i = 0; i < VEILS; i++) {
+		if (e->veils[i].of == group) {
+			e->veils[i].of = 0;
+		}
+	}
+}
+
+/* The group that is drawn into is cleared, or the part of it that may be drawn into. */
+static void
+veil_clear(struct eagl *e)
+{
+	GLfloat clear[4];
+
+	if (!glIsEnabled(GL_SCISSOR_TEST)) {
+		veil_forget(e, e->colour);
+		return;
+	}
+	if (!veiled(e, e->colour)) {
+		return;
+	}
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+	glClearColor(0, 0, 0, 0);
+	for (unsigned i = 0; i < VEILS; i++) {
+		if (e->veils[i].of == e->colour) {
+			glBindFramebuffer(GL_FRAMEBUFFER, e->veils[i].framebuffer);
+			glClear(GL_COLOR_BUFFER_BIT);
+		}
+	}
+	glClearColor(clear[0], clear[1], clear[2], clear[3]);
+	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+}
+
+/* The draw that is being made, once more. */
+static void
+given_draw(const struct eagl *e)
+{
+	if (e->given.type == 0) {
+		glDrawArrays(e->given.mode, e->given.first, e->given.count);
+	} else {
+		glDrawElements(e->given.mode, e->given.count, e->given.type, e->given.indices);
+	}
+}
+
+struct veil_state {
+	GLboolean blend;
+	GLint func[4], enabled[3];
+	GLfloat clear[4];
+};
+
+static void
+veil_enter(struct veil_state *s)
+{
+	s->blend = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &s->func[0]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &s->func[1]);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &s->func[2]);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &s->func[3]);
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, s->clear);
+}
+
+/* Our programs take all three arrays; CoreAnimation's are given what it gave them. */
+static void
+veil_arrays(struct veil_state *s, bool ours)
+{
+	for (GLuint i = 0; i < 3; i++) {
+		if (ours) {
+			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &s->enabled[i]);
+			glEnableVertexAttribArray(i);
+		} else if (!s->enabled[i]) {
+			glDisableVertexAttribArray(i);
+		}
+	}
+}
+
+static void
+veil_leave(struct eagl *e, const struct veil_state *s)
+{
+	glClearColor(s->clear[0], s->clear[1], s->clear[2], s->clear[3]);
+	glBlendFuncSeparate((GLenum)s->func[0], (GLenum)s->func[1], (GLenum)s->func[2], (GLenum)s->func[3]);
+	(s->blend ? glEnable : glDisable)(GL_BLEND);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+	glUseProgram(e->program);
+}
+
+/* More is about to be drawn into a group that holds a vibrant layer's coverage: that goes to a veil. */
+static void
+veil_keep(struct eagl *e, const struct group_texture *into)
+{
+	GLint view[4] = { 0 }, clip[4] = { 0 }, box[4];
+	struct veil *v;
+
+	if (!into->nothing || !under_wanted(e) || (v = veil_for(e, e->colour, into->colours, true)) == NULL) {
+		return;
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	glGetIntegerv(GL_SCISSOR_BOX, clip);
+	const GLint limit[2] = { v->width, v->height };
+	for (unsigned axis = 0; axis < 2; axis++) {
+		GLint low = view[axis], high = view[axis] + view[2 + axis];
+
+		if (glIsEnabled(GL_SCISSOR_TEST)) {
+			low = clip[axis] > low ? clip[axis] : low;
+			high = clip[axis] + clip[2 + axis] < high ? clip[axis] + clip[2 + axis] : high;
+		}
+		box[axis] = low > 0 ? low : 0;
+		box[2 + axis] = (high < limit[axis] ? high : limit[axis]) - box[axis];
+	}
+	if (box[2] > 0 && box[3] > 0) {
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, v->texture);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, box[0], box[1], box[0], box[1], box[2], box[3]);
+		glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+	}
+}
+
+/* A vibrant layer is about to be drawn into a group that holds something else. */
+static void
+veil_cover(struct eagl *e, const GLfloat *colours)
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	struct veil_state s;
+	GLint width = 1, height = 1;
+	struct veil *v = veil_for(e, e->colour, colours, true);
+
+	if (v == NULL || !group_programs(e)) {
+		return;
+	}
+	veil_enter(&s);
+	glActiveTexture(GL_TEXTURE0);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	glBindFramebuffer(GL_FRAMEBUFFER, v->framebuffer);
+	glUseProgram(e->group_cover);
+	glUniformMatrix4fv(e->group_cover_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+	glUniform4f(e->group_cover_texmat, 1.f / (GLfloat)(width > 0 ? width : 1), 1.f / (GLfloat)(height > 0 ? height : 1), 0, 0);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	veil_arrays(&s, true);
+	given_draw(e);
+	veil_arrays(&s, false);
+	veil_leave(e, &s);
+	veil_covered++;
+}
+
+/* After a draw, everything still set for it: did it only take away from the group? */
+static void
+veil_take(struct eagl *e)
+{
+	GLint source = GL_ONE;
+
+	if (!veiled(e, e->colour) || !glIsEnabled(GL_BLEND)) {
+		return;
+	}
+	glGetIntegerv(GL_BLEND_SRC_RGB, &source);
+	if (source != GL_ZERO) {
+		return;
+	}
+	for (unsigned i = 0; i < VEILS; i++) {
+		if (e->veils[i].of == e->colour) {
+			glBindFramebuffer(GL_FRAMEBUFFER, e->veils[i].framebuffer);
+			given_draw(e);
+		}
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+	veil_taken++;
+}
+
+/* The program that puts a matrix over what is there by the veil as it is on the screen, and that texture. */
+static bool
+veil_ready(struct eagl *e, GLint width, GLint height)
+{
+	GLint good = 0;
+
+	if (e->veil_over == 0) {
+		e->veil_over = plain_program(veil_over_fragment, "a group's boxes over what is behind it");
+		glGetProgramiv(e->veil_over, GL_LINK_STATUS, &good);
+		e->veil_failed = !good;
+		e->veil_over_matrix = glGetUniformLocation(e->veil_over, "vertex_matrix");
+		e->veil_over_colours = glGetUniformLocation(e->veil_over, "colours");
+		if (good) {
+			under_unit(e->veil_over);
+			glUseProgram(e->program);
+		}
+	}
+	if (e->veil_failed || width <= 0 || height <= 0) {
+		return false;
+	}
+	if (e->veil_screen.texture == 0) {
+		glGenTextures(1, &e->veil_screen.texture);
+		glGenFramebuffers(1, &e->veil_screen.framebuffer);
+	}
+	if (width > e->veil_screen.width || height > e->veil_screen.height) {
+		e->veil_screen.width = width > e->veil_screen.width ? width : e->veil_screen.width;
+		e->veil_screen.height = height > e->veil_screen.height ? height : e->veil_screen.height;
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, e->veil_screen.texture);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e->veil_screen.width, e->veil_screen.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->veil_screen.framebuffer);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->veil_screen.texture, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+		glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+	}
+	return true;
+}
+
+/* A group with a veil is about to be drawn: its veil goes first. `into`: the group it is drawn into, or NULL. */
+static void
+veil_lay(struct eagl *e, unsigned function, struct group_texture *into)
+{
+	static unsigned laid;
+	struct veil_state s;
+	GLfloat matrix[16];
+	GLint width = 0, height = 0;
+	bool over, up;
+
+	if (e->program == 0 || e->bound[0] == e->colour || !veiled(e, e->bound[0]) || !under_wanted(e) || !group_programs(e)) {
+		return;
+	}
+	veil_enter(&s);
+	/* over a picture; and, where that is a group with nothing behind yet, on to its own veil (a copy of a group, too) */
+	over = s.blend && s.func[0] == GL_ONE && (into == NULL || into->state != GROUP_FRESH);
+	up = into != NULL && (s.blend ? s.func[0] == GL_ONE && into->nothing : function == 1 || function == 3);
+	if ((!over && !up) || !group_uniform(e, "vertex_matrix", matrix)) {
+		veil_leave(e, &s);
+		return;
+	}
+	if (over) {
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, e->colour);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+		glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+		over = veil_ready(e, width, height);
+	}
+	for (unsigned i = 0; i < VEILS; i++) {
+		struct veil *v = &e->veils[i], *to;
+
+		if (v->of != e->bound[0]) {
+			continue;
+		}
+		v->used = e->frames;
+		if (up && (to = veil_for(e, e->colour, v->colours, true)) != NULL) {
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, v->texture);
+			glBindFramebuffer(GL_FRAMEBUFFER, to->framebuffer);
+			(s.blend ? glEnable : glDisable)(GL_BLEND);
+			glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+			given_draw(e);
+			veil_leave(e, &s);
+		}
+		if (!over) {
+			continue;
+		}
+		/* CoreAnimation's program, the veil in the group's place */
+		glBindFramebuffer(GL_FRAMEBUFFER, e->veil_screen.framebuffer);
+		glClearColor(0, 0, 0, 0);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, v->texture);
+		glDisable(GL_BLEND);
+		given_draw(e);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+		if (under_ready(e, matrix)) {
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, e->veil_screen.texture);
+			glUseProgram(e->veil_over);
+			glUniformMatrix4fv(e->veil_over_matrix, 1, 0, matrix);
+			glUniform4fv(e->veil_over_colours, 5, v->colours);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+			veil_arrays(&s, true);
+			given_draw(e);
+			veil_arrays(&s, false);
+			under_done(e);
+		}
+		veil_leave(e, &s);
+	}
+	if (up && !s.blend) {
+		into->nothing = true;
+	}
+	laid++;
+	if (laid <= 4 || (laid & (laid - 1)) == 0) {
+		say("poplar-gl: [10C.44] group %u with boxes laid by function %u (\"%s\") into %u%s%s, time %u; so far %u boxes kept, "
+		    "%u draws took away\n", e->bound[0], function, census_name(function), e->colour, over ? ", over what is there" : "",
+		    up ? ", on to the next group" : "", laid, veil_covered, veil_taken);
+	}
+}
+
+/*
  * Before a draw: is it one of the above, and if so, set up for it (the draw itself is CoreAnimation's,
  * with its arrays). Returns 0 for a draw left as it is, 1 for one of ours (group_draw_end() after it).
  */
+static bool folder_wanted;              /* a group with boxes was met: the next picture's draws are said (folder_frame()) */
+
 static int
 group_draw_begin(struct eagl *e, GLint enabled[4])
 {
@@ -4789,7 +5217,21 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		if (into != NULL) {
 			if (into->state == GROUP_VIBRANT) {
+				veil_keep(e, into);
 				group_flatten(e, e->colour, into);
+			}
+		}
+		if (veiled(e, e->bound[0]) && !reads_what_it_writes(e)) {
+			clear_now(e);
+			veil_lay(e, function, into);
+			folder_wanted = true;
+		}
+		if (into != NULL) {
+			if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && under_wanted(e) && function_given[function] == 20 &&
+			    e->bound[0] != 0 && e->bound[0] != e->colour && into->nothing) {
+				clear_now(e);
+				veil_cover(e, function_values[function]);
+				folder_wanted = true;
 			}
 			into->state = GROUP_NONE;
 		}
@@ -4814,6 +5256,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		group_covered++;
 	} else {
 		if (into != NULL && into->state == GROUP_VIBRANT) {
+			veil_keep(e, into);
 			group_flatten(e, e->colour, into);      /* (before what is there is copied) */
 		}
 		if (!driver_has_fb_fetch() && (!under_wanted(e) || !under_ready(e, matrix))) {
@@ -5081,10 +5524,11 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
  * log does not say with what. A box about square, a quarter to nine tenths of the screen wide, that has another size
  * in each of four pictures in a row is taken for one that opens; of the next picture every draw of some size is said,
  * into whichever target, with what it left at two places. Eight such pictures at most, a second apart.
+ * Stage 10C.44: and four pictures with a group that has boxes in it (veil_lay()), a second apart too.
  */
 static struct {
 	GLint size[2], before[2];               /* of the box in this picture, and in the one before */
-	unsigned grows, lists, lines;
+	unsigned grows, lists, lines, groups;
 	bool listing;
 	uint64_t at;
 	uint32_t programs[8];                   /* a bit for each whose uniforms were said */
@@ -5100,8 +5544,16 @@ folder_frame(const struct eagl *e)
 		say("poplar-gl: [10C.30] list %u ends, frame %u\n", folder.lists, e->frames);
 	}
 	folder.listing = false;
+	if (folder_wanted && folder.groups < 4 && now_us() - folder.at > 1000000) {
+		folder.listing = true;
+		folder.groups++;
+		folder.lines = 0;
+		folder.at = now_us();
+		say("poplar-gl: [10C.44] a group with boxes, %u: every large draw of the picture after frame %u\n", folder.groups, e->frames);
+	}
+	folder_wanted = false;
 	folder.grows = other ? folder.grows + 1 : 0;
-	if (folder.grows >= 3 && folder.lists < 8 && now_us() - folder.at > 1000000) {
+	if (!folder.listing && folder.grows >= 3 && folder.lists < 8 && now_us() - folder.at > 1000000) {
 		folder.listing = true;
 		folder.lists++;
 		folder.lines = 0;
@@ -5179,7 +5631,7 @@ folder_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint
 		folder.size[0] = wide;
 		folder.size[1] = high;
 	}
-	if (!folder.listing || folder.lines >= 60 || wide * 8 < view[2] || high * 12 < view[3]) {
+	if (!folder.listing || folder.lines >= 60 || wide * 8 < view[2] || high * 24 < view[3]) {
 		return;
 	}
 	folder.lines++;
@@ -5329,6 +5781,7 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 			struct kept kept = keep_begin(e, mode, 0, NULL, first, count);
 			glDrawArrays(mode, first, count);
 			keep_end(&kept);
+			veil_take(e);
 			draw_ends(&c);
 		}
 		if (plain) {
@@ -5385,6 +5838,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 			struct kept kept = keep_begin(e, mode, type, indices, 0, count);
 			glDrawElements(mode, count, type, indices);
 			keep_end(&kept);
+			veil_take(e);
 			draw_ends(&c);
 		}
 		if (plain) {

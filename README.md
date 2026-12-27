@@ -31,7 +31,7 @@ As of **2026-12-26** the phone boots to the **iOS home screen** on its four Gold
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
 | Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, behind a limiter for loudness and heat (`adsp=5`). The volume buttons follow Android's own volume curve, and the amplifiers' gain is within about 1 dB of Android's |
-| Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages is installed and fetches its sources |
+| Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages also runs and fetches its sources, but the easy install below does not include it: its pack is made separately with `tools/mk-jb.py` |
 
 ## What does not work (yet)
 

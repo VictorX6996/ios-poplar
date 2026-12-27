@@ -31,7 +31,7 @@ Tính đến **26/12/2026**, máy khởi động được vào **màn hình chí
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
 | Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x, có bộ giới hạn âm lượng và nhiệt bảo vệ loa (`adsp=5`). Phím âm lượng theo đúng đường cong âm lượng của Android, độ khuếch đại chỉ kém Android khoảng 1 dB |
-| Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus đã được cài và tải được nguồn |
+| Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus cũng chạy và tải được nguồn, nhưng phần cài đặt dễ dàng bên dưới không kèm theo Sileo: gói này được tạo riêng bằng `tools/mk-jb.py` |
 
 ## Những gì chưa chạy
 

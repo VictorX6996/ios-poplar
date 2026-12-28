@@ -4,7 +4,9 @@
  *
  * Each decoder has one of Apple's inside, which is told of everything (properties, session, pixel buffers). The chip takes one
  * video at a time, 8 bits 4:2:0 without interlacing up to 1920x1088; Apple's decodes the rest, and goes on from the next
- * picture that needs no other when the chip fails. VideoToolbox gets each frame back exactly once, in the order of decoding.
+ * picture that needs no other when the chip fails. A video that gets no frames for a while gives the chip up, at once when
+ * another wants it; it keeps the H.264 since the last picture that needs no other, and has that decoded again, unseen, when
+ * it goes on. VideoToolbox gets each frame back exactly once, in the order of decoding.
  *
  * The tables are those of iOS 16.7's CoreMedia and VideoToolbox, as TestIPBVideoDecoder and H264SW have them.
  */
@@ -29,12 +31,17 @@
 extern void poplar_decoder_register(void);
 
 #define SAY(...) do { if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 400) { \
-	fprintf(stderr, "poplar-why: [10C.59] video: " __VA_ARGS__); } } while (0)
+	fprintf(stderr, "poplar-why: [10C.60] video: " __VA_ARGS__); } } while (0)
 static uint32_t said;
 
 #define IN_CHIP                 4u      /* frames under way at most */
 #define STALL_MS                1000u   /* a frame that takes longer does not come */
 #define BUSY_MS                 2000u   /* how often a video that Apple's decodes asks again for the chip */
+#define PARK_MS                 15000u  /* a video without frames for so long gives the chip up */
+#define YIELD_MS                500u    /* and after so long when another one wants it */
+#define WANT_MS                 1200u   /* how long that one waits at most; half of it for one that is playing */
+#define KEPT                    900u    /* pictures and bytes kept for going on */
+#define KEPT_BYTES              (16u << 20)
 #define FAILURES                3u      /* so many, and the chip is left alone until mediaserverd starts anew */
 
 enum { DECODE_ASYNCHRONOUS = 1, DECODE_NO_OUTPUT = 2 };
@@ -112,12 +119,21 @@ struct decoder {
 	CMVideoFormatDescriptionRef format;
 	enum way way;
 	/* silent: the decoder is gone, and so is the session */
-	bool suited, busy, worker, quit, silent, gone, opened;
+	bool suited, busy, worker, quit, silent, gone, opened, held;
 	bool anew;                              /* Apple's has not heard of the format that the chip went on with */
 	int device;
 	uint32_t width, height;                 /* as coded */
 	uint64_t next, asked, heard;            /* frame number; when the chip was asked for; when it last gave something */
 	struct frame waiting[IN_CHIP], under_way[IN_CHIP];
+	/* the worker's own: what the chip has been given since the last picture that needs no other */
+	struct kept {
+		uint8_t *h264;
+		uint32_t size;
+		uint64_t number;
+	} *kept;
+	uint32_t keeps, kept_bytes;
+	bool lost;                              /* that was too much to keep */
+	bool parked;                            /* the chip was given up in the middle of the video */
 	uint32_t waits, flies;
 	CVPixelBufferRef spare;
 	uint64_t start, first_ms, copied_us;
@@ -127,8 +143,9 @@ struct decoder {
 static struct {
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
-	uint32_t closing, failures, sessions;
-	bool off;
+	uint32_t closing, failures, sessions, wanted;
+	bool off, held;
+	uint64_t last;                          /* when the one that holds it last had a frame */
 } chip = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
 static _Thread_local bool inside;       /* Apple's decoder is being asked for: ours says no */
@@ -456,6 +473,53 @@ frame_done(struct decoder *d, uint64_t number)
 }
 
 static void
+kept_forget(struct decoder *d)
+{
+	while (d->keeps != 0) {
+		free(d->kept[--d->keeps].h264);
+	}
+	d->kept_bytes = 0;
+}
+
+/* Takes over the H.264. */
+static void
+kept_add(struct decoder *d, const struct frame *f)
+{
+	if (f->sync) {
+		kept_forget(d);
+		d->lost = false;
+	}
+	if (d->kept == NULL) {
+		d->kept = calloc(KEPT, sizeof(*d->kept));
+	}
+	if (d->lost || d->kept == NULL || d->keeps == KEPT || f->size > KEPT_BYTES - d->kept_bytes) {
+		kept_forget(d);
+		d->lost = true;
+		free(f->h264);
+		return;
+	}
+	d->kept[d->keeps++] = (struct kept){ .h264 = f->h264, .size = f->size, .number = f->number };
+	d->kept_bytes += f->size;
+}
+
+static void
+chip_used(void)
+{
+	pthread_mutex_lock(&chip.lock);
+	chip.last = ms_now();
+	pthread_mutex_unlock(&chip.lock);
+}
+
+static bool
+stopping(struct decoder *d)
+{
+	pthread_mutex_lock(&d->lock);
+	bool quit = d->quit;
+	pthread_mutex_unlock(&d->lock);
+	return quit;
+}
+
+static void
 device_close(struct decoder *d)
 {
 	if (d->device < 0) {
@@ -463,6 +527,9 @@ device_close(struct decoder *d)
 	}
 	pthread_mutex_lock(&chip.lock);
 	chip.closing++;
+	if (d->held) {
+		d->held = chip.held = false;    /* before it is closed: right after that it may be another one's */
+	}
 	pthread_mutex_unlock(&chip.lock);
 	uint64_t before = ms_now();
 	close(d->device);
@@ -485,6 +552,9 @@ apples_from_here(struct decoder *d, bool from_start)
 {
 	bool going = from_start;
 	struct frame f;
+
+	kept_forget(d);
+	d->parked = false;
 
 	for (;;) {
 		pthread_mutex_lock(&d->lock);
@@ -539,21 +609,39 @@ chip_open(struct decoder *d)
 	uint64_t before = ms_now();
 	int error = 0;
 
+	pthread_mutex_lock(&chip.lock);
+	bool never = chip.off;
+	pthread_mutex_unlock(&chip.lock);
+	if (never) {
+		return false;
+	}
+	bool wanting = false;
 	for (;;) {
-		/* one of ours that is just being closed is waited for */
-		pthread_mutex_lock(&chip.lock);
-		bool closing = chip.closing != 0;
-		bool off = chip.off;
-		pthread_mutex_unlock(&chip.lock);
-		if (off) {
-			return false;
-		}
 		d->device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
 		error = d->device < 0 ? errno : 0;
-		if (error != EBUSY || !closing || ms_now() - before > 1500) {
+		uint64_t now = ms_now(), waited = now - before;
+		/* one of ours that is just being closed is waited for, and one that has nothing to do gives it up */
+		pthread_mutex_lock(&chip.lock);
+		if (error == 0) {
+			d->held = chip.held = true;
+			chip.last = now;
+		} else if (error == EBUSY && !wanting) {
+			wanting = true;
+			chip.wanted++;
+		}
+		bool hope = chip.closing != 0 ? waited < 1500 : chip.held ? waited < WANT_MS / 2 ||
+		    (waited < WANT_MS && now - chip.last > 100) : waited < 50;
+		bool off = chip.off;
+		pthread_mutex_unlock(&chip.lock);
+		if (error != EBUSY || !hope || off || stopping(d)) {
 			break;
 		}
 		usleep(10000);
+	}
+	if (wanting) {
+		pthread_mutex_lock(&chip.lock);
+		chip.wanted--;
+		pthread_mutex_unlock(&chip.lock);
 	}
 	if (error == 0 && ioctl(d->device, POPLAR_VIDEO_OPEN, &size) != 0) {
 		error = errno;
@@ -679,16 +767,105 @@ picture_give(struct decoder *d, bool *full)
 		chip_failed(d, "H.264 is refused", error);
 		return false;
 	}
+	kept_add(d, f);
+	chip_used();
 	pthread_mutex_lock(&d->lock);
 	d->under_way[d->flies] = d->waiting[0];
 	d->under_way[d->flies].since = ms_now();
-	free(d->under_way[d->flies].h264);
 	d->under_way[d->flies].h264 = NULL;
 	d->flies++;
 	d->waits--;
 	memmove(&d->waiting[0], &d->waiting[1], d->waits * sizeof(d->waiting[0]));
 	pthread_mutex_unlock(&d->lock);
 	return true;
+}
+
+/*
+ * What the chip has had since the last picture that needs no other, once more, and the pictures thrown away: then it can go
+ * on in the middle. False: it can not, and that is dealt with.
+ */
+static bool
+catch_up(struct decoder *d)
+{
+	const uint32_t all = d->keeps;
+	const uint64_t start = ms_now();
+	uint64_t heard = start;
+	uint32_t given = 0, ahead = 0;
+
+	if (d->lost || all == 0) {
+		SAY("%ux%u: goes on in the middle, and too much was before it\n", d->width, d->height);
+		device_close(d);
+		apples_from_here(d, false);
+		return false;
+	}
+	const uint64_t last = d->kept[all - 1].number;
+	for (bool there = false; !there;) {
+		if (stopping(d)) {
+			return false;
+		}
+		while (given < all && ahead < IN_CHIP) {
+			const struct kept *k = &d->kept[given];
+			struct poplar_video_data data = { .at = (uintptr_t)k->h264, .size = k->size, .time = k->number };
+			if (ioctl(d->device, POPLAR_VIDEO_DECODE, &data) != 0) {
+				int error = errno;
+				if (error == EAGAIN && ahead != 0) {
+					break;
+				}
+				chip_failed(d, "H.264 is refused the second time", error);
+				return false;
+			}
+			given++;
+			ahead++;
+		}
+		struct poplar_video_picture picture = { .wait = 10 };
+		if (ioctl(d->device, POPLAR_VIDEO_TAKE, &picture) != 0 || picture.state == POPLAR_VIDEO_END) {
+			chip_failed(d, "no picture the second time", errno);
+			return false;
+		}
+		uint64_t now = ms_now();
+		if (picture.state == POPLAR_VIDEO_PICTURE) {
+			heard = now;
+			/* (one that did not come does not count any more either) */
+			for (ahead = 0; ahead < given && d->kept[given - 1 - ahead].number > picture.time; ahead++) {
+			}
+			there = picture.time >= last;
+		} else if (now - heard > STALL_MS) {
+			chip_failed(d, "a picture does not come the second time", 0);
+			return false;
+		}
+		chip_used();
+	}
+	SAY("%ux%u: GOES ON, after %u pictures decoded again in %llu ms\n", d->width, d->height, all,
+	    (unsigned long long)(ms_now() - start));
+	return true;
+}
+
+/* Nothing to do, and the chip is ours: gives it up after a while. Under the lock, which is let go meanwhile. */
+static void
+idle(struct decoder *d, uint64_t since)
+{
+	struct timespec until;
+
+	pthread_mutex_lock(&chip.lock);
+	const bool wanted = chip.wanted != 0;
+	pthread_mutex_unlock(&chip.lock);
+	const uint64_t quiet = ms_now() - since;
+	if (quiet >= PARK_MS || (wanted && quiet >= YIELD_MS)) {
+		pthread_mutex_unlock(&d->lock);
+		SAY("%ux%u: GIVES THE CHIP UP, %s, without frames for %llu ms; %u kept, %u KB\n", d->width, d->height,
+		    wanted ? "another video wants it" : "paused", (unsigned long long)quiet, d->keeps, d->kept_bytes >> 10);
+		d->parked = true;
+		device_close(d);
+		pthread_mutex_lock(&d->lock);
+		return;
+	}
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_nsec += 50000000;
+	if (until.tv_nsec >= 1000000000) {
+		until.tv_nsec -= 1000000000;
+		until.tv_sec++;
+	}
+	(void)pthread_cond_timedwait(&d->changed, &d->lock, &until);
 }
 
 static void *
@@ -704,9 +881,14 @@ worker_main(void *argument)
 	for (;;) {
 		bool full = false;
 
+		const uint64_t since = ms_now();
 		pthread_mutex_lock(&d->lock);
 		while (!d->quit && d->waits == 0 && d->flies == 0) {
-			pthread_cond_wait(&d->changed, &d->lock);
+			if (d->opened) {
+				idle(d, since);
+			} else {
+				pthread_cond_wait(&d->changed, &d->lock);
+			}
 		}
 		bool quit = d->quit;
 		uint32_t waits = d->waits;
@@ -714,9 +896,16 @@ worker_main(void *argument)
 		if (quit) {
 			break;
 		}
-		if (!d->opened && !chip_open(d)) {
-			apples_from_here(d, true);
-			continue;
+		if (!d->opened) {
+			if (!chip_open(d)) {
+				apples_from_here(d, !d->parked);
+				continue;
+			}
+			/* (waiting[0] is there, and only we take it away) */
+			if (d->parked && !d->waiting[0].sync && !catch_up(d)) {
+				continue;
+			}
+			d->parked = false;
 		}
 		if (waits != 0 && !picture_give(d, &full)) {
 			continue;
@@ -734,6 +923,8 @@ worker_main(void *argument)
 		CFRelease(d->spare);
 		d->spare = NULL;
 	}
+	kept_forget(d);
+	free(d->kept);
 	int device = d->device;
 	if (device >= 0) {
 		pthread_mutex_lock(&chip.lock);
@@ -915,15 +1106,17 @@ chip_again(struct decoder *d)
 	}
 	d->asked = now;
 	pthread_mutex_lock(&chip.lock);
-	bool no = chip.off || chip.closing != 0;
+	bool no = chip.off || (chip.held && now - chip.last < YIELD_MS);
+	bool ours = chip.held || chip.closing != 0;
 	pthread_mutex_unlock(&chip.lock);
 	if (no) {
 		return;
 	}
-	int device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
+	int device = ours ? -1 : open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
 	if (device >= 0) {
-		/* the worker opens it anew: it is only known now that nobody has it */
-		close(device);
+		close(device);                  /* the worker opens it anew: now it is known that no other program has it */
+	}
+	if (ours || device >= 0) {
 		d->busy = false;
 		d->way = CHIP;
 	}

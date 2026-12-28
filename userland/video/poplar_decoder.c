@@ -1,6 +1,7 @@
 /*
- * iOS's H.264 decoder on the phone's video chip: a plug-in for VideoToolbox in mediaserverd, over /dev/poplar-video
- * (bsd/dev/sweet_poplar_video.c). It is registered for 'avc1' with a higher rating than Apple's H264SW, so it is asked first.
+ * iOS's H.264 and HEVC decoder on the phone's video chip: a plug-in for VideoToolbox in mediaserverd, over /dev/poplar-video
+ * (bsd/dev/sweet_poplar_video.c). It is registered for 'avc1' and 'hvc1' with a higher rating than Apple's H264SW and
+ * VCPHEVC, so it is asked first.
  *
  * Each decoder has one of Apple's inside, which is told of everything (properties, session, pixel buffers). The chip takes one
  * video at a time, 8 bits 4:2:0 without interlacing up to 1920x1088; Apple's decodes the rest, and goes on from the next
@@ -31,12 +32,13 @@
 extern void poplar_decoder_register(void);
 
 #define SAY(...) do { if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 400) { \
-	fprintf(stderr, "poplar-why: [10C.60] video: " __VA_ARGS__); } } while (0)
+	fprintf(stderr, "poplar-why: [10C.61] video: " __VA_ARGS__); } } while (0)
 static uint32_t said;
 
 #define IN_CHIP                 4u      /* frames under way at most */
 #define STALL_MS                1000u   /* a frame that takes longer does not come */
 #define BUSY_MS                 2000u   /* how often a video that Apple's decodes asks again for the chip */
+#define LEADING_MS              300u    /* a leading picture that takes longer was left out */
 #define PARK_MS                 15000u  /* a video without frames for so long gives the chip up */
 #define YIELD_MS                500u    /* and after so long when another one wants it */
 #define WANT_MS                 1200u   /* how long that one waits at most; half of it for one that is playing */
@@ -107,6 +109,8 @@ struct frame {
 	uint32_t size, flags;
 	uint64_t number, since;
 	bool sync;
+	bool anew;                              /* what was before it is gone: a jump */
+	bool leading;                           /* HEVC: may need pictures from before the last one that needs no other */
 };
 
 enum way { APPLES, CHIP, BROKEN };      /* BROKEN: Apple's from the next frame that needs no other */
@@ -122,6 +126,7 @@ struct decoder {
 	bool suited, busy, worker, quit, silent, gone, opened, held;
 	bool anew;                              /* Apple's has not heard of the format that the chip went on with */
 	int device;
+	uint32_t codec;                         /* 'avc1' or 'hvc1' */
 	uint32_t width, height;                 /* as coded */
 	uint64_t next, asked, heard;            /* frame number; when the chip was asked for; when it last gave something */
 	struct frame waiting[IN_CHIP], under_way[IN_CHIP];
@@ -130,8 +135,11 @@ struct decoder {
 		uint8_t *h264;
 		uint32_t size;
 		uint64_t number;
+		bool leading;
 	} *kept;
 	uint32_t keeps, kept_bytes;
+	bool fresh;                             /* the chip has had no picture yet */
+	bool skipping;                          /* it began at the last one that needs no other: no leading ones */
 	bool lost;                              /* that was too much to keep */
 	bool parked;                            /* the chip was given up in the middle of the video */
 	uint32_t waits, flies;
@@ -143,8 +151,8 @@ struct decoder {
 static struct {
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
-	uint32_t closing, failures, sessions, wanted;
-	bool off, held;
+	uint32_t closing, failures[2], sessions, wanted;
+	bool off[2], held;                      /* H.264, HEVC */
 	uint64_t last;                          /* when the one that holds it last had a frame */
 } chip = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
@@ -159,7 +167,19 @@ ms_now(void)
 	return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
 
-/* ---- the H.264 ---- */
+static bool
+is_hevc(const struct decoder *d)
+{
+	return d->codec == 'hvc1';
+}
+
+static const char *
+name_of(const struct decoder *d)
+{
+	return is_hevc(d) ? "HEVC" : "H.264";
+}
+
+/* ---- the H.264 and the HEVC ---- */
 
 struct bits {
 	const uint8_t *at;
@@ -212,13 +232,13 @@ golomb_signed(struct bits *b)
 	return value & 1 ? (int32_t)(value / 2 + 1) : -(int32_t)(value / 2);
 }
 
-/* A parameter set without its first byte and without the 3s that keep start codes out of it. */
+/* A parameter set without the `skip' bytes of its header and without the 3s that keep start codes out of it. */
 static size_t
-plain(const uint8_t *from, size_t size, uint8_t *to, size_t room)
+plain(const uint8_t *from, size_t size, size_t skip, uint8_t *to, size_t room)
 {
 	size_t n = 0;
 
-	for (size_t i = 1, zeros = 0; i < size && n < room; i++) {
+	for (size_t i = skip, zeros = 0; i < size && n < room; i++) {
 		if (zeros >= 2 && from[i] == 3) {
 			zeros = 0;
 			continue;
@@ -229,12 +249,21 @@ plain(const uint8_t *from, size_t size, uint8_t *to, size_t room)
 	return n;
 }
 
+static OSStatus
+set_get(CMFormatDescriptionRef format, size_t i, const uint8_t **set, size_t *size, size_t *sets, int *length)
+{
+	if (CMFormatDescriptionGetMediaSubType(format) == 'hvc1') {
+		return CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, set, size, sets, length);
+	}
+	return CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, set, size, sets, length);
+}
+
 /* The size of the coded pictures. False: nothing for the chip. */
 static bool
 sps_read(const uint8_t *sps, size_t size, uint32_t *width, uint32_t *height, uint32_t *cut_right, uint32_t *cut_bottom)
 {
 	uint8_t text[512];
-	struct bits b = { .at = text, .size = plain(sps, size, text, sizeof(text)) };
+	struct bits b = { .at = text, .size = plain(sps, size, 1, text, sizeof(text)) };
 	uint32_t profile = bits(&b, 8), cut_left = 0, cut_top = 0;
 
 	(void)bits(&b, 16);
@@ -297,9 +326,83 @@ sps_read(const uint8_t *sps, size_t size, uint32_t *width, uint32_t *height, uin
 	return *width >= 64 && *height >= 64 && *cut_right < *width && *cut_bottom < *height;
 }
 
+/* The same of HEVC: Main profile, or Main 10 with 8 bits after all. */
+static bool
+hevc_sps_read(const uint8_t *sps, size_t size, uint32_t *width, uint32_t *height, uint32_t *cut_right, uint32_t *cut_bottom)
+{
+	uint8_t text[512];
+	struct bits b = { .at = text, .size = plain(sps, size, 2, text, sizeof(text)) };
+	uint32_t layers, profile, cut_left = 0, cut_top = 0, has = 0;
+
+	if (size < 3 || (sps[0] >> 1 & 0x3f) != 33) {
+		return false;
+	}
+	(void)bits(&b, 4);
+	layers = bits(&b, 3);
+	(void)bits(&b, 1 + 3);
+	profile = bits(&b, 5);
+	(void)bits(&b, 32);
+	(void)bits(&b, 32);
+	(void)bits(&b, 16 + 8);
+	if (profile != 1 && profile != 2) {
+		return false;
+	}
+	for (uint32_t i = 0; i < layers; i++) {
+		has |= bits(&b, 2) << 2 * i;
+	}
+	for (uint32_t i = layers; layers != 0 && i < 8; i++) {
+		(void)bits(&b, 2);
+	}
+	for (uint32_t i = 0; i < layers; i++) {
+		b.bit += (has >> 2 * i & 2 ? 88 : 0) + (has >> 2 * i & 1 ? 8 : 0);
+	}
+	(void)golomb(&b);
+	if (golomb(&b) != 1) {
+		return false;                   /* not 4:2:0 */
+	}
+	*width = golomb(&b);
+	*height = golomb(&b);
+	*cut_right = *cut_bottom = 0;
+	if (bit(&b)) {
+		cut_left = golomb(&b);
+		*cut_right = golomb(&b) * 2;
+		cut_top = golomb(&b);
+		*cut_bottom = golomb(&b) * 2;
+	}
+	if (golomb(&b) != 0 || golomb(&b) != 0 || b.bad || cut_left != 0 || cut_top != 0) {
+		return false;                   /* not 8 bits */
+	}
+	return *width >= 64 && *height >= 64 && *width <= 1920 && *height <= 1920 && ((*width | *height) & 7) == 0 &&
+	    ((*width + 15) / 16) * ((*height + 15) / 16) <= 8160 && *cut_right < *width && *cut_bottom < *height;
+}
+
+static bool
+hevc_suits(CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
+{
+	size_t sets = 0, size = 0;
+	int length = 0;
+	const uint8_t *set = NULL;
+	uint32_t right = 0, bottom = 0, found = 0;
+
+	if (set_get(format, 0, &set, &size, &sets, &length) != 0 || (length != 1 && length != 2 && length != 4)) {
+		return false;
+	}
+	for (size_t i = 0; i < sets; i++) {
+		if (set_get(format, i, &set, &size, NULL, NULL) != 0 || size < 2) {
+			return false;
+		}
+		if ((set[0] >> 1 & 0x3f) == 33 && (found++ != 0 || !hevc_sps_read(set, size, width, height, &right, &bottom))) {
+			return false;
+		}
+	}
+	CMVideoDimensions shown = CMVideoFormatDescriptionGetDimensions(format);
+	return found == 1 && shown.width > 0 && shown.height > 0 && (uint32_t)shown.width == *width - right &&
+	    (uint32_t)shown.height == *height - bottom;
+}
+
 /* Is this a video for the chip? */
 static bool
-format_suits(CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
+format_suits(uint32_t codec, CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
 {
 	const uint8_t *set = NULL;
 	size_t size = 0, sets = 0;
@@ -307,8 +410,13 @@ format_suits(CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
 	uint32_t right, bottom;
 	CMVideoDimensions shown;
 
-	if (format == NULL || CMFormatDescriptionGetMediaSubType(format) != 'avc1' ||
-	    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, &set, &size, &sets, &length) != 0 || set == NULL ||
+	if (format == NULL || CMFormatDescriptionGetMediaSubType(format) != codec) {
+		return false;
+	}
+	if (codec == 'hvc1') {
+		return hevc_suits(format, width, height);
+	}
+	if (set_get(format, 0, &set, &size, &sets, &length) != 0 || set == NULL ||
 	    (length != 1 && length != 2 && length != 4) || !sps_read(set, size, width, height, &right, &bottom)) {
 		return false;
 	}
@@ -318,14 +426,14 @@ format_suits(CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
 	}
 	for (size_t i = 1; i < sets; i++) {
 		uint8_t text[256];
-		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &size, NULL, NULL) != 0 || size == 0) {
+		if (set_get(format, i, &set, &size, NULL, NULL) != 0 || size == 0) {
 			return false;
 		}
 		if ((set[0] & 0x1f) == 7) {
 			return false;           /* more than one kind of picture */
 		}
 		if ((set[0] & 0x1f) == 8) {
-			struct bits b = { .at = text, .size = plain(set, size, text, sizeof(text)) };
+			struct bits b = { .at = text, .size = plain(set, size, 1, text, sizeof(text)) };
 			(void)golomb(&b);
 			(void)golomb(&b);
 			(void)bits(&b, 2);
@@ -335,6 +443,43 @@ format_suits(CMFormatDescriptionRef format, uint32_t *width, uint32_t *height)
 		}
 	}
 	return true;
+}
+
+/* HEVC says itself what kind of picture it is. */
+static void
+hevc_look(struct frame *f)
+{
+	CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(f->sample);
+	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(f->sample);
+	size_t size = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
+	const uint8_t *set;
+	size_t set_size;
+	int length = 0;
+
+	f->sync = false;
+	if (format == NULL || set_get(format, 0, &set, &set_size, NULL, &length) != 0 || length < 1 || length > 4) {
+		return;
+	}
+	for (size_t at = 0; at + (size_t)length < size;) {
+		uint8_t head[5] = { 0 };
+		size_t part = 0;
+		if (CMBlockBufferCopyDataBytes(block, at, (size_t)length + 1, head) != 0) {
+			return;
+		}
+		for (int i = 0; i < length; i++) {
+			part = part << 8 | head[i];
+		}
+		uint32_t type = head[length] >> 1 & 0x3f;
+		if (part != 0 && type < 32) {
+			f->sync = type >= 16 && type <= 23;
+			f->leading = type == 8 || type == 9;    /* RASL */
+			return;
+		}
+		if (part > size - at - (size_t)length) {
+			return;
+		}
+		at += (size_t)length + part;
+	}
 }
 
 static bool
@@ -358,11 +503,11 @@ h264_make(struct frame *f)
 	int length = 0;
 
 	if (format == NULL || size == 0 || size > 8u << 20 ||
-	    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, &set, &set_size, &sets, &length) != 0 || length <= 0) {
+	    set_get(format, 0, &set, &set_size, &sets, &length) != 0 || length <= 0) {
 		return false;
 	}
 	for (size_t i = 0; f->sync && i < sets; i++) {
-		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &set_size, NULL, NULL) != 0) {
+		if (set_get(format, i, &set, &set_size, NULL, NULL) != 0) {
 			return false;
 		}
 		before += 4 + set_size;
@@ -371,7 +516,7 @@ h264_make(struct frame *f)
 	uint8_t *raw = malloc(size), *to = malloc(before + size + (length < 4 ? (4 - (size_t)length) * (size / ((size_t)length + 1) + 1) : 0));
 	bool good = raw != NULL && to != NULL && CMBlockBufferCopyDataBytes(block, 0, size, raw) == 0;
 	for (size_t i = 0; good && before != 0 && i < sets; i++) {
-		good = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &set_size, NULL, NULL) == 0 &&
+		good = set_get(format, i, &set, &set_size, NULL, NULL) == 0 &&
 		    n + 4 + set_size <= before;
 		if (good) {
 			memcpy(to + n, start, 4);
@@ -498,7 +643,8 @@ kept_add(struct decoder *d, const struct frame *f)
 		free(f->h264);
 		return;
 	}
-	d->kept[d->keeps++] = (struct kept){ .h264 = f->h264, .size = f->size, .number = f->number };
+	d->kept[d->keeps++] = (struct kept){ .h264 = f->h264, .size = f->size, .number = f->number,
+	    .leading = f->leading };
 	d->kept_bytes += f->size;
 }
 
@@ -534,8 +680,8 @@ device_close(struct decoder *d)
 	uint64_t before = ms_now();
 	close(d->device);
 	if (d->opened) {
-		SAY("%ux%u: %u pictures by the chip, %u dropped, the first after %llu ms, copying one %llu us; closed in %llu ms\n", d->width,
-		    d->height, d->pictures, d->dropped, (unsigned long long)d->first_ms,
+		SAY("%s %ux%u: %u pictures by the chip, %u dropped, the first after %llu ms, copying one %llu us; closed in %llu ms\n",
+		    name_of(d), d->width, d->height, d->pictures, d->dropped, (unsigned long long)d->first_ms,
 		    (unsigned long long)(d->pictures != 0 ? d->copied_us / d->pictures : 0), (unsigned long long)(ms_now() - before));
 	}
 	d->device = -1;
@@ -587,11 +733,11 @@ chip_failed(struct decoder *d, const char *why, int error)
 	struct frame f;
 
 	pthread_mutex_lock(&chip.lock);
-	bool off = ++chip.failures >= FAILURES;
-	chip.off = chip.off || off;
+	bool off = ++chip.failures[is_hevc(d)] >= FAILURES;
+	chip.off[is_hevc(d)] = chip.off[is_hevc(d)] || off;
 	pthread_mutex_unlock(&chip.lock);
-	SAY("%ux%u: THE CHIP FAILED: %s (errno %d), after %u pictures, %u under way; Apple's decoder goes on%s\n", d->width, d->height, why,
-	    error, d->pictures, d->flies, off ? ", and the chip is left alone from now on" : "");
+	SAY("%s %ux%u: THE CHIP FAILED: %s (errno %d), after %u pictures, %u under way; Apple's decoder goes on%s\n",
+	    name_of(d), d->width, d->height, why, error, d->pictures, d->flies, off ? ", and the chip is left alone for this kind from now on" : "");
 	while (frame_next(d, d->under_way, &d->flies, &f)) {
 		uint64_t number = f.number;
 		frame_drop(d, &f);
@@ -605,12 +751,13 @@ chip_failed(struct decoder *d, const char *why, int error)
 static bool
 chip_open(struct decoder *d)
 {
-	struct poplar_video_open size = { .codec = POPLAR_VIDEO_H264, .width = d->width, .height = d->height };
+	struct poplar_video_open size = { .codec = is_hevc(d) ? POPLAR_VIDEO_HEVC : POPLAR_VIDEO_H264,
+		 .width = d->width, .height = d->height };
 	uint64_t before = ms_now();
 	int error = 0;
 
 	pthread_mutex_lock(&chip.lock);
-	bool never = chip.off;
+	bool never = chip.off[is_hevc(d)];
 	pthread_mutex_unlock(&chip.lock);
 	if (never) {
 		return false;
@@ -631,7 +778,7 @@ chip_open(struct decoder *d)
 		}
 		bool hope = chip.closing != 0 ? waited < 1500 : chip.held ? waited < WANT_MS / 2 ||
 		    (waited < WANT_MS && now - chip.last > 100) : waited < 50;
-		bool off = chip.off;
+		bool off = chip.off[is_hevc(d)];
 		pthread_mutex_unlock(&chip.lock);
 		if (error != EBUSY || !hope || off || stopping(d)) {
 			break;
@@ -649,21 +796,22 @@ chip_open(struct decoder *d)
 	d->busy = error == EBUSY;
 	d->asked = ms_now();
 	if (error != 0) {
-		SAY("%ux%u: by Apple's decoder: the chip is %s (errno %d)\n", d->width, d->height, d->busy ? "busy with another video" :
-		    "NOT READY", error);
+		SAY("%s %ux%u: by Apple's decoder: the chip is %s (errno %d)\n", name_of(d), d->width, d->height,
+		    d->busy ? "busy with another video" : "NOT READY", error);
 		if (error == EIO || error == EPERM || error == EACCES || error == ENOENT) {
 			pthread_mutex_lock(&chip.lock);
-			chip.off = true;
+			chip.off[is_hevc(d)] = true;
 			pthread_mutex_unlock(&chip.lock);
 		}
 		device_close(d);
 		return false;
 	}
-	d->opened = true;
+	d->opened = d->fresh = true;
+	d->skipping = false;
 	d->pictures = d->dropped = 0;
 	d->first_ms = d->copied_us = 0;
 	d->start = ms_now();
-	SAY("%ux%u: BY THE CHIP, ready after %llu ms\n", d->width, d->height, (unsigned long long)(d->start - before));
+	SAY("%s %ux%u: BY THE CHIP, ready after %llu ms\n", name_of(d), d->width, d->height, (unsigned long long)(d->start - before));
 	return true;
 }
 
@@ -672,8 +820,13 @@ static bool
 picture_take(struct decoder *d, uint32_t wait)
 {
 	struct poplar_video_picture picture = { .wait = wait };
-	const bool wanted = !(d->under_way[0].flags & DECODE_NO_OUTPUT);
+	bool wanted = false;
 	int error = 0;
+
+	/* (the first of them may be one that does not come) */
+	for (uint32_t i = 0; i < d->flies; i++) {
+		wanted = wanted || !(d->under_way[i].flags & DECODE_NO_OUTPUT);
+	}
 
 	if (wanted) {
 		CVPixelBufferPoolRef pool = d->spare == NULL ? vt.pool(d->session) : NULL;
@@ -706,7 +859,15 @@ picture_take(struct decoder *d, uint32_t wait)
 		return false;
 	}
 	if (picture.state == POPLAR_VIDEO_NONE) {
-		if (ms_now() - d->under_way[0].since > STALL_MS) {
+		/* leading pictures of a place that was jumped to are left out by the chip, without a word */
+		while (d->flies != 0 && d->under_way[0].leading && ms_now() - d->under_way[0].since > LEADING_MS) {
+			struct frame f;
+			(void)frame_next(d, d->under_way, &d->flies, &f);
+			uint64_t number = f.number;
+			frame_drop(d, &f);
+			frame_done(d, number);
+		}
+		if (d->flies != 0 && ms_now() - d->under_way[0].since > STALL_MS) {
 			chip_failed(d, "a picture does not come", 0);
 			return false;
 		}
@@ -758,6 +919,20 @@ picture_give(struct decoder *d, bool *full)
 	struct poplar_video_data data = { .at = (uintptr_t)f->h264, .size = f->size, .time = f->number };
 
 	*full = false;
+	if (f->sync) {
+		d->skipping = d->fresh || f->anew;
+	} else if (f->leading && d->skipping) {
+		struct frame gone;
+		if (d->flies != 0) {
+			*full = true;           /* those before it come first */
+			return true;
+		}
+		(void)frame_next(d, d->waiting, &d->waits, &gone);
+		uint64_t number = gone.number;
+		frame_drop(d, &gone);
+		frame_done(d, number);
+		return true;
+	}
 	if (ioctl(d->device, POPLAR_VIDEO_DECODE, &data) != 0) {
 		int error = errno;
 		if (error == EAGAIN && d->flies != 0) {
@@ -767,6 +942,7 @@ picture_give(struct decoder *d, bool *full)
 		chip_failed(d, "H.264 is refused", error);
 		return false;
 	}
+	d->fresh = false;
 	kept_add(d, f);
 	chip_used();
 	pthread_mutex_lock(&d->lock);
@@ -787,13 +963,25 @@ picture_give(struct decoder *d, bool *full)
 static bool
 catch_up(struct decoder *d)
 {
-	const uint32_t all = d->keeps;
+	uint32_t all = 0;
 	const uint64_t start = ms_now();
 	uint64_t heard = start;
 	uint32_t given = 0, ahead = 0;
 
+	/* it begins at the first of them now: the leading ones after that can not be decoded, and nothing needs them */
+	for (uint32_t i = 0; i < d->keeps; i++) {
+		if (d->kept[i].leading) {
+			d->kept_bytes -= d->kept[i].size;
+			free(d->kept[i].h264);
+		} else {
+			d->kept[all++] = d->kept[i];
+		}
+	}
+	d->keeps = all;
+	d->fresh = false;
+	d->skipping = true;
 	if (d->lost || all == 0) {
-		SAY("%ux%u: goes on in the middle, and too much was before it\n", d->width, d->height);
+		SAY("%s %ux%u: goes on in the middle, and too much was before it\n", name_of(d), d->width, d->height);
 		device_close(d);
 		apples_from_here(d, false);
 		return false;
@@ -835,7 +1023,7 @@ catch_up(struct decoder *d)
 		}
 		chip_used();
 	}
-	SAY("%ux%u: GOES ON, after %u pictures decoded again in %llu ms\n", d->width, d->height, all,
+	SAY("%s %ux%u: GOES ON, after %u pictures decoded again in %llu ms\n", name_of(d), d->width, d->height, all,
 	    (unsigned long long)(ms_now() - start));
 	return true;
 }
@@ -852,7 +1040,7 @@ idle(struct decoder *d, uint64_t since)
 	const uint64_t quiet = ms_now() - since;
 	if (quiet >= PARK_MS || (wanted && quiet >= YIELD_MS)) {
 		pthread_mutex_unlock(&d->lock);
-		SAY("%ux%u: GIVES THE CHIP UP, %s, without frames for %llu ms; %u kept, %u KB\n", d->width, d->height,
+		SAY("%s %ux%u: GIVES THE CHIP UP, %s, without frames for %llu ms; %u kept, %u KB\n", name_of(d), d->width, d->height,
 		    wanted ? "another video wants it" : "paused", (unsigned long long)quiet, d->keeps, d->kept_bytes >> 10);
 		d->parked = true;
 		device_close(d);
@@ -1053,7 +1241,7 @@ decoder_start(object_ref self, object_ref session, CMVideoFormatDescriptionRef f
 		return status;
 	}
 	pthread_mutex_lock(&chip.lock);
-	bool off = chip.off;
+	bool off = chip.off[is_hevc(d)];
 	uint32_t number = ++chip.sessions;
 	pthread_mutex_unlock(&chip.lock);
 	d->session = session;
@@ -1061,11 +1249,11 @@ decoder_start(object_ref self, object_ref session, CMVideoFormatDescriptionRef f
 		CFRelease(d->format);
 	}
 	d->format = (CMVideoFormatDescriptionRef)CFRetain(format);
-	d->suited = format_suits(format, &d->width, &d->height);
+	d->suited = format_suits(d->codec, format, &d->width, &d->height);
 	d->way = d->suited && !off ? CHIP : APPLES;
 	if (d->way == APPLES) {
 		CMVideoDimensions shown = CMVideoFormatDescriptionGetDimensions(format);
-		SAY("session %u, %dx%d: by Apple's decoder: %s\n", number, shown.width, shown.height, off ? "the chip is off" :
+		SAY("session %u, %s %dx%d: by Apple's decoder: %s\n", number, name_of(d), shown.width, shown.height, off ? "the chip is off" :
 		    "not a kind for the chip");
 	}
 	return 0;
@@ -1085,7 +1273,7 @@ decoder_can_accept(object_ref self, CMFormatDescriptionRef format)
 		CFTypeRef range = CMFormatDescriptionGetExtension(d->format, kCMFormatDescriptionExtension_FullRangeVideo);
 		CFTypeRef other = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
 
-		if (!format_suits(format, &width, &height) || width != d->width || height != d->height ||
+		if (!format_suits(d->codec, format, &width, &height) || width != d->width || height != d->height ||
 		    (range == kCFBooleanTrue) != (other == kCFBooleanTrue)) {
 			return false;
 		}
@@ -1106,7 +1294,7 @@ chip_again(struct decoder *d)
 	}
 	d->asked = now;
 	pthread_mutex_lock(&chip.lock);
-	bool no = chip.off || (chip.held && now - chip.last < YIELD_MS);
+	bool no = chip.off[is_hevc(d)] || (chip.held && now - chip.last < YIELD_MS);
 	bool ours = chip.held || chip.closing != 0;
 	pthread_mutex_unlock(&chip.lock);
 	if (no) {
@@ -1128,6 +1316,11 @@ decoder_decode(object_ref self, object_ref frame, CMSampleBufferRef sample, uint
 	struct decoder *d = decoder_of(self);
 	struct frame f = { .frame = frame, .sample = sample, .flags = flags, .sync = is_sync(sample) };
 
+	if (is_hevc(d)) {
+		hevc_look(&f);
+	}
+	f.anew = CMGetAttachment(sample, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, NULL) == kCFBooleanTrue;
+
 	pthread_mutex_lock(&d->lock);
 	if (d->way == APPLES && f.sync) {
 		chip_again(d);
@@ -1137,7 +1330,7 @@ decoder_decode(object_ref self, object_ref frame, CMSampleBufferRef sample, uint
 	}
 	if (d->way == BROKEN && f.sync && !d->quit) {
 		d->way = APPLES;
-		SAY("%ux%u: Apple's decoder has taken over\n", d->width, d->height);
+		SAY("%s %ux%u: Apple's decoder has taken over\n", name_of(d), d->width, d->height);
 	}
 	if (d->way == APPLES) {
 		pthread_mutex_unlock(&d->lock);
@@ -1222,6 +1415,7 @@ decoder_create(uint32_t codec, CFAllocatorRef allocator, object_ref *to)
 	pthread_mutex_init(&d->lock, NULL);
 	pthread_cond_init(&d->changed, NULL);
 	d->inner = inner;
+	d->codec = codec;
 	d->device = -1;
 	*(struct decoder **)vt.storage(self) = d;
 	*to = self;
@@ -1272,8 +1466,9 @@ poplar_decoder_register(void)
 	const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("VTIsHardwareAccelerated"), CFSTR("VTRating") };
 	const void *values[] = { CFSTR("com.apple.videotoolbox.videodecoder.poplar"), kCFBooleanTrue, number };
 	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	OSStatus status = vt.enlist('avc1', info, decoder_create);
+	OSStatus status = vt.enlist('avc1', info, decoder_create), hevc = vt.enlist('hvc1', info, decoder_create);
 	CFRelease(info);
 	CFRelease(number);
-	SAY("the chip's decoder is %s for H.264 (%d)\n", status == 0 ? "REGISTERED" : "NOT registered", (int)status);
+	SAY("the chip's decoder is %s for H.264 (%d), %s for HEVC (%d)\n", status == 0 ? "REGISTERED" : "NOT registered", (int)status,
+	    hevc == 0 ? "REGISTERED" : "NOT registered", (int)hevc);
 }

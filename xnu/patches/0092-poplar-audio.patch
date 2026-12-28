@@ -3982,10 +3982,10 @@ index 0000000..2e15fa6
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..ab0ac32
+index 0000000..e987a8d
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,1766 @@
+@@ -0,0 +1,1769 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -4147,6 +4147,7 @@ index 0000000..ab0ac32
 +#define FLAG_HELD               0x200u          /* it still goes back to this picture: not to be written */
 +#define DECODER                 2u
 +#define H264                    2u
++#define HEVC                    0x2000u         /* 8 bits a colour: more would need pictures of another format */
 +#define VIDEO_DECODER_POWER     0xe0048u        /* 0: the inner core may work */
 +#define VIDEO_ENCODER_POWER     0xe004cu
 +#define WORK_SIZE               0x02800000u     /* for the H.264 and what the firmware works in */
@@ -5357,7 +5358,7 @@ index 0000000..ab0ac32
 +
 +/* Until it takes H.264 for pictures of this size. If it does not, the chip is to be shut down. */
 +static bool
-+session_open(uint32_t width, uint32_t height)
++session_open(uint32_t codec, uint32_t width, uint32_t height)
 +{
 +	memset(&session, 0, sizeof(session));
 +	session.width = width;
@@ -5374,7 +5375,7 @@ index 0000000..ab0ac32
 +		write_said(VIDEO_ENCODER_POWER, 0, "the encoder's core may work");
 +	}
 +	announce("a session is opened");
-+	COMMAND(COMMAND_OPEN, DECODER, H264);
++	COMMAND(COMMAND_OPEN, DECODER, codec);
 +	if (!session_wait(OPENED, 3000)) {
 +		return false;
 +	}
@@ -5523,7 +5524,9 @@ index 0000000..ab0ac32
 +static int
 +video_open(const struct poplar_video_open *wanted)
 +{
-+	if (wanted->codec != POPLAR_VIDEO_H264 || wanted->width < 64 || wanted->height < 64 || wanted->width > 4096 ||
++	const bool hevc = wanted->codec == POPLAR_VIDEO_HEVC;
++
++	if ((!hevc && wanted->codec != POPLAR_VIDEO_H264) || wanted->width < 64 || wanted->height < 64 || wanted->width > 4096 ||
 +	    wanted->height > 2304 || ((wanted->width | wanted->height) & 1) != 0) {
 +		return EINVAL;
 +	}
@@ -5542,8 +5545,8 @@ index 0000000..ab0ac32
 +	}
 +	uint64_t before = now_us();
 +	video.starts++;
-+	printf("SWEET VIDEO: [V3] [10C.59] start %u, for %ux%u\n", video.starts, wanted->width, wanted->height);
-+	bool good = chip_start() && session_open(wanted->width, wanted->height);
++	printf("SWEET VIDEO: [V3] [10C.61] start %u, for %s, %ux%u\n", video.starts, hevc ? "HEVC" : "H.264", wanted->width, wanted->height);
++	bool good = chip_start() && session_open(hevc ? HEVC : H264, wanted->width, wanted->height);
 +	printf("SWEET VIDEO: [V3] %s after %u ms\n", good ? "READY" : "NOT ready", (uint32_t)((now_us() - before) / 1000));
 +	if (!good) {
 +		session.failed = true;
@@ -5754,13 +5757,13 @@ index 0000000..ab0ac32
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.h b/bsd/dev/sweet_poplar_video.h
 new file mode 100644
-index 0000000..032da05
+index 0000000..4f3be3d
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +/*
-+ * /dev/poplar-video: H.264 decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
-+ * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the H.264 of one
++ * /dev/poplar-video: H.264 and HEVC decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
++ * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the bytes of one
 + * picture after another, with start codes (DECODE: EAGAIN while the chip has enough; no bytes are the end), and takes the
 + * pictures in the order in which they were decoded (TAKE), as NV12 to its own memory. After a jump: FLUSH.
 + */
@@ -5772,6 +5775,7 @@ index 0000000..032da05
 +
 +#define POPLAR_VIDEO_DEVICE     "/dev/poplar-video"
 +#define POPLAR_VIDEO_H264       0x61766331u     /* 'avc1' */
++#define POPLAR_VIDEO_HEVC       0x68766331u     /* 'hvc1' */
 +
 +struct poplar_video_open {
 +	uint32_t codec, width, height, reserved;

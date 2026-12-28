@@ -1,6 +1,6 @@
 /*
- * /dev/poplar-video: H.264 decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
- * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the H.264 of one
+ * /dev/poplar-video: H.264 and HEVC decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
+ * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the bytes of one
  * picture after another, with start codes (DECODE: EAGAIN while the chip has enough; no bytes are the end), and takes the
  * pictures in the order in which they were decoded (TAKE), as NV12 to its own memory. After a jump: FLUSH.
  */
@@ -12,6 +12,7 @@
 
 #define POPLAR_VIDEO_DEVICE     "/dev/poplar-video"
 #define POPLAR_VIDEO_H264       0x61766331u     /* 'avc1' */
+#define POPLAR_VIDEO_HEVC       0x68766331u     /* 'hvc1' */
 
 struct poplar_video_open {
 	uint32_t codec, width, height, reserved;

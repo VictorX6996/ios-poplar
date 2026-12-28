@@ -74,5 +74,6 @@ struct poplar_video_pace { uint32_t bits, rate; };      /* as above; 0: as it is
 #define POPLAR_VIDEO_ENCODE     _IOW('v', 6, struct poplar_video_source)
 #define POPLAR_VIDEO_TAKE_CODED _IOWR('v', 7, struct poplar_video_coded)
 #define POPLAR_VIDEO_PACE       _IOW('v', 8, struct poplar_video_pace)
+#define POPLAR_VIDEO_DARK       _IOR('v', 9, uint32_t)          /* 1: the screen is off */
 
 #endif /* _SWEET_POPLAR_VIDEO_H_ */

@@ -4197,12 +4197,13 @@ static const char masking_fragment[] =
  *   for four and for six samples are of that kind; for this one the OpenGL ES renderer has none.)
  *   Drawn as it was given, one sample in the middle, four pixels of the sixty-four made the one:
  *   what is blurred after that shimmers when it moves.
+ *   The corners have no colour here: CoreAnimation leaves what was in that memory before. Multiplied by it (until
+ *   Stage 10C.65), what is behind the badges of the home screen's editing had another colour each picture.
  */
 static const char box_fragment[] =
     "#version 300 es\n"
     "uniform lowp sampler2D texture0;\n"
     "uniform highp vec2 places[4];\n"
-    "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "out lowp vec4 result;\n"
     "void main() {\n"
@@ -4212,7 +4213,7 @@ static const char box_fragment[] =
     "    sum += texture(texture0, middle + places[i]) + texture(texture0, middle - places[i]);\n"
     "    sum += texture(texture0, middle + places[i] * vec2(1., -1.)) + texture(texture0, middle + places[i] * vec2(-1., 1.));\n"
     "  }\n"
-    "  result = color * sum * .0625;\n"
+    "  result = sum * .0625;\n"
     "}\n";
 
 static void *ca_context;                /* CoreAnimation's GLContext */

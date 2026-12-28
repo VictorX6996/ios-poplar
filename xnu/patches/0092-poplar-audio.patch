@@ -2,10 +2,10 @@ Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: 
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
-index 0000000..e6c49b3
+index 0000000..577fbb7
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_adsp.c
-@@ -0,0 +1,4020 @@
+@@ -0,0 +1,4034 @@
 +/*
 + * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
 + *
@@ -2300,7 +2300,7 @@ index 0000000..e6c49b3
 +#define CUT_LEAST               240u            /* 5 to 20 ms are left out at a time: a wave or some of them */
 +#define CUT_MOST                960u
 +#define CUT_BLEND               384u            /* 8 ms: one place becomes the other */
-+#define CUT_PERIODS             8u              /* ... once in so many periods, 160 ms */
++#define CUT_PERIODS             100u            /* ... once in so many periods, 2 s; at 160 ms it was heard as a faster song */
 +#define MUSIC_QUEUED            5u              /* periods with the DSP, 100 ms */
 +#define MUSIC_SILENT            8               /* samples no larger are silence */
 +#define PORT_REFUSALS           5u
@@ -2317,6 +2317,7 @@ index 0000000..e6c49b3
 +	uint32_t volume;                        /* a factor in Q30 */
 +	bool flowing;
 +	bool behind;                            /* more waits than should: it is caught up with */
++	bool present;                           /* what waited is left out at once: a video goes on, and its pictures do not wait */
 +	uint32_t whole;                         /* periods since something was left out */
 +	uint32_t gaps, skipped, cuts, lost;
 +} queue = { .volume = GUARD_ONE };
@@ -2450,6 +2451,7 @@ index 0000000..e6c49b3
 + * `count' frames; silence for what is not there. Sound that waited for the amplifiers (Stage 10C.30; it was dropped
 + * before, and a short one with it) is late by as long. It is caught up with (Stage 10C.64; for 2 s only silence was left
 + * out, and then all of it at once, which was heard after each pause): silence at once, else a few waves now and then.
++ * With a video (Stage 10C.65) nothing is late: it begins where the video is, before anything was heard.
 + */
 +static void
 +queue_take(int16_t *frames, uint32_t count)
@@ -2457,6 +2459,14 @@ index 0000000..e6c49b3
 +	uint32_t tail = queue.tail, there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - tail, cut = 0;
 +	bool writes = now_ms() - __atomic_load_n(&queue.written, __ATOMIC_RELAXED) <= 100;
 +
++	if (queue.present) {
++		queue.present = false;
++		if (there > RING_START + count) {
++			queue.skipped += there - RING_START - count;
++			tail += there - RING_START - count;
++			there = RING_START + count;
++		}
++	}
 +	queue.behind = there > (queue.behind ? RING_START + 2 * count : RING_MOST);
 +	while (queue.behind && there >= RING_START + 2 * count && queue_silent(tail, count)) {
 +		tail += count;
@@ -3749,6 +3759,8 @@ index 0000000..e6c49b3
 +
 +static uint64_t started_at;             /* ms */
 +
++extern bool poplar_video_playing(void);         /* sweet_poplar_video.c */
++
 +/* The stream never ends by itself; the amplifiers are only on while there is something to hear. */
 +static bool
 +music_play(uint32_t handle)
@@ -3782,11 +3794,13 @@ index 0000000..e6c49b3
 +			if (good) {
 +				guard.volume = 0;
 +				queue.behind = true;
++				queue.present = poplar_video_playing();
 +				music.looked = music.told = now_ms();
 +				music.open = true;
 +				if (++music.starts <= 20 || music.starts % 50 == 0) {
-+					printf("SWEET ADSP: [SPK5] sound: the amplifiers are on, for the %u. time, after %u ms\n", music.starts,
-+					    (uint32_t)(now_ms() - now));
++					printf("SWEET ADSP: [SPK5] sound: the amplifiers are on, for the %u. time, after %u ms; [10C.65] %u frames wait%s\n",
++					    music.starts, (uint32_t)(now_ms() - now), __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - queue.tail,
++					    queue.present ? ", a video plays: on from the present" : "");
 +				}
 +			}
 +		} else if (!wanted && amps_powered) {
@@ -4028,10 +4042,10 @@ index 0000000..e6c49b3
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..1a15cdf
+index 0000000..45b55eb
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,2111 @@
+@@ -0,0 +1,2131 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded or made for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -6012,6 +6026,19 @@ index 0000000..1a15cdf
 +static LCK_GRP_DECLARE(video_group, "poplar_video");
 +static LCK_MTX_DECLARE(video_lock, &video_group);
 +static bool device_taken;
++static uint64_t decoded_at;                     /* ms: when a program last had something to decode */
++
++extern volatile uint32_t sweet_screen_off;      /* sweet_cpufreq.c */
++extern bool poplar_video_playing(void);
++
++/* For the sound, which waits for nothing then (sweet_poplar_adsp.c). A paused video gives nothing to decode. */
++bool
++poplar_video_playing(void)
++{
++	uint64_t at = __atomic_load_n(&decoded_at, __ATOMIC_RELAXED), now = now_us() / 1000;
++
++	return at != 0 && now - MIN(at, now) < 700;
++}
 +
 +static int
 +device_open(__unused dev_t device, __unused int flags, __unused int type, __unused struct proc *p)
@@ -6096,6 +6123,13 @@ index 0000000..1a15cdf
 +	if (request == POPLAR_VIDEO_TAKE_CODED) {
 +		return device_coded((struct poplar_video_coded *)(void *)data);
 +	}
++	if (request == POPLAR_VIDEO_DARK) {
++		*(uint32_t *)(void *)data = sweet_screen_off != 0;
++		return 0;
++	}
++	if (request == POPLAR_VIDEO_OPEN || request == POPLAR_VIDEO_DECODE) {
++		__atomic_store_n(&decoded_at, now_us() / 1000, __ATOMIC_RELAXED);
++	}
 +	lck_mtx_lock(&video_lock);
 +	if (request == POPLAR_VIDEO_ENCODE_OPEN) {
 +		error = video_encode_open((const struct poplar_video_encode *)(const void *)data);
@@ -6145,10 +6179,10 @@ index 0000000..1a15cdf
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.h b/bsd/dev/sweet_poplar_video.h
 new file mode 100644
-index 0000000..4d7d74e
+index 0000000..43ecf05
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,79 @@
 +/*
 + * /dev/poplar-video: H.264 and HEVC decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
 + * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the bytes of one
@@ -6225,5 +6259,6 @@ index 0000000..4d7d74e
 +#define POPLAR_VIDEO_ENCODE     _IOW('v', 6, struct poplar_video_source)
 +#define POPLAR_VIDEO_TAKE_CODED _IOWR('v', 7, struct poplar_video_coded)
 +#define POPLAR_VIDEO_PACE       _IOW('v', 8, struct poplar_video_pace)
++#define POPLAR_VIDEO_DARK       _IOR('v', 9, uint32_t)          /* 1: the screen is off */
 +
 +#endif /* _SWEET_POPLAR_VIDEO_H_ */

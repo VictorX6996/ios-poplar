@@ -6,6 +6,7 @@
  * - PosterBoard: redirects Metal-only MercuryPoster hero wallpaper to CollectionsPoster
  *   with the device default wallpaper when matching selectors are present.
  * - locationd: refuses the FairPlay (Mescal) signer that waits on fairplayd for ever.
+ * - replayd: writes down why a screen recording is not saved.
  * - dasd: ignores a widget budget date left behind by a boot that ran in 1970.
  * - backboardd: starts libEDR (EDRServerStartService) eagerly, hooks
  *   -[BLControl findBacklight] to retry -[BLControl findDisplays] on BLControl's
@@ -2114,6 +2115,235 @@ cache_slide_find(void)
 	return true;
 }
 
+/*
+ * Stage 10C.65, screen recording: pictures come, and nothing is saved. In replayd every AVAssetWriter fails before its first
+ * picture, and a new one is made for the next; the alert says no more than that. So its error is written down with those under
+ * it, and with them what CoreMedia signals inside meanwhile, in replayd and in mediaserverd: it keeps the last one of each
+ * process with their count (_figRecordLastSignaledErrorInfo), which is only read here.
+ */
+#define FN_FIG_SIGNAL_ERROR     0x1915c2638UL   /* FigSignalErrorAt: says whether the two below are where they should be */
+#define FIG_LAST_ERROR          0x1e1ddd7c8UL   /* int32_t */
+#define FIG_ERROR_COUNT         0x1e1ddd928UL
+#define SIGNALS                 24
+
+static bool
+signals_there(void)
+{
+	return cache_slide_find() && (uintptr_t)dlsym(RTLD_DEFAULT, "FigSignalErrorAt") == FN_FIG_SIGNAL_ERROR + cache_slide;
+}
+
+static void *
+signals_watch(void *who)
+{
+	const volatile int32_t *last = (const volatile int32_t *)(FIG_LAST_ERROR + cache_slide);
+	const volatile uint32_t *count = (const volatile uint32_t *)(FIG_ERROR_COUNT + cache_slide);
+	struct { int32_t error; unsigned times; } seen[SIGNALS];
+	const uint32_t first = *count;
+	uint32_t before = first;
+	unsigned kinds = 0, more = 0;
+
+	for (unsigned turn = 0; turn < 24000; turn++) {
+		const uint32_t now = *count;
+		if (now != before) {
+			const int32_t error = *last;
+			unsigned i = 0;
+
+			before = now;
+			while (i < kinds && seen[i].error != error) {
+				i++;
+			}
+			if (i == kinds && kinds < SIGNALS) {
+				seen[kinds].error = error;
+				seen[kinds++].times = 0;
+			}
+			if (i < SIGNALS) {
+				seen[i].times++;
+			} else {
+				more++;
+			}
+		}
+		usleep(250);
+	}
+	fprintf(stderr, "poplar-why: [10C.65] recorder: %s: CoreMedia signalled %u errors, %u kinds seen, %u more\n", (const char *)who,
+	    before - first, kinds, more);
+	for (unsigned i = 0; i < kinds; i++) {
+		fprintf(stderr, "poplar-why: [10C.65] recorder: %s: ERROR %d, seen %u times\n", (const char *)who, seen[i].error, seen[i].times);
+	}
+	return NULL;
+}
+
+/* Four times in a process: the test of the encoder at the start is one, and more than one try is written down. */
+static void
+signals_begin(const char *who)
+{
+	static uint64_t ends;
+	static unsigned times;
+	pthread_t thread;
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	uint64_t was = __atomic_load_n(&ends, __ATOMIC_RELAXED);
+
+	if (now < was || times >= 4 || !__atomic_compare_exchange_n(&ends, &was, now + 15000000000ull, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	times++;
+	if (!signals_there()) {
+		fprintf(stderr, "poplar-why: [10C.65] recorder: %s: CoreMedia's errors are NOT where they should be\n", who);
+	} else if (pthread_create(&thread, NULL, signals_watch, (void *)(uintptr_t)who) == 0) {
+		pthread_detach(thread);
+	}
+}
+
+static unsigned recorder_lines;
+
+/* What an object says of itself, in lines the kernel does not cut. */
+static void
+recorder_say(const char *what, id object)
+{
+	id text = object != nil ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description")) : nil;
+	const char *all = text != nil ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+	char line[161];
+
+	if (all == NULL) {
+		all = "nothing";
+	}
+	for (unsigned part = 0; part < 6 && (*all != '\0' || part == 0); part++) {
+		size_t n = 0;
+		for (; n < sizeof(line) - 1 && all[n] != '\0'; n++) {
+			line[n] = all[n] >= ' ' && all[n] < 127 ? all[n] : ' ';
+		}
+		line[n] = '\0';
+		all += n;
+		if (__atomic_fetch_add(&recorder_lines, 1, __ATOMIC_RELAXED) < 120) {
+			fprintf(stderr, "poplar-why: [10C.65] recorder: %s%s: %s\n", what, part != 0 ? " ..." : "", line);
+		}
+	}
+}
+
+/* An error and what is under it. */
+static void
+recorder_error(const char *what, id error)
+{
+	for (unsigned depth = 0; depth < 5 && error != nil; depth++) {
+		id domain = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("domain"));
+		id info = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("userInfo"));
+		const char *name = domain != nil ? ((const char *(*)(id, SEL))objc_msgSend)(domain, sel_registerName("UTF8String")) : NULL;
+		CFStringRef key = CFStringCreateWithCString(NULL, "NSUnderlyingError", kCFStringEncodingUTF8);
+
+		if (__atomic_fetch_add(&recorder_lines, 1, __ATOMIC_RELAXED) < 120) {
+			fprintf(stderr, "poplar-why: [10C.65] recorder: %s: ERROR, %u deep: %s %ld\n", what, depth, name != NULL ? name : "?",
+			    ((long (*)(id, SEL))objc_msgSend)(error, sel_registerName("code")));
+		}
+		if (depth == 0) {
+			recorder_say(what, info);
+		}
+		error = info != nil && key != NULL ? ((id (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("objectForKey:"), (id)key) : nil;
+		if (key != NULL) {
+			CFRelease(key);
+		}
+	}
+}
+
+static id (*writer_init_was)(id, SEL, id, id, id *);
+static BOOL (*writer_start_was)(id, SEL);
+static id (*input_init_was)(id, SEL, id, id, CFTypeRef);
+static void (*recorder_setup_was)(id, SEL, id);
+static unsigned writer_inits, writer_starts, input_inits, recorder_setups;
+
+static long
+writer_status(id writer)
+{
+	return writer != nil ? ((long (*)(id, SEL))objc_msgSend)(writer, sel_registerName("status")) : -1;
+}
+
+static bool
+recorder_few(unsigned *times)
+{
+	const unsigned n = __atomic_fetch_add(times, 1, __ATOMIC_RELAXED);
+
+	return n < 3 || n == 100;
+}
+
+static id
+writer_init(id self, SEL _cmd, id url, id type, id *error)
+{
+	id own = nil, *to = error != NULL ? error : &own;
+	id made = writer_init_was(self, _cmd, url, type, to);
+
+	if (recorder_few(&writer_inits) || made == nil) {
+		recorder_say(made != nil ? "a writer is made for" : "NO WRITER IS MADE for", url);
+		if (made == nil) {
+			recorder_error("making the writer", *to);
+		}
+	}
+	return made;
+}
+
+static BOOL
+writer_start(id self, SEL _cmd)
+{
+	const bool few = recorder_few(&writer_starts);
+
+	signals_begin("replayd");
+	const BOOL good = writer_start_was(self, _cmd);
+	if (few) {
+		fprintf(stderr, "poplar-why: [10C.65] recorder: startWriting, the %u. time: %s, status %ld (1 writes, 3 FAILED)\n", writer_starts,
+		    good ? "yes" : "NO", writer_status(self));
+		if (!good || writer_status(self) == 3) {
+			recorder_error("startWriting", ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")));
+		}
+	}
+	return good;
+}
+
+static id
+input_init(id self, SEL _cmd, id type, id settings, CFTypeRef hint)
+{
+	if (__atomic_fetch_add(&input_inits, 1, __ATOMIC_RELAXED) < 3) {
+		recorder_say("an input of the kind", type);
+		recorder_say("its settings", settings);
+	}
+	return input_init_was(self, _cmd, type, settings, hint);
+}
+
+/* Called again for each picture while the writer before has failed: that one says why here, whenever it failed. */
+static void
+recorder_setup(id self, SEL _cmd, id handler)
+{
+	id writer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("assetWriter"));
+
+	if (recorder_few(&recorder_setups) && writer != nil) {
+		fprintf(stderr, "poplar-why: [10C.65] recorder: a new writer is wanted, the one before has status %ld\n", writer_status(writer));
+		recorder_error("the writer before", ((id (*)(id, SEL))objc_msgSend)(writer, sel_registerName("error")));
+	}
+	recorder_setup_was(self, _cmd, handler);
+}
+
+static void
+replayd_fixes(void)
+{
+	const struct { const char *class, *method; IMP ours; void *was; } all[] = {
+		{ "AVAssetWriter", "initWithURL:fileType:error:", (IMP)writer_init, &writer_init_was },
+		{ "AVAssetWriter", "startWriting", (IMP)writer_start, &writer_start_was },
+		{ "AVAssetWriterInput", "initWithMediaType:outputSettings:sourceFormatHint:", (IMP)input_init, &input_init_was },
+		{ "RPMovieWriter", "setUpAssetWriterWithHandler:", (IMP)recorder_setup, &recorder_setup_was },
+	};
+	unsigned there = 0;
+
+	for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+		Class class = objc_getClass(all[i].class);
+		Method method = class != Nil ? class_getInstanceMethod(class, sel_registerName(all[i].method)) : NULL;
+
+		if (method == NULL) {
+			fprintf(stderr, "poplar-why: [10C.65] recorder: -[%s %s] NOT FOUND\n", all[i].class, all[i].method);
+			continue;
+		}
+		*(IMP *)all[i].was = method_getImplementation(method);
+		method_setImplementation(method, all[i].ours);
+		there++;
+	}
+	fprintf(stderr, "poplar-why: [10C.65] recorder: replayd is watched, %u of 4\n", there);
+}
+
 struct vfb_state { uint32_t state, frames; bool processor, plug; };
 
 static void *
@@ -2165,6 +2395,7 @@ capture_begins(void)
 	static unsigned times;
 	pthread_t thread;
 
+	signals_begin("mediaserverd");
 	if (__atomic_test_and_set(&running, __ATOMIC_ACQUIRE)) {
 		return;
 	}
@@ -2319,6 +2550,10 @@ poplar_inject_init(void)
 	}
 	if (name != NULL && strcmp(name, "sharingd") == 0) {
 		sharingd_fixes();
+		return;
+	}
+	if (name != NULL && strcmp(name, "replayd") == 0) {
+		replayd_fixes();
 		return;
 	}
 	if (name != NULL && strcmp(name, "locationd") == 0) {

@@ -40,7 +40,8 @@ static uint32_t said;
 #define STALL_MS                1000u   /* a frame that takes longer does not come */
 #define BUSY_MS                 2000u   /* how often a video that Apple's decodes asks again for the chip */
 #define LEADING_MS              300u    /* a leading picture that takes longer was left out */
-#define PARK_MS                 15000u  /* a video without frames for so long gives the chip up */
+#define PARK_MS                 300000u /* a video without frames for so long gives the chip up: going on takes over a second then */
+#define PARK_DARK_MS            15000u  /* ... and after so long with the screen off */
 #define YIELD_MS                500u    /* and after so long when another one wants it */
 #define WANT_MS                 1200u   /* how long that one waits at most; half of it for one that is playing */
 #define CLAIM_MS                700u    /* an encoder waits so long at most for a picture that needs no other */
@@ -1091,10 +1092,14 @@ idle(struct decoder *d, uint64_t since)
 	const bool wanted = chip.wanted != 0;
 	pthread_mutex_unlock(&chip.lock);
 	const uint64_t quiet = ms_now() - since;
-	if (quiet >= PARK_MS || (wanted && quiet >= YIELD_MS)) {
+	uint32_t dark = 0;
+	if (quiet >= PARK_DARK_MS && ioctl(d->device, POPLAR_VIDEO_DARK, &dark) != 0) {
+		dark = 1;
+	}
+	if (quiet >= PARK_MS || dark != 0 || (wanted && quiet >= YIELD_MS)) {
 		pthread_mutex_unlock(&d->lock);
 		SAY("%s %ux%u: GIVES THE CHIP UP, %s, without frames for %llu ms; %u kept, %u KB\n", name_of(d), d->width, d->height,
-		    wanted ? "another video wants it" : "paused", (unsigned long long)quiet, d->keeps, d->kept_bytes >> 10);
+		    wanted ? "another video wants it" : dark != 0 ? "the screen is off" : "paused", (unsigned long long)quiet, d->keeps, d->kept_bytes >> 10);
 		d->parked = true;
 		device_close(d);
 		pthread_mutex_lock(&d->lock);

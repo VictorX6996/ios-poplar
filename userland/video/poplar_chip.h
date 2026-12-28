@@ -11,4 +11,5 @@ extern void chip_release(int device);
 extern void chip_used(void);
 
 extern void poplar_encoder_register(void);
+extern void poplar_encoder_list(void);
 #endif

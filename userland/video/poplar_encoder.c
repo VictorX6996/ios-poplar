@@ -1038,6 +1038,45 @@ encoder_create(uint32_t codec, CFAllocatorRef allocator, object_ref *to)
 	return 0;
 }
 
+static OSStatus
+encoder_enlist(create_fn create)
+{
+	int rating = 1000;
+	CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &rating);
+	CFStringRef name = CFSTR("com.apple.videotoolbox.videoencoder.h264.poplar");
+	const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("EncoderID"), CFSTR("EncoderName"), CFSTR("VTIsHardwareAccelerated"),
+		CFSTR("IsHardwareAccelerated"), CFSTR("VTRating") };
+	const void *values[] = { name, name, CFSTR("H.264 (the phone's video chip)"), kCFBooleanTrue, kCFBooleanTrue, number };
+	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	OSStatus status = vt.enlist('avc1', info, create);
+
+	CFRelease(info);
+	CFRelease(number);
+	return status;
+}
+
+static OSStatus
+encoder_elsewhere(uint32_t codec, CFAllocatorRef allocator, object_ref *to)
+{
+	(void)codec;
+	(void)allocator;
+	*to = NULL;
+	SAY("asked for in a program that has it in its list only: NO\n");
+	return NO_ENCODER;
+}
+
+/*
+ * For a program that writes films: AVFoundation looks for 'avc1' in the program's own list of encoders (VTCopyVideoEncoderList()) before
+ * it asks mediaserverd to write, and says -11834 without it. Encoding stays mediaserverd's: nothing is made here.
+ */
+void
+poplar_encoder_list(void)
+{
+	vt.enlist = (OSStatus (*)(uint32_t, CFDictionaryRef, create_fn))dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+	const OSStatus status = vt.enlist != NULL ? encoder_enlist(encoder_elsewhere) : NO_ENCODER;
+	SAY("[10C.66] H.264 is %s in this program's own list (%d)\n", status == 0 ? "PUT" : "NOT put", (int)status);
+}
+
 /* (the device is there: poplar_decoder_register() has looked) */
 void
 poplar_encoder_register(void)
@@ -1069,15 +1108,6 @@ poplar_encoder_register(void)
 			return;
 		}
 	}
-	int rating = 1000;
-	CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &rating);
-	CFStringRef name = CFSTR("com.apple.videotoolbox.videoencoder.h264.poplar");
-	const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("EncoderID"), CFSTR("EncoderName"), CFSTR("VTIsHardwareAccelerated"),
-		CFSTR("IsHardwareAccelerated"), CFSTR("VTRating") };
-	const void *values[] = { name, name, CFSTR("H.264 (the phone's video chip)"), kCFBooleanTrue, kCFBooleanTrue, number };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	OSStatus status = vt.enlist('avc1', info, encoder_create);
-	CFRelease(info);
-	CFRelease(number);
+	const OSStatus status = encoder_enlist(encoder_create);
 	SAY("the chip's encoder is %s for H.264 (%d)\n", status == 0 ? "REGISTERED" : "NOT registered", (int)status);
 }

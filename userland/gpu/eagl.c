@@ -4336,27 +4336,20 @@ static const char halve_fragment[] =
  * With the function's second number set (inputNormalizeEdges, it seems), what the blur drew in
  * from outside the picture -- nothing, transparent -- is made up for by dividing by the opacity,
  * as the edges of an ordinary blur are.
- * The colour's opacity is the blurring layer's (Spotlight's strip fades so while the gesture that
- * dismisses Search is under way), and CoreAnimation puts what this draws on the screen as it is,
- * without blending: so the opacity is how much of the blur is shown over the picture itself, not a
- * darkening. Multiplied in, the strip went dark with it -- to a quarter, in four frames, at each
- * start of that gesture -- and stayed dark whenever the gesture ended between two of the window
- * server's renderings of the strip: it reuses the last one until what is behind the strip changes
- * (the dark strip in Search, rc.jobs.strip).
+ * The corners have no colour here either (see box_fragment): variable_masked_blur_surface() writes their places and their two
+ * coordinates, and gives the function no opacity among its numbers. Until Stage 10C.66 what was in that memory before was taken
+ * for the layer's opacity: the strip at the top of Maps was there, faint or gone.
  */
 static const char vblur_draw_vertex[] =
     "#version 300 es\n"
     "uniform highp mat4 vertex_matrix;\n"
     "in highp vec4 vertex_position;\n"
-    "in lowp vec4 vertex_color;\n"
     "in highp vec2 vertex_texcoord0;\n"
     "in highp vec2 vertex_texcoord1;\n"
-    "out lowp vec4 color;\n"
     "out highp vec2 texcoord;\n"
     "out highp vec2 maskcoord;\n"
     "void main() {\n"
     "  gl_Position = vertex_matrix * vertex_position;\n"
-    "  color = vertex_color;\n"
     "  texcoord = vertex_texcoord0;\n"
     "  maskcoord = vertex_texcoord1;\n"
     "}\n";
@@ -4372,7 +4365,6 @@ static const char vblur_fragment[] =
     "uniform int levels;\n"
     "uniform highp float normalize_edges;\n"
     "uniform int paint;\n"
-    "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "in highp vec2 maskcoord;\n"
     "out highp vec4 result;\n"
@@ -4393,13 +4385,9 @@ static const char vblur_fragment[] =
     "  int k = int(floor(lod));\n"
     "  highp vec4 c = mix(level(k, at), level(min(k + 1, levels - 1), at), lod - float(k));\n"
     "  if (normalize_edges > 0.5) {\n"
-    "    c = c.a > 0.004 ? vec4(c.rgb / c.a, 1.0) : vec4(0.0);\n"
-    "    highp vec4 sharp = texture(level0, at);\n"
-    "    sharp = sharp.a > 0.004 ? vec4(sharp.rgb / sharp.a, 1.0) : c;\n"
-    "    result = vec4(mix(sharp.rgb, c.rgb, color.a), 1.0);\n"
-    "  } else {\n"
-    "    result = color * c;\n"
+    "    c = vec4(c.a > 0.004 ? c.rgb / c.a : vec3(0.0), 1.0);\n"
     "  }\n"
+    "  result = c;\n"
     "  if (paint != 0) {\n"
     "    highp float t = m;\n"
     "    result = vec4(t, 0.25 * c.g, 1.0 - t, 1.0);\n"

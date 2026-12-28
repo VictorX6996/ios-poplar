@@ -2085,6 +2085,7 @@ sharingd_fixes(void)
 
 /* userland/video/poplar_decoder.c */
 extern void poplar_decoder_register(void);
+extern void poplar_encoder_list(void);        /* poplar_encoder.c */
 extern void (*poplar_encoder_began)(void);     /* poplar_encoder.c */
 
 /*
@@ -2281,8 +2282,10 @@ writer_init(id self, SEL _cmd, id url, id type, id *error)
 static BOOL
 writer_start(id self, SEL _cmd)
 {
+	static pthread_once_t listed = PTHREAD_ONCE_INIT;
 	const bool few = recorder_few(&writer_starts);
 
+	pthread_once(&listed, poplar_encoder_list);
 	signals_begin("replayd");
 	const BOOL good = writer_start_was(self, _cmd);
 	if (few) {

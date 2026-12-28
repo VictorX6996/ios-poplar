@@ -30,7 +30,7 @@ As of **2026-12-28** the phone boots to the **iOS home screen** on its four Gold
 | Battery | Gauge, charging and USB-PD at 5 V and 9 V |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
-| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, (`adsp=5`). It uses Sony's own equalizer settings for each speaker and the same 12 dB boost as Android, with a limiter against distortion and overload. The volume buttons follow Android's volume curve, and the sound is turned down if an amplifier gets hot. It is ready about 2 seconds after iOS starts |
+| Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, (`adsp=5`). It uses Sony's own equalizer settings for each speaker and the same 12 dB boost as Android, with a limiter against distortion and overload. The volume buttons follow Android's volume curve, and the sound is turned down if an amplifier gets hot. It is ready before the lock screen appears |
 | Video | The phone's own video chip (Venus) decodes **H.264 and HEVC** for iOS, up to 1080p, so the CPU no longer has to. Apps get it through VideoToolbox, with a plug-in of ours. **Making** H.264 with the chip, for screen recording and export, is written but not tested on the phone yet |
 | Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages also runs and fetches its sources, but the easy install below does not include it: its pack is made separately with `tools/mk-jb.py` |
 

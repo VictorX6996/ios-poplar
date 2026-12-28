@@ -30,7 +30,7 @@ Tính đến **28/12/2026**, máy khởi động được vào **màn hình chí
 | Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V |
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
-| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x (`adsp=5`). Dùng đúng bộ chỉnh âm (EQ) của Sony cho từng loa và mức tăng 12 dB như Android, kèm bộ giới hạn để tránh méo tiếng và quá tải. Phím âm lượng theo đường cong âm lượng của Android, và máy tự giảm tiếng nếu mạch khuếch đại bị nóng. Loa sẵn sàng khoảng 2 giây sau khi iOS bắt đầu chạy |
+| Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x (`adsp=5`). Dùng đúng bộ chỉnh âm (EQ) của Sony cho từng loa và mức tăng 12 dB như Android, kèm bộ giới hạn để tránh méo tiếng và quá tải. Phím âm lượng theo đường cong âm lượng của Android, và máy tự giảm tiếng nếu mạch khuếch đại bị nóng. Loa sẵn sàng trước khi màn hình khoá hiện ra |
 | Video | Chip video riêng của máy (Venus) giải mã **H.264 và HEVC** cho iOS, tối đa 1080p, nên CPU không phải làm việc này nữa. Ứng dụng dùng chip qua VideoToolbox, nhờ một plug-in của dự án. Phần **nén** H.264 bằng chip, dùng khi quay màn hình và xuất video, đã viết xong nhưng chưa thử trên máy |
 | Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus cũng chạy và tải được nguồn, nhưng phần cài đặt dễ dàng bên dưới không kèm theo Sileo: gói này được tạo riêng bằng `tools/mk-jb.py` |
 

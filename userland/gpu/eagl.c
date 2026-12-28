@@ -465,8 +465,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  */
 static int blit_targets = 1;
 static int fresh_pictures = 1;          /* a label's picture is new each time it is cleared (nothing_read(), clear_now()) */
-static bool trials;                     /* backboardd with boot-arg gltrial=1 (trial_choose()) */
-extern unsigned poplar_trial;           /* Mesa's, a5xx/fd5_gmem.c */
+extern bool poplar_no_tile_loads;       /* Mesa's, a5xx/fd5_gmem.c */
 static int shrink_targets;              /* backboardd: the kernel has buffers of the panel's size for the display's surfaces (panel_draw()) */
 static uint32_t panel_ids[2];
 static int target_rgba = 1;             /* boot-arg gltarget_bgra=1: 0 (keep GL_RGBA so a5xx 2D BLIT2D handles glCopyTexSubImage2D) */
@@ -1927,30 +1926,6 @@ frame_begin(struct eagl *e)
 }
 
 /*
- * Maps' panels vanish for a picture. With the boot argument gltrial=1 the way to draw is chosen between two pictures by the
- * minute the status bar shows, and the kernel counts the pictures with the dashes that come with it (Stage 10C.67,
- * SweetFramebuffer.cpp, sweet_say_dashes()). The minute modulo 4 is 0: as before; 1: always in tiles (a pass of up to five
- * draws goes past them otherwise); 2: never in tiles where that can be; 3: as before, but all is waited for and the caches
- * emptied before a tile is loaded. Not it (Stage 10C.57): waits around the read cache, visibility streams, the savings of
- * 10C.46 and 10C.47.
- */
-static void
-trial_choose(void)
-{
-	static const struct { unsigned mesa; const char *name; } ways[] = { { 0, "as before" }, { 3, "always in tiles" },
-		{ 5, "without tiles" }, { 6, "all waited for and emptied before a load" } };
-	static time_t said;
-	time_t minute = time(NULL) / 60;
-
-	if (!trials || minute == said) {
-		return;
-	}
-	said = minute;
-	poplar_trial = ways[minute % 4].mesa;
-	say("poplar-why: [10C.67] minute %u, way %u: %s\n", (unsigned)(minute % 60), (unsigned)(minute % 4), ways[minute % 4].name);
-}
-
-/*
  * glFlush, glFinish: what was drawn must be where the display takes it from. `finished`: the
  * library has been waited for already.
  */
@@ -2022,7 +1997,6 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
-	trial_choose();
 	badge_picture_ends(e);
 	folder_frame(e);
 	picture_ends(e, after, after - before);
@@ -8240,8 +8214,13 @@ install(void)
 		samples.off = strstr(arguments, "glsamples=1") == NULL;
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
 		fresh_pictures = strstr(arguments, "glfresh=0") == NULL;
-		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "gltrial=1") != NULL) {
-			trials = true;
+		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "glloads=1") == NULL) {
+			/*
+			 * Maps' panels vanished for a picture whenever a pass loaded into the tiles what the one before had drawn
+			 * (Stage 10C.67's trial: gone only without tiles, there with every wait and flush). glloads=1: as it was.
+			 */
+			poplar_no_tile_loads = true;
+			say("poplar-why: [10C.69] what is there is drawn on in memory, not loaded into tiles\n");
 		}
 		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "badge=1") != NULL) {
 			badge.frames = calloc(BADGE_FRAMES, sizeof(*badge.frames));

@@ -223,18 +223,15 @@
  
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -138,9 +138,25 @@
+@@ -138,9 +138,22 @@
  fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
-+   extern unsigned poplar_trial; /* a5xx/fd5_gmem.c */
++   extern bool poplar_no_tile_loads; /* a5xx/fd5_gmem.c */
 +
-+   /* (poplar, 10C.62) one of the ways that are tried: always in tiles */
-+   if (poplar_trial == 3)
-+      return false;
-+   /* (10C.67) and without tiles, whatever a stock driver prefers */
-+   if (poplar_trial == 5)
-+      return !batch->cleared && pfb->samples <= 1;
++   /* (poplar, 10C.69) a pass that goes on with a picture is drawn straight into memory, whatever its size */
++   if (poplar_no_tile_loads && !batch->cleared && pfb->samples <= 1)
++      return true;
 +   unsigned gmem_reason = batch->gmem_reason;
 +   unsigned max_draws = 5;
 +
@@ -624,23 +621,14 @@
     u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
-@@ -35,6 +35,8 @@
- /* XXX this should go away, needed for 'struct winsys_handle' */
- #include "frontend/drm_driver.h"
- 
-+extern unsigned poplar_trial; /* (poplar) a5xx/fd5_gmem.c */
-+
- /**
-  * Go through the entire state and see if the resource is bound
-  * anywhere. If it is, mark the relevant state as dirty. This is
-@@ -1626,6 +1628,19 @@
+@@ -1626,6 +1626,19 @@
              fd_dirty_resource(ctx, prsc, FD_DIRTY_FRAMEBUFFER, true);
           }
        }
 +#ifdef __APPLE__
 +   } else if (rsc->track->batch_mask && !rsc->b.is_shared &&
 +              !(prsc->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
-+              !rsc->stencil && !rsc->is_replacement && !rsc->lrz && poplar_trial != 4) {
++              !rsc->stencil && !rsc->is_replacement && !rsc->lrz) {
 +      /* (poplar) Batches that are not flushed read what was in it, and are to go on reading that.
 +       * New memory for what comes, as for a mapping that discards a whole resource: they stay open,
 +       * and what is drawn into it next does not have to wait for them. CoreAnimation makes each
@@ -655,23 +643,22 @@
     rsc->valid = false;
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
-@@ -240,9 +240,15 @@ emit_msaa(struct fd_ringbuffer *ring, uint32_t nr_samples)
+@@ -240,9 +240,14 @@ emit_msaa(struct fd_ringbuffer *ring, uint32_t nr_samples)
                            A5XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE));
  }
  
-+/* (poplar, 10C.57) Which of the ways to draw is tried this minute: libpoplar-gl.dylib (eagl.c) sets it. */
-+__attribute__((visibility("default"))) unsigned poplar_trial = 0;
++/* (poplar, 10C.69) Passes that begin with what a picture holds do not load it into the tiles: such a load now and then
++ * got older memory, and Maps' panels were gone for a picture. libpoplar-gl.dylib (eagl.c) sets it, in backboardd.
++ */
++__attribute__((visibility("default"))) bool poplar_no_tile_loads = false;
 +
  static bool
  use_hw_binning(struct fd_batch *batch)
  {
-+   if (poplar_trial == 2)
-+      return false;
-+
     const struct fd_gmem_stateobj *gmem = batch->gmem_state;
  
     /* workaround: Like on a3xx, hw binning and scissor optimization
-@@ -399,6 +405,19 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+@@ -399,6 +404,13 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
     OUT_PKT4(ring, REG_A5XX_VFD_POWER_CNTL, 1);
     OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* VFD_POWER_CNTL */
  
@@ -680,18 +667,12 @@
 +    */
 +   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
 +   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
-+   /* (10C.67) one of the ways that are tried: everything is waited for and emptied before a load */
-+   if (poplar_trial == 6) {
-+      fd5_event_write(batch, ring, CACHE_FLUSH_TS, true);
-+      fd5_cache_flush(batch, ring);
-+      OUT_PKT7(ring, CP_WAIT_FOR_ME, 0);
-+   }
 +   fd_reset_wfi(batch);
 +
     /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
     fd_wfi(batch, ring);
     OUT_PKT4(ring, REG_A5XX_RB_CCU_CNTL, 1);
-@@ -691,6 +710,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+@@ -691,6 +703,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
  
     fd5_emit_lrz_flush(batch, ring);
  
@@ -705,35 +686,3 @@
     fd5_cache_flush(batch, ring);
     fd5_set_render_mode(batch->ctx, ring, BYPASS);
  }
---- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
-+++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
-@@ -90,9 +90,19 @@ fd5_emit_get_fp(struct fd5_emit *emit)
-    return emit->fs;
- }
- 
-+extern unsigned poplar_trial;
-+static inline void fd5_event_write(struct fd_batch *batch, struct fd_ringbuffer *ring,
-+                                   enum vgt_event_type evt, bool timestamp);
-+
- static inline void
- fd5_cache_flush(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
- {
-+   /* (poplar) The registers below act at once, whatever is still on its way through that cache. */
-+   if (poplar_trial == 1) {
-+      fd5_event_write(batch, ring, CACHE_FLUSH_TS, true);
-+      fd_reset_wfi(batch);
-+      fd_wfi(batch, ring);
-+   }
-    fd_reset_wfi(batch);
-    OUT_PKT4(ring, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
-    OUT_RING(ring, 0x00000000); /* UCHE_CACHE_INVALIDATE_MIN_LO */
-@@ -101,6 +111,9 @@ fd5_cache_flush(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
-    OUT_RING(ring, 0x00000000); /* UCHE_CACHE_INVALIDATE_MAX_HI */
-    OUT_RING(ring, 0x00000012); /* UCHE_CACHE_INVALIDATE */
-    fd_wfi(batch, ring);
-+   if (poplar_trial == 1) {
-+      OUT_PKT7(ring, CP_WAIT_FOR_ME, 0);
-+   }
- }
- 
- static inline void

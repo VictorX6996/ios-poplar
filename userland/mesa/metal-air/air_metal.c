@@ -1882,6 +1882,11 @@ fail:
 
 static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on the context) */
 
+/* freedreno_draw.c, Stage 10C.69: a picture read by the shaders that draw into it */
+extern unsigned fd_in_place_barrier;
+bool fd_in_place_begin(struct pipe_context *pctx);
+void fd_in_place_draw(struct pipe_context *pctx, bool next);
+
 void
 rwa_fetch_counts(struct rwa_fetch_counts *out)
 {
@@ -9758,6 +9763,212 @@ rwa_half_test(struct rwa_device *device, char *out, size_t out_size)
    return rc;
 }
 
+/* rwa_in_place_test's fragment stage: what is there with its channels moved on by one, and a little added.
+ * Drawn N times, each reads what the one before it wrote, or the result is wrong. */
+static nir_shader *
+in_place_test_fragment(const nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "in_place_test");
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   color->data.location = FRAG_RESULT_DATA0;
+   b.shader->num_outputs = 1;
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2)));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   BITSET_SET(b.shader->info.textures_used, 0);
+   BITSET_SET(b.shader->info.textures_used_by_txf, 0);
+   b.shader->info.num_textures = 1;
+   nir_store_var(&b, color, nir_vec4(&b, nir_channel(&b, &tex->def, 1), nir_channel(&b, &tex->def, 2),
+                                     nir_fadd_imm(&b, nir_channel(&b, &tex->def, 0), 5 / 255.0),
+                                     nir_imm_float(&b, 1.0f)), 0xf);
+   return b.shader;
+}
+
+/*
+ * Stage 10C.69, once, before the first pass that would do so: whether this GPU reads what it has just drawn
+ * from memory, inside one render without tiles. Two attachments are cleared to colours of their own and the
+ * first is drawn over 30 times, each time from itself, in whole and in halves: as the phone's pictures are
+ * laid out, as wide colour is, and linear. The lighter barrier first, then the heavier. The barrier that
+ * gave no wrong pixel (it is used from then on), or 0: the copies stay. What was found is in `out`.
+ */
+unsigned
+rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
+{
+   enum { SIZE = 256, DRAWS = 30, ROUNDS = 3 };
+   static const struct { enum pipe_format format; unsigned bind; } kinds[] = {
+      { PIPE_FORMAT_B8G8R8A8_UNORM, 0 }, { PIPE_FORMAT_R16G16B16A16_FLOAT, 0 },
+      { PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_BIND_LINEAR },
+   };
+   static const float first[2][4] = { { 16 / 255.0f, 64 / 255.0f, 128 / 255.0f, 1.0f },
+                                      { 200 / 255.0f, 100 / 255.0f, 50 / 255.0f, 1.0f } };
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_screen *screen = device->screen;
+   size_t used = 0;
+   unsigned good = 0;
+
+   out[0] = 0;
+   if (device->software)
+      return 0;
+
+   nir_shader *vs = quad_vertex_shader(device->nir_options, 0);
+   nir_shader *fs = in_place_test_fragment(screen->nir_options[MESA_SHADER_FRAGMENT]);
+   if (vs)
+      finalize_for_gallium(vs, screen);
+   finalize_for_gallium(fs, screen);
+   struct pipe_shader_state vt = { .type = PIPE_SHADER_IR_NIR, .ir.nir = vs };
+   struct pipe_shader_state ft = { .type = PIPE_SHADER_IR_NIR, .ir.nir = fs };
+   struct pipe_blend_state bs = { .independent_blend_enable = 1, .max_rt = 1 };
+   bs.rt[0].colormask = PIPE_MASK_RGBA;
+   void *vcso = vs ? pipe->create_vs_state(pipe, &vt) : NULL, *fcso = pipe->create_fs_state(pipe, &ft);
+   void *blend = pipe->create_blend_state(pipe, &bs);
+   void *dsa = pipe->create_depth_stencil_alpha_state(pipe, &(struct pipe_depth_stencil_alpha_state){ 0 });
+   void *rast = pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
+      .half_pixel_center = 1, .bottom_edge_rule = 1, .cull_face = PIPE_FACE_NONE, .line_width = 1.0f,
+      .point_size = 1.0f, .depth_clip_near = 1, .depth_clip_far = 1, .scissor = 1 });
+   void *velem = pipe->create_vertex_elements_state(pipe, 1, &(struct pipe_vertex_element){
+      .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
+   struct pipe_resource *vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
+                                                   sizeof(rwa_quad_verts));
+   if (!vcso || !fcso || !blend || !dsa || !rast || !velem || !vbuf) {
+      snprintf(out, out_size, "not made: vs %d fs %d", vcso != NULL, fcso != NULL);
+      goto done;
+   }
+   pipe_buffer_write(pipe, vbuf, 0, sizeof(rwa_quad_verts), rwa_quad_verts);
+
+   for (unsigned barrier = 1; barrier <= 2 && !good; barrier++) {
+      unsigned bad = 0, missing = 0;
+
+      fd_in_place_barrier = barrier;
+      for (unsigned run = 0; run < ARRAY_SIZE(kinds) * ROUNDS; run++) {
+         const enum pipe_format format = kinds[run % ARRAY_SIZE(kinds)].format;
+         const unsigned bind = kinds[run % ARRAY_SIZE(kinds)].bind | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+         struct pipe_resource *res[2] = { probe_make(screen, format, SIZE, SIZE, 0, bind),
+                                          probe_make(screen, format, SIZE, SIZE, 0, bind) };
+         struct pipe_framebuffer_state fb = { .width = SIZE, .height = SIZE, .nr_cbufs = 2, .samples = 1 };
+         unsigned wrong[2] = { 0, 0 };
+
+         for (unsigned i = 0; i < 2; i++) {
+            fb.cbufs[i].texture = res[i];
+            fb.cbufs[i].format = format;
+         }
+         if (!res[0] || !res[1]) {
+            missing++;
+            goto next;
+         }
+         pipe->set_framebuffer_state(pipe, &fb);
+         pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+            .scale = { SIZE / 2.0f, SIZE / -2.0f, 1.0f }, .translate = { SIZE / 2.0f, SIZE / 2.0f, 0.0f } });
+         pipe->bind_blend_state(pipe, blend);
+         pipe->bind_depth_stencil_alpha_state(pipe, dsa);
+         pipe->bind_rasterizer_state(pipe, rast);
+         pipe->bind_vs_state(pipe, vcso);
+         pipe->bind_fs_state(pipe, fcso);
+         struct pipe_vertex_buffer vb = { 0 };
+         pipe_resource_reference(&vb.buffer.resource, vbuf);
+         pipe->bind_vertex_elements_state(pipe, velem);
+         pipe->set_vertex_buffers(pipe, 1, &vb);
+         if (!fd_in_place_begin(pipe)) {
+            missing++;
+         } else {
+            struct pipe_sampler_view tmpl;
+            u_sampler_view_default_template(&tmpl, res[0], format);
+            struct pipe_sampler_view *view = pipe->create_sampler_view(pipe, res[0], &tmpl);
+
+            for (unsigned i = 0; i < 2; i++) {
+               union pipe_color_union color;
+               memcpy(color.f, first[i], sizeof(color.f));
+               pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &color, 0.0, 0);
+            }
+            void *sampler = null_sampler(device);
+            pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+            pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+            for (unsigned n = 0; n < DRAWS; n++) {
+               const unsigned parts = n % 3 == 2 ? 2 : 1;
+               for (unsigned part = 0; part < parts; part++) {
+                  const struct pipe_draw_info info = {
+                     .mode = MESA_PRIM_TRIANGLE_STRIP, .index_bounds_valid = true, .max_index = 3, .instance_count = 1,
+                  };
+                  const struct pipe_draw_start_count_bias count = { .count = 4 };
+                  pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
+                     .minx = part * SIZE / 2, .maxx = parts == 1 ? SIZE : (part + 1) * SIZE / 2, .maxy = SIZE });
+                  fd_in_place_draw(pipe, true);
+                  pipe->draw_vbo(pipe, &info, 0, NULL, &count, 1);
+                  fd_in_place_draw(pipe, false);
+               }
+            }
+            pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+            pipe_sampler_view_reference(&view, NULL);
+         }
+         pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+
+         for (unsigned i = 0; i < 2; i++) {
+            struct pipe_transfer *xfer = NULL;
+            struct pipe_box box;
+            u_box_2d(0, 0, SIZE, SIZE, &box);
+            const uint8_t *map = pipe->texture_map(pipe, res[i], 0, PIPE_MAP_READ, &box, &xfer);
+
+            for (unsigned y = 0; map && y < SIZE; y++) {
+               static float px[SIZE][4];
+               util_format_unpack_rgba(format, px, map + y * (size_t)xfer->stride, SIZE);
+               for (unsigned x = 0; x < SIZE; x++)
+                  for (unsigned c = 0; c < 3; c++)
+                     if (!(fabsf(px[x][c] - first[i][c] - (i == 0 ? DRAWS / 3 * 5 / 255.0f : 0.0f)) < 1.6f / 255)) {
+                        wrong[i]++;
+                        break;
+                     }
+            }
+            if (map)
+               pipe->texture_unmap(pipe, xfer);
+            else
+               missing++;
+         }
+         bad += wrong[0] + wrong[1];
+         if ((wrong[0] || wrong[1]) && used < out_size - 1) {
+            int n = snprintf(out + used, out_size - used, "[barrier %u %s%s: wrong %u drawn, %u cleared of %u] ", barrier,
+                             util_format_short_name(format), bind & PIPE_BIND_LINEAR ? " linear" : "", wrong[0],
+                             wrong[1], SIZE * SIZE);
+            used = MIN2(used + (size_t)MAX2(n, 0), out_size - 1);
+         }
+      next:
+         pipe_resource_reference(&res[0], NULL);
+         pipe_resource_reference(&res[1], NULL);
+      }
+      if (!bad && !missing)
+         good = barrier;
+      else if (missing && used < out_size - 1) {
+         int n = snprintf(out + used, out_size - used, "[barrier %u: %u not run] ", barrier, missing);
+         used = MIN2(used + (size_t)MAX2(n, 0), out_size - 1);
+      }
+   }
+done:
+   pipe->bind_vs_state(pipe, NULL);
+   pipe->bind_fs_state(pipe, NULL);
+   if (vcso)
+      pipe->delete_vs_state(pipe, vcso);
+   if (fcso)
+      pipe->delete_fs_state(pipe, fcso);
+   pipe->bind_blend_state(pipe, NULL);
+   pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+   pipe->bind_rasterizer_state(pipe, NULL);
+   if (blend)
+      pipe->delete_blend_state(pipe, blend);
+   if (dsa)
+      pipe->delete_depth_stencil_alpha_state(pipe, dsa);
+   if (rast)
+      pipe->delete_rasterizer_state(pipe, rast);
+   /* (the vertex elements stay: freedreno reads the ones that are bound without asking whether there are any) */
+   pipe_resource_reference(&vbuf, NULL);
+   return good;
+}
+
 /* A texture whose contents a pass does not start from (MTLLoadActionDontCare) or does not keep
  * (MTLStoreActionDontCare): what is
  * drawn and not yet flushed is not written back to memory, nor read in again. Gallium forgets the
@@ -9787,6 +9998,55 @@ rwa_render_touches(const struct rwa_render *render)
       if (render->color_writes >> (4 * i) & 0xf)
          mask |= 1u << i;
    return mask;
+}
+
+/* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
+ * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
+ * integer attachment the bits of the float land in the right place when the colour
+ * is zero, which is the one air_run uses.
+ *
+ * Depth and stencil are each their own pointer and so their own load action, because
+ * a pass that clears the depth and keeps the stencil is ordinary and one action for
+ * both would be a lie about one of them. Gallium takes all three in one call with a
+ * mask, and a mask of nothing means no clear at all -- which is three load actions
+ * of Load and the case where this does nothing.
+ */
+static void
+draw_clears(struct pipe_context *pipe, const struct rwa_draw *draw, unsigned bound)
+{
+   union pipe_color_union clear;
+   unsigned mask = 0;
+   for (unsigned c = 0; c < 4; c++)
+      clear.f[c] = draw->clear_color ? draw->clear_color[c] : 0.0f;
+   if (draw->clear_color)
+      mask |= PIPE_CLEAR_COLOR;
+   /* An aspect is cleared only if the attachment has it: clearing the stencil of a
+    * Depth32Float buffer is a caller's mistake, but Gallium's clear would either
+    * ignore it or touch a plane that is not there, and neither is worth finding out
+    * at a draw. The format decides, and the format was checked at creation.
+    */
+   if (draw->clear_depth && draw->depth && format_has_depth(draw->depth->res->format))
+      mask |= PIPE_CLEAR_DEPTH;
+   if (draw->clear_stencil && draw->depth &&
+       format_has_stencil(draw->depth->res->format))
+      mask |= PIPE_CLEAR_STENCIL;
+   /* each attachment its own load action and colour (clear_colors), the old single
+    * colour for all of them otherwise */
+   if (draw->clear_colors) {
+      mask &= ~PIPE_CLEAR_COLOR;
+      for (unsigned i = 0; i < bound && i < 8; i++) {
+         if (!(draw->clear_mask & (1u << i)))
+            continue;
+         union pipe_color_union one;
+         for (unsigned c = 0; c < 4; c++)
+            one.f[c] = draw->clear_colors[i][c];
+         pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
+      }
+   }
+   if (mask)
+      pipe->clear(pipe, mask, 0xffffffff, 0xff, NULL, &clear,
+                  draw->clear_depth ? (double)*draw->clear_depth : 0.0,
+                  draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
 }
 
 int
@@ -10258,6 +10518,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct pipe_box fetch_boxes[8] = { 0 };
    const unsigned clears = draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0;
    int rc = -1;
+   /* 10C.69: the pass is drawn without tiles, and its shaders read the attachments themselves. Its
+    * clears come first, and as rectangles: what the shaders read of a cleared attachment is the clear. */
+   const bool in_place = draw->in_place && !device->software && fd_in_place_begin(pipe);
+   if (in_place)
+      draw_clears(pipe, draw, bound);
    fetch_resolved_drop(device, clears);
    for (unsigned i = 0; i < 8 && i < draw->color_count; i++)
       if ((clears & (1u << i)) && draw->color[i])
@@ -10285,6 +10550,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             say(why, why_size, "no view of colour attachment %u's resolved copy", i);
             goto unbind;
          }
+         continue;
+      }
+      if (in_place) {
+         struct pipe_sampler_view vt;
+         u_sampler_view_default_template(&vt, src, TEXFMT(draw->color[i]));
+         vt.target = PIPE_TEXTURE_2D;
+         vt.u.tex.first_level = vt.u.tex.last_level = level;
+         vt.u.tex.first_layer = vt.u.tex.last_layer = layer;
+         fetch_views[i] = pipe->create_sampler_view(pipe, src, &vt);
+         if (!fetch_views[i]) {
+            say(why, why_size, "no view of colour attachment %u for its framebuffer fetch", i);
+            goto unbind;
+         }
+         fetch_counts.in_place++;
          continue;
       }
       struct pipe_resource tmpl = {
@@ -10354,55 +10633,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   &vbound, why, why_size) != 0)
       goto unbind;
 
-   /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
-    * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
-    * integer attachment the bits of the float land in the right place when the colour
-    * is zero, which is the one air_run uses.
-    *
-    * Depth and stencil are each their own pointer and so their own load action, because
-    * a pass that clears the depth and keeps the stencil is ordinary and one action for
-    * both would be a lie about one of them. Gallium takes all three in one call with a
-    * mask, and a mask of nothing means no clear at all -- which is three load actions
-    * of Load and the case where this does nothing.
-    */
-   {
-      union pipe_color_union clear;
-      unsigned mask = 0;
-      for (unsigned c = 0; c < 4; c++)
-         clear.f[c] = draw->clear_color ? draw->clear_color[c] : 0.0f;
-      if (draw->clear_color)
-         mask |= PIPE_CLEAR_COLOR;
-      /* An aspect is cleared only if the attachment has it: clearing the stencil of a
-       * Depth32Float buffer is a caller's mistake, but Gallium's clear would either
-       * ignore it or touch a plane that is not there, and neither is worth finding out
-       * at a draw. The format decides, and the format was checked at creation.
-       */
-      if (draw->clear_depth && draw->depth && format_has_depth(draw->depth->res->format))
-         mask |= PIPE_CLEAR_DEPTH;
-      if (draw->clear_stencil && draw->depth &&
-          format_has_stencil(draw->depth->res->format))
-         mask |= PIPE_CLEAR_STENCIL;
-      /* each attachment its own load action and colour (clear_colors), the old single
-       * colour for all of them otherwise */
-      if (draw->clear_colors) {
-         mask &= ~PIPE_CLEAR_COLOR;
-         for (unsigned i = 0; i < bound && i < 8; i++) {
-            if (!(draw->clear_mask & (1u << i)))
-               continue;
-            union pipe_color_union one;
-            for (unsigned c = 0; c < 4; c++)
-               one.f[c] = draw->clear_colors[i][c];
-            pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
-         }
-      }
-      if (mask)
-         pipe->clear(pipe, mask, 0xffffffff, 0xff, NULL, &clear,
-                     draw->clear_depth ? (double)*draw->clear_depth : 0.0,
-                     draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
-   }
+   if (!in_place)
+      draw_clears(pipe, draw, bound);
    /* and what a framebuffer fetch reads of an attachment this draw cleared is the clear: its
     * copy, taken before the clear for binding, taken again now */
-   for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
+   for (unsigned i = 0; !in_place && i < 8 && i < draw->color_count; i++) {
       if (!fetch_views[i] || !(clears & (1u << i)))
          continue;
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
@@ -10445,7 +10680,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .count = draw->vertex_count,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
+      if (in_place && render->fbfetch)
+         fd_in_place_draw(pipe, true);
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+      if (in_place)
+         fd_in_place_draw(pipe, false);
       /* softpipe keeps what a draw wrote in its render tile cache, and what a sampler read in its
        * texture tile cache, until a flush: a pass that samples a texture an earlier pass drew,
        * with no flush between, reads the texture as it was. Flushed after each draw, as the

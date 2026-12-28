@@ -383,12 +383,15 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/driver
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
-@@ -136,6 +136,9 @@
+@@ -136,6 +136,12 @@
     /* Driver specific barrier/flush flags: */
     unsigned barrier;
  
 +   /* The last draw emitted read the framebuffer (see fd6_draw.cc): */
 +   bool prev_draw_read_fb;
++
++   /* (poplar) Drawn without tiles, as its shaders read what it draws into: fd_in_place_begin() */
++   bool in_place;
 +
     /* A calculated "draw cost" value for the batch, which tries to
      * estimate the bandwidth-per-sample of all the draws according
@@ -1211,3 +1214,147 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/driver
     flush_ring(batch);
  
     u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/drivers/freedreno/freedreno_context.h
+--- a/src/gallium/drivers/freedreno/freedreno_context.h
++++ b/src/gallium/drivers/freedreno/freedreno_context.h
+@@ -348,6 +348,9 @@ struct fd_context {
+     */
+    struct fd_batch *batch dt;
+ 
++   /* (poplar) The next draw reads the picture it draws into: fd_in_place_draw(). */
++   bool in_place_draw dt;
++
+    /* Current nondraw batch.  Rules are the same as for draw batch.
+     */
+    struct fd_batch *batch_nondraw dt;
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/drivers/freedreno/freedreno_draw.h
+--- a/src/gallium/drivers/freedreno/freedreno_draw.h
++++ b/src/gallium/drivers/freedreno/freedreno_draw.h
+@@ -21,6 +21,12 @@ struct fd_ringbuffer;
+ 
+ void fd_draw_init(struct pipe_context *pctx);
+ 
++/* (poplar) A picture that is read by the shaders that draw into it: freedreno_draw.c */
++extern unsigned fd_in_place_barrier;
++bool fd_in_place_begin(struct pipe_context *pctx);
++void fd_in_place_draw(struct pipe_context *pctx, bool next);
++void fd5_in_place_barrier(struct fd_batch *batch);
++
+ #ifndef __cplusplus
+ static inline void
+ fd_draw(struct fd_batch *batch, struct fd_ringbuffer *ring,
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -357,6 +357,12 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+       assert(ctx->batch == batch);
+    }
+ 
++   if (unlikely(ctx->in_place_draw)) {
++      ctx->in_place_draw = false;
++      batch->in_place = true; /* (the tracking may have begun another) */
++      fd5_in_place_barrier(batch);
++   }
++
+    batch->num_draws++;
+    batch->subpass->num_draws++;
+ 
+@@ -631,6 +637,45 @@ fd_launch_grid(struct pipe_context *pctx,
+    fd_batch_reference(&batch, NULL);
+ }
+ 
++/*
++ * (poplar, 10C.69) CoreAnimation's Metal shaders read the picture they draw into. a5xx cannot read it in the tiles, and
++ * a copy of it before each such draw ends the render: what is in the tiles is stored, copied and loaded again, some 15
++ * times a picture. Drawn without tiles, what was drawn is in memory once the colour cache is emptied, and the texture
++ * unit reads it there: the next draw needs a barrier and nothing else.
++ *
++ * 1: the colour cache is emptied and the caches of what is read are dropped; 2: every cache is emptied as well.
++ */
++unsigned fd_in_place_barrier = 1;
++
++/* From here on the framebuffer that is set is drawn without tiles. False if it cannot be: 4x, with depth, another GPU. */
++bool
++fd_in_place_begin(struct pipe_context *pctx) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++
++   if (!is_a5xx(ctx->screen) || ctx->framebuffer.samples > 1 || ctx->framebuffer.zsbuf.texture)
++      return false;
++
++   struct fd_batch *batch = fd_context_batch_draw(ctx);
++
++   /* what it cleared so far was for the tiles (fd5_clear()): that is a render of its own */
++   if (batch->cleared && !batch->in_place) {
++      fd_batch_flush(batch);
++      fd_batch_reference(&batch, NULL);
++      batch = fd_context_batch_draw(ctx);
++   }
++   batch->in_place = true;
++   fd_batch_reference(&batch, NULL);
++   return true;
++}
++
++/* The next draw reads what was drawn before it, or does not after all. */
++void
++fd_in_place_draw(struct pipe_context *pctx, bool next) in_dt
++{
++   fd_context(pctx)->in_place_draw = next;
++}
++
+ void
+ fd_draw_init(struct pipe_context *pctx)
+ {
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.c
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
+@@ -139,6 +139,10 @@ fallback_use_bypass(struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+ 
++   /* (poplar) its shaders read it in memory: fd_in_place_begin() */
++   if (batch->in_place)
++      return true;
++
+    /* Fallback logic if we have no historical data about the rendertarget: */
+    if (batch->cleared || batch->gmem_reason ||
+        (batch->num_draws > 5) || (pfb->samples > 1)) {
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -229,6 +229,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+        is_z32(pfb->zsbuf.format))
+       return false;
+ 
++   /* (poplar) the clear below is for the tiles: without them a rectangle is drawn */
++   if (ctx->batch->in_place)
++      return false;
++
+    fd5_emit_render_cntl(ctx, true, false);
+ 
+    if (buffers & FD_BUFFER_COLOR) {
+@@ -329,6 +333,24 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+    return true;
+ }
+ 
++/* (poplar) What was drawn so far without tiles is in memory, and what is read next comes from there. */
++void
++fd5_in_place_barrier(struct fd_batch *batch) assert_dt
++{
++   struct fd_ringbuffer *ring = batch->draw;
++
++   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
++   if (fd_in_place_barrier > 1) {
++      fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++      fd5_event_write(batch, ring, CACHE_FLUSH_TS, true);
++   }
++   fd_reset_wfi(batch);
++   fd_wfi(batch, ring);
++   fd5_cache_flush(batch, ring);
++   if (fd_in_place_barrier > 1)
++      OUT_PKT7(ring, CP_WAIT_FOR_ME, 0);
++}
++
+ void
+ fd5_draw_init(struct pipe_context *pctx) disable_thread_safety_analysis
+ {

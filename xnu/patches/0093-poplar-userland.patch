@@ -568,10 +568,29 @@ index 68612db..09bfd08 100644
  			printf("Allowing spawn of iOS binary %s since it has "
  			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index fde499c..b861766 100644
+index fde499c..ed5ff2d 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1895,8 +1895,25 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -1849,6 +1849,18 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* Stage 10C.69: the wallpaper's extension starts twice in every boot. How did the first end? */
++	if (strnstr(p->p_comm, "Poste", sizeof(p->p_comm)) != NULL) {
++		uint64_t up = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++		printf("SWEET: [10C.69] %s[%d] ends %llu ms after boot: signal %d, status %d, reason %u code 0x%llx\n", p->p_comm,
++		    proc_getpid(p), up / NSEC_PER_MSEC, WTERMSIG(rv), WEXITSTATUS(rv),
++		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0,
++		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0ull);
++	}
++#endif
+ 	/*
+ 	 * Generate a corefile/crashlog if:
+ 	 *      The process doesn't have an exit reason that indicates no crash report should be created
+@@ -1895,8 +1907,25 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
  				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
  				    desc != NULL ? desc : "(none)");
@@ -597,7 +616,7 @@ index fde499c..b861766 100644
  #endif
  		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
  		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {
-@@ -1981,6 +1998,12 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -1981,6 +2010,12 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  	}
  
  skipcheck:
@@ -2626,7 +2645,7 @@ index 163fce1..08d79ab 100644
  		sweet_iolog_parsed = 1;
  	}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index a20a764..4fb569f 100644
+index a20a764..ba9d3eb 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -824,6 +824,52 @@ exception_triage(
@@ -2701,7 +2720,7 @@ index a20a764..4fb569f 100644
  			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
  			    entry->max_protection, (int)VME_ALIAS(entry));
  			if (inside) {
-@@ -996,12 +1046,59 @@ sweet_crash_strings(const char *name)
+@@ -996,12 +1046,116 @@ sweet_crash_strings(const char *name)
   */
  void sweet_sample_task(const char *name, int pid, task_t task);
  
@@ -2712,8 +2731,12 @@ index a20a764..4fb569f 100644
 + */
 +#include <kern/policy_internal.h>
 +enum { SWEET_RAN, SWEET_READY, SWEET_DISK, SWEET_WAITS };
++#define SWEET_LIFT ((user_addr_t)0x10c69)       /* whose lift it is, among those a thread has */
 +int sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority);
 +void sweet_task_role(task_t task, int role);
++uint32_t sweet_task_lift(task_t task, uint64_t *lifted, uint32_t count, uint32_t room);
++void sweet_task_unlift(task_t task, const uint64_t *lifted, uint32_t count);
++bool sweet_task_quiet(task_t task, bool on);
 +
 +int
 +sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority)
@@ -2743,6 +2766,59 @@ index a20a764..4fb569f 100644
 +	return doing;
 +}
 +
++/*
++ * Stage 10C.69: the role does not reach the threads that asked for the background themselves. With every core taken they
++ * hardly run, and the wallpaper waits for them. Those of `task` that could run and are so low are treated as what the
++ * user waits for; their ids are added to `lifted`, for sweet_task_unlift(). How many there are now.
++ */
++uint32_t
++sweet_task_lift(task_t task, uint64_t *lifted, uint32_t count, uint32_t room)
++{
++	uint64_t found[8];
++	uint32_t n = 0;
++	thread_t thread;
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		bool had = (thread->state & TH_RUN) == 0 || thread->base_pri > BASEPRI_UTILITY;
++
++		for (uint32_t i = 0; i < count && !had; i++) {
++			had = lifted[i] == thread->thread_id;
++		}
++		if (!had && n < sizeof(found) / sizeof(found[0]) && count + n < room) {
++			found[n++] = thread->thread_id;
++		}
++	}
++	task_unlock(task);
++	for (uint32_t i = 0; i < n; i++) {
++		if (proc_thread_qos_add_override(task, THREAD_NULL, found[i], THREAD_QOS_USER_INITIATED, TRUE, SWEET_LIFT,
++		    THREAD_QOS_OVERRIDE_TYPE_PTHREAD_EXPLICIT_OVERRIDE) == 0) {
++			lifted[count++] = found[i];
++		}
++	}
++	return count;
++}
++
++void
++sweet_task_unlift(task_t task, const uint64_t *lifted, uint32_t count)
++{
++	for (uint32_t i = 0; i < count; i++) {
++		(void)proc_thread_qos_remove_override(task, THREAD_NULL, lifted[i], SWEET_LIFT,
++		    THREAD_QOS_OVERRIDE_TYPE_PTHREAD_EXPLICIT_OVERRIDE);
++	}
++}
++
++/* Into the background and out of it again. False if it was so already. */
++bool
++sweet_task_quiet(task_t task, bool on)
++{
++	if ((proc_get_task_policy(task, TASK_POLICY_EXTERNAL, TASK_POLICY_DARWIN_BG) != 0) == on) {
++		return false;
++	}
++	proc_set_task_policy(task, TASK_POLICY_EXTERNAL, TASK_POLICY_DARWIN_BG, on ? TASK_POLICY_ENABLE : TASK_POLICY_DISABLE);
++	return true;
++}
++
 +/* The role it had, unless it was given another since. */
 +void
 +sweet_task_role(task_t task, int role)
@@ -2762,7 +2838,7 @@ index a20a764..4fb569f 100644
  	thread_t thread;
  	vm_shared_region_t sr = vm_shared_region_get(task);
  
-@@ -1018,6 +1115,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1018,6 +1172,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
  		int n;
  		uint64_t fp;
  

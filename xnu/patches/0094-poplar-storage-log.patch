@@ -1,10 +1,10 @@
 UFS, the log kept in userdata, the log of what each program uses.
 
 diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
-index b40eccd..94b5c48 100644
+index b40eccd..190f909 100644
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
-@@ -3,26 +3,37 @@
+@@ -3,26 +3,40 @@
   *
   * The phone has no debugger and daemons log nowhere readable. Every
   * interval a kernel thread prints, for each process named in boot-arg
@@ -38,13 +38,16 @@ index b40eccd..94b5c48 100644
 +extern uint64_t sweet_task_time(task_t);
 +extern int sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority); /* osfmk/kern/exception.c */
 +extern void sweet_task_role(task_t task, int role);
++extern uint32_t sweet_task_lift(task_t task, uint64_t *lifted, uint32_t count, uint32_t room);
++extern void sweet_task_unlift(task_t task, const uint64_t *lifted, uint32_t count);
++extern bool sweet_task_quiet(task_t task, bool on);
 +extern void sweet_poster_started(void);
 +
 +#define SWEET_SAMPLE_DEFAULT "MobileSafari,sharingd" /* 10C.41: the share button hangs */
  
  static char sweet_sample_names[128];
  
-@@ -33,7 +44,8 @@ sweet_sample_wanted(const char *name)
+@@ -33,7 +47,8 @@ sweet_sample_wanted(const char *name)
  	for (const char *t = sweet_sample_names; *t;) {
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
@@ -54,7 +57,7 @@ index b40eccd..94b5c48 100644
  			return true;
  		}
  		if (!end) {
-@@ -65,16 +77,383 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -65,16 +80,416 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  {
  	static int chan;
  	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
@@ -79,13 +82,23 @@ index b40eccd..94b5c48 100644
 + * other services start and all cores are full. For the first POSTER_SECONDS of PosterBoard they have the role of a program in
 + * front, and ten times a second it is noted what each is doing: running, ready with no core for it, waiting for the disk, or
 + * waiting for somebody else. The last would mean that more processor time does not help. poster=0: only noted.
++ *
++ * Stage 10C.69: CollectionsPoster, which makes the wallpaper, was not among them: the kernel keeps 16 letters of a name, and
++ * "CollectionsPoste" has no "Poster" in it. Those that can be the wallpaper come first now, their background threads too
++ * (sweet_task_lift()); the other posters, which only make pictures to choose from, are as they were made. And two that
++ * took most of a core meanwhile stay in the background as long.
 + */
 +#define POSTER_SECONDS  25
-+#define POSTERS         16
++#define POSTERS         24
++#define POSTER_THREADS  32
++static const char *const poster_first[] = { "PosterBoard", "CollectionsPoste", "PhotosPosterProv" };
++static const char *const poster_later[] = { "coreduetd", "ReportCrash" };
 +static struct poster {
 +	uint64_t id, from, ran;
 +	int      pid, role, type, low, high;
-+	uint32_t looks, did[4], background, raised;
++	uint32_t looks, did[4], background, raised, lifts;
++	uint64_t lifted[POSTER_THREADS];
++	bool     first, quiet;
 +	char     name[17];
 +} posters[POSTERS];
 +static uint32_t poster_count, poster_raise = 1;
@@ -100,6 +113,17 @@ index b40eccd..94b5c48 100644
 +	return now / NSEC_PER_MSEC;
 +}
 +
++static bool
++poster_is(proc_t p, const char *const *names, size_t count)
++{
++	for (size_t i = 0; i < count; i++) {
++		if (strncmp(p->p_comm, names[i], MAXCOMLEN) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
 +static int
 +poster_look(proc_t p, void *arg)
 +{
@@ -108,8 +132,9 @@ index b40eccd..94b5c48 100644
 +	task_t task = proc_task(p);
 +	struct poster *o = NULL;
 +	int role = 0, type = 0, background = 0, priority = 0, doing;
++	const bool later = poster_is(p, poster_later, sizeof(poster_later) / sizeof(poster_later[0]));
 +
-+	if (task == TASK_NULL || strnstr(p->p_comm, "Poster", sizeof(p->p_comm)) == NULL) {
++	if (task == TASK_NULL || (!later && strnstr(p->p_comm, "Poste", sizeof(p->p_comm)) == NULL)) {
 +		return PROC_RETURNED;
 +	}
 +	for (uint32_t i = 0; i < poster_count && o == NULL; i++) {
@@ -118,6 +143,12 @@ index b40eccd..94b5c48 100644
 +	if (ends) {
 +		if (o != NULL && o->raised != 0) {
 +			sweet_task_role(task, o->role);
++		}
++		if (o != NULL && o->quiet) {
++			(void)sweet_task_quiet(task, false);
++		}
++		if (o != NULL) {
++			sweet_task_unlift(task, o->lifted, o->lifts);
 +		}
 +		return PROC_RETURNED;
 +	}
@@ -130,11 +161,16 @@ index b40eccd..94b5c48 100644
 +		o->from = poster_now();
 +		o->pid = proc_pid(p);
 +		strlcpy(o->name, p->p_comm, sizeof(o->name));
++		o->first = poster_raise != 0 && poster_is(p, poster_first, sizeof(poster_first) / sizeof(poster_first[0]));
++		o->quiet = poster_raise != 0 && later && sweet_task_quiet(task, true);
 +	}
-+	doing = sweet_task_doing(task, poster_raise != 0, &role, &type, &background, &priority);
++	doing = sweet_task_doing(task, o->first, &role, &type, &background, &priority);
 +	if (o->looks == 0 || role != 1 /* TASK_FOREGROUND_APPLICATION */) {
 +		o->role = role;
-+		o->raised += poster_raise != 0 && role != 1;
++		o->raised += o->first && role != 1;
++	}
++	if (o->first) {
++		o->lifts = sweet_task_lift(task, o->lifted, o->lifts, POSTER_THREADS);
 +	}
 +	o->type = type;
 +	o->looks++;
@@ -166,9 +202,9 @@ index b40eccd..94b5c48 100644
 +
 +		absolutetime_to_nanoseconds(o->ran, &ran);
 +		printf("SWEET: [10C.62] wallpaper: %s[%d] from %llu ms, %u looks: ran %u, READY WITHOUT A CORE %u, disk %u, waited %u; %llu ms of "
-+		    "processor time, priority %d to %d, in the background %u; type %d, role %d, raised %u times\n", o->name, o->pid, o->from,
++		    "processor time, priority %d to %d, in the background %u; type %d, role %d, raised %u times, %u threads%s\n", o->name, o->pid, o->from,
 +		    o->looks, o->did[0], o->did[1], o->did[2], o->did[3], ran / NSEC_PER_MSEC, o->low, o->high, o->background, o->type, o->role,
-+		    o->raised);
++		    o->raised, o->lifts, o->quiet ? ", MADE TO WAIT" : "");
 +	}
 +}
 +
@@ -441,7 +477,7 @@ index b40eccd..94b5c48 100644
  	}
  }
  
-@@ -82,6 +461,12 @@ void
+@@ -82,6 +497,12 @@ void
  sweet_sample_start(void)
  {
  	thread_t thread;

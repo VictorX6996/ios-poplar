@@ -449,6 +449,8 @@ struct rwa_draw {
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
 	/* how many of the colour attachments are bound; 0: all (air_metal.h) */
 	unsigned color_bound;
+	/* drawn without tiles, its shaders reading the attachments themselves (air_metal.h) */
+	unsigned in_place;
 };
 
 /*
@@ -752,6 +754,7 @@ static struct {
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3], char *, size_t);
 	int (*texture_shrink)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	int (*half_test)(struct rwa_device *, char *, size_t);
+	unsigned (*in_place_test)(struct rwa_device *, char *, size_t);
 	int (*texture_discard)(struct rwa_texture *);
 	unsigned (*render_touches)(const struct rwa_render *);
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
@@ -843,6 +846,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.texture_shrink = dlsym(mesa.handle, "rwa_texture_shrink");
 	*(void **)&mesa.half_test = dlsym(mesa.handle, "rwa_half_test");
+	*(void **)&mesa.in_place_test = dlsym(mesa.handle, "rwa_in_place_test");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.render_touches = dlsym(mesa.handle, "rwa_render_touches");
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
@@ -1669,6 +1673,7 @@ rw_bisect_within(void)
 	 * and, in a pass's first draw, the attachments the pass does not keep */
 	uint64_t pass;
 	unsigned colorBound, unkeptMask;
+	BOOL inPlace;                   /* rw_plan_passes: its pass is drawn without tiles, and reads itself */
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -5988,9 +5993,11 @@ static unsigned rw_draws_made, rw_draws_failed;
  * CoreAnimation gives every pass a second attachment of the screen's size, and most passes never touch it: bound, it
  * doubles the tiles the GPU draws in, and is read in and written out with them. So a draw binds the attachments its part
  * of the pass needs. The parts are those the GPU has anyway: a framebuffer fetch is a copy, and a copy ends a render.
+ * Stage 10C.69: not where the fetch reads the attachment itself (rw_reads_in_place()): there a pass is one render, without
+ * tiles, and what it binds is the same for all of it.
  */
 static void
-rw_plan_passes(NSArray *works)
+rw_plan_passes(NSArray *works, BOOL inPlace)
 {
 	NSUInteger n = [works count];
 
@@ -5999,7 +6006,7 @@ rw_plan_passes(NSArray *works)
 	}
 	for (NSUInteger from = 0, to; from < n; from = to) {
 		HakiosMetalWork *first = works[from];
-		unsigned all = 0;
+		unsigned all = 0, reads = 0;
 
 		to = from + 1;
 		if (first->pass == 0) {
@@ -6009,7 +6016,9 @@ rw_plan_passes(NSArray *works)
 			unsigned touches = mesa.render_touches([((HakiosMetalWork *)works[to])->render render]);
 
 			all |= touches | touches >> 8;
+			reads |= touches >> 8;
 		}
+		BOOL here = inPlace && reads != 0 && first->depth == nil && [first->color[0] sampleCount] <= 1;
 		/* a clear nobody sees is not made */
 		first->clearMask &= all | ~first->unkeptMask;
 		for (NSUInteger part = from, end; part < to; part = end) {
@@ -6019,7 +6028,7 @@ rw_plan_passes(NSArray *works)
 				HakiosMetalWork *w = works[end];
 				unsigned touches = mesa.render_touches([w->render render]);
 
-				if (end != part && touches >> 8 != 0) {
+				if (end != part && touches >> 8 != 0 && !here) {
 					break;
 				}
 				needs |= (touches & 0xff) | w->clearMask;
@@ -6028,6 +6037,7 @@ rw_plan_passes(NSArray *works)
 
 			for (NSUInteger i = part; i < end; i++) {
 				((HakiosMetalWork *)works[i])->colorBound = bound;
+				((HakiosMetalWork *)works[i])->inPlace = here;
 			}
 			if (first->colorCount > 1) {
 				RW_AGAIN("Stage 10C.53 a pass's %lu draws bind %u of its %u colour attachments (touched in it 0x%x, not kept 0x%x)\n",
@@ -6035,6 +6045,40 @@ rw_plan_passes(NSArray *works)
 			}
 		}
 	}
+}
+
+/*
+ * Stage 10C.69: whether passes that read themselves are drawn in memory, instead of a copy before each such draw. In
+ * backboardd, once the GPU has shown on pictures of its own that it reads what it has just drawn. metal_copies=1: not.
+ */
+static BOOL
+rw_reads_in_place(struct rwa_device *device)
+{
+	static int here = -1;
+
+	if (here < 0) {
+		char args[1024] = { 0 }, out[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		here = 0;
+		if (mesa.in_place_test == NULL || device == NULL || strcmp(getprogname(), "backboardd") != 0) {
+			return NO;
+		}
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_copies=1") != NULL) {
+			rw_print("Stage 10C.69 what a shader reads of its own picture is copied (metal_copies=1)\n");
+			return NO;
+		}
+		uint64_t from = mach_absolute_time();
+		unsigned barrier = MESA(in_place_test, device, out, sizeof(out));
+		mach_timebase_info_data_t tb = { 1, 1 };
+
+		mach_timebase_info(&tb);
+		here = barrier != 0;
+		rw_print("Stage 10C.69 self-test: a picture is %s, barrier %u, %llu ms. %.300s\n",
+		    here ? "READ WHERE IT IS DRAWN" : "COPIED FOR EACH DRAW THAT READS IT, as before", barrier,
+		    (mach_absolute_time() - from) * tb.numer / tb.denom / 1000000, out[0] != 0 ? out : "No wrong pixel.");
+	}
+	return here != 0;
 }
 
 /* What Maps' 4x frame holds once it is resolved, at five points: the map drawn black, or a black
@@ -6179,7 +6223,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
-	rw_plan_passes(_work);
+	rw_plan_passes(_work, draws != 0 && rw_reads_in_place([[_queue device] mesaDevice]));
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -6609,6 +6653,7 @@ rw_bisect_skipped_group(void)
 		.color_level = work->colorLevel,
 		.color_layer = work->colorSlice,
 		.color_bound = work->colorBound,
+		.in_place = work->inPlace,
 		.clear_colors = work->clearColor,
 		.clear_mask = work->clearMask,
 		/* The depth attachment, its two load actions, the state that was bound and

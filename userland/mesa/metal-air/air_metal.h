@@ -638,6 +638,9 @@ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_l
 		     const unsigned dst_origin[3], char *why, size_t why_size);
 /* Stage 10C.2: what a texture write does with each type of value, a line for each case in `out` */
 int rwa_half_test(struct rwa_device *device, char *out, size_t out_size);
+/* Stage 10C.69: whether the GPU reads what it has just drawn from memory within a pass (rwa_draw's in_place). The
+ * barrier it takes, or 0: no. `out`: what was wrong */
+unsigned rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size);
 /* a pass keeps nothing of its depth/stencil texture: not written back to memory. 0: it had to be kept */
 int rwa_texture_discard(struct rwa_texture *texture);
 int rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
@@ -1225,7 +1228,7 @@ void rwa_set_pipe_lock(void (*enter)(void), void (*leave)(void));
 /* The copies of attachments made for framebuffer fetches in this process, their pixels, and the
  * draws that could read one made before. */
 struct rwa_fetch_counts {
-   uint64_t made, kept, pixels;
+   uint64_t made, kept, pixels, in_place;
 };
 void rwa_fetch_counts(struct rwa_fetch_counts *out);
 /* The colour attachments a pipeline writes (bits 0 to 7) and those its fragment stage reads (bits 8 to 15). */
@@ -1498,6 +1501,9 @@ struct rwa_draw {
 	 * first: the rest are not bound, so they take no room in the GPU's own memory and are neither
 	 * read in nor written out (rwa_render_touches). 0: all of them. */
 	unsigned color_bound;
+	/* The pass is drawn without tiles, and a framebuffer fetch reads the attachment itself instead of a copy of
+	 * it. The same for every draw of a pass; only where rwa_in_place_test said it works. */
+	unsigned in_place;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

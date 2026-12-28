@@ -64,6 +64,8 @@ get_shared_cache_range(size_t *length)
 #define FN_FUNCTION_SUPPORTED   0x1884b2164UL
 #define FN_FUNCTION_UNIFORM     0x1884b21acUL
 #define FN_PERSONAS_SUPPORTED   0x1c4c699f8UL
+#define VT_WINDOW_SURFACE       0x1d5b2cbe8UL   /* CA::WindowServer::IOSurface */
+#define FN_COPY_IOSURFACE       0x18832aa6cUL
 
 static uintptr_t cache_slide;
 
@@ -156,6 +158,23 @@ my_function_uniform(void *context, unsigned index, size_t components, size_t cou
 	orig_function_uniform(context, index, components, count, values);
 }
 
+/*
+ * Stage 10C.64: CA::WindowServer::IOSurface::copy_iosurface(), which only a display that mirrors another calls: the picture `from' into
+ * this one, by Apple's scaler. This phone has none, and screen recording got no picture; libpoplar-gl's screen_copy.c does it instead.
+ */
+static bool (*screen_copy)(void *from, void *to, uint32_t flags, const double *part);
+
+static bool
+my_copy_iosurface(void *surface, void *from, uint32_t flags, uint32_t remap, const double *part, void *statistics, float edges)
+{
+	void *(*iosurface)(void *) = *(void *(**)(void *))(*(uint8_t **)surface + 0x98);
+
+	(void)remap;
+	(void)statistics;
+	(void)edges;
+	return from != NULL && screen_copy(from, iosurface(surface), flags, part);
+}
+
 static void
 quartz_core_gles_fixes(void *lib)
 {
@@ -175,8 +194,11 @@ quartz_core_gles_fixes(void *lib)
 		orig_function_uniform = replace_virtual("function_uniform", VSLOT(VT_GLES_CONTEXT, 0x388),
 		    FN_FUNCTION_UNIFORM, my_function_uniform);
 	}
-	fprintf(stderr, "poplar-inject: GLESContext hooks: function_supported %s, function_uniform %s\n",
-	    orig_function_supported ? "on" : "OFF", orig_function_uniform ? "on" : "OFF");
+	screen_copy = (bool (*)(void *, void *, uint32_t, const double *))dlsym(lib, "poplar_screen_copy");
+	const bool copies = screen_copy != NULL && replace_virtual("copy_iosurface", VSLOT(VT_WINDOW_SURFACE, 0xa0), FN_COPY_IOSURFACE,
+	    my_copy_iosurface) != NULL;
+	fprintf(stderr, "poplar-inject: GLESContext hooks: function_supported %s, function_uniform %s; [10C.64] screen copy %s\n",
+	    orig_function_supported ? "on" : "OFF", orig_function_uniform ? "on" : "OFF", copies ? "on" : "OFF");
 }
 
 /* for ca_compare.m, whose process has the same OpenGL ES renderer and nothing else of this */

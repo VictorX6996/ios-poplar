@@ -2,10 +2,10 @@ Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: 
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
-index 0000000..2e15fa6
+index 0000000..e6c49b3
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_adsp.c
-@@ -0,0 +1,3974 @@
+@@ -0,0 +1,4020 @@
 +/*
 + * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
 + *
@@ -2296,11 +2296,15 @@ index 0000000..2e15fa6
 +#define RING_FRAMES             32768u          /* 0.68 s; a power of two */
 +#define RING_START              2048u           /* so much waits before it is played: a write is 1024 frames, a period 960 */
 +#define RING_MOST               6144u           /* more than that only makes the sound late */
++#define RING_FAR                24576u          /* half a second: too late to be caught up with bit by bit */
++#define CUT_LEAST               240u            /* 5 to 20 ms are left out at a time: a wave or some of them */
++#define CUT_MOST                960u
++#define CUT_BLEND               384u            /* 8 ms: one place becomes the other */
++#define CUT_PERIODS             8u              /* ... once in so many periods, 160 ms */
 +#define MUSIC_QUEUED            5u              /* periods with the DSP, 100 ms */
 +#define MUSIC_SILENT            8               /* samples no larger are silence */
 +#define PORT_REFUSALS           5u
 +#define MUSIC_REST_MS           5000u           /* so long after the last sound the amplifiers go off */
-+#define MUSIC_LATE_MS           2000u           /* so long a sound may stay late by what the amplifiers took to wake */
 +#define GUARD_ONE               (1ull << 30)
 +#define GUARD_PEAK              30935u          /* 0.5 dB under full scale, as Android's compander has it (Stage 10C.30; -1.9 dB before) */
 +#define GUARD_LOUDEST           (120u * 8)      /* eighths of a dB */
@@ -2312,7 +2316,9 @@ index 0000000..2e15fa6
 +	uint64_t written, sounded;              /* when something came, and when it was not silence; ms, 0: never */
 +	uint32_t volume;                        /* a factor in Q30 */
 +	bool flowing;
-+	uint32_t gaps, skipped, lost;
++	bool behind;                            /* more waits than should: it is caught up with */
++	uint32_t whole;                         /* periods since something was left out */
++	uint32_t gaps, skipped, cuts, lost;
 +} queue = { .volume = GUARD_ONE };
 +
 +static struct {
@@ -2320,7 +2326,6 @@ index 0000000..2e15fa6
 +	bool ready;                             /* the way is open: nothing is announced any more */
 +	bool open;                              /* the amplifiers are on: what the ring has goes out */
 +	bool waking;                            /* they are on the way: what the ring has is kept for them */
-+	uint64_t late;                          /* since when they play what was kept; 0: in time */
 +	bool fault;                             /* an amplifier's: no more sound until the phone starts again */
 +	bool refused;                           /* the codec took no samples: from its reset on once more */
 +	uint32_t refusals;                      /* so many times; after PORT_REFUSALS it goes on without them */
@@ -2402,31 +2407,83 @@ index 0000000..2e15fa6
 +	return true;
 +}
 +
++/* How much a place in the ring and the one `ahead' frames on differ, over CUT_BLEND frames of which every `step'th is looked at. */
++static uint32_t
++queue_differs(uint32_t tail, uint32_t ahead, uint32_t step)
++{
++	uint32_t sum = 0;
++
++	for (uint32_t i = 0; i < CUT_BLEND; i += step) {
++		uint32_t here = 2 * (tail + i), there = 2 * (tail + ahead + i);
++		int32_t d = queue.frames[here % (2 * RING_FRAMES)] + queue.frames[(here + 1) % (2 * RING_FRAMES)] -
++		    queue.frames[there % (2 * RING_FRAMES)] - queue.frames[(there + 1) % (2 * RING_FRAMES)];
++		sum += (uint32_t)(d < 0 ? -d : d);
++	}
++	return sum;
++}
++
++/* How many frames can be left out here and be heard the least: the sound goes on after them as it would have before. */
++static uint32_t
++queue_cut(uint32_t tail)
++{
++	uint32_t best = CUT_LEAST, least = UINT32_MAX;
++
++	for (uint32_t ahead = CUT_LEAST; ahead <= CUT_MOST; ahead += 4) {
++		uint32_t d = queue_differs(tail, ahead, 4);
++		if (d < least) {
++			least = d;
++			best = ahead;
++		}
++	}
++	least = UINT32_MAX;
++	for (uint32_t ahead = MAX(best - 3, CUT_LEAST), last = MIN(best + 3, CUT_MOST); ahead <= last; ahead++) {
++		uint32_t d = queue_differs(tail, ahead, 1);
++		if (d < least) {
++			least = d;
++			best = ahead;
++		}
++	}
++	return best;
++}
++
 +/*
 + * `count' frames; silence for what is not there. Sound that waited for the amplifiers (Stage 10C.30; it was dropped
-+ * before, and a short one with it) is late by as long: silence is left out until it no longer is.
++ * before, and a short one with it) is late by as long. It is caught up with (Stage 10C.64; for 2 s only silence was left
++ * out, and then all of it at once, which was heard after each pause): silence at once, else a few waves now and then.
 + */
 +static void
-+queue_take(int16_t *frames, uint32_t count, bool late)
++queue_take(int16_t *frames, uint32_t count)
 +{
-+	uint32_t tail = queue.tail, there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - tail;
++	uint32_t tail = queue.tail, there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - tail, cut = 0;
 +	bool writes = now_ms() - __atomic_load_n(&queue.written, __ATOMIC_RELAXED) <= 100;
 +
-+	while (late && there >= RING_START + 2 * count && queue_silent(tail, count)) {
++	queue.behind = there > (queue.behind ? RING_START + 2 * count : RING_MOST);
++	while (queue.behind && there >= RING_START + 2 * count && queue_silent(tail, count)) {
 +		tail += count;
 +		there -= count;
 +	}
-+	if (there > RING_MOST && !late) {
-+		queue.skipped += there - RING_START;
-+		tail += there - RING_START;
-+		there = RING_START;
++	if (there > RING_FAR) {
++		cut = there - RING_START - count;
++	} else if (queue.behind && there >= RING_START + count + CUT_MOST && ++queue.whole >= CUT_PERIODS) {
++		cut = queue_cut(tail);
 +	}
 +	if (there >= RING_START || (there != 0 && !writes)) {
 +		queue.flowing = true;
 +	}
 +	uint32_t taken = queue.flowing ? MIN(there, count) : 0;
 +	for (uint32_t i = 0; i < 2 * taken; i++) {
-+		frames[i] = queue.frames[(2 * tail + i) % (2 * RING_FRAMES)];
++		int32_t now = queue.frames[(2 * (tail + cut) + i) % (2 * RING_FRAMES)];
++		if (cut != 0 && i / 2 < CUT_BLEND) {
++			int32_t was = queue.frames[(2 * tail + i) % (2 * RING_FRAMES)];
++			now = was + (now - was) * (int32_t)(i / 2) / (int32_t)CUT_BLEND;
++		}
++		frames[i] = (int16_t)now;
++	}
++	if (cut != 0) {
++		queue.whole = 0;
++		queue.cuts++;
++		queue.skipped += cut;
++		tail += cut;
 +	}
 +	bzero(frames + 2 * taken, 4 * (count - taken));
 +	if (taken < count) {
@@ -2517,12 +2574,12 @@ index 0000000..2e15fa6
 + * is held to 3, 6 and 9 dB under a full-scale sine's: what the speakers get at the most is not raised.
 + */
 +static void
-+guard_run(int16_t *frame, bool fade)
++guard_run(int16_t *frame)
 +{
 +	static const uint32_t over[3] = { 9600 / PERIOD_FRAMES, 144000 / PERIOD_FRAMES, 2880000 / PERIOD_FRAMES };
 +	static int32_t work[2 * PERIOD_FRAMES];
 +	uint64_t sum[2] = { 0 }, hold = GUARD_ONE;
-+	int64_t from = (int64_t)guard.volume, to = fade ? 0 : (int64_t)__atomic_load_n(&queue.volume, __ATOMIC_RELAXED);
++	int64_t from = (int64_t)guard.volume, to = (int64_t)__atomic_load_n(&queue.volume, __ATOMIC_RELAXED);
 +
 +	for (uint32_t i = 0; i < 2 * PERIOD_FRAMES; i++) {
 +		/* the volume moves over the period, so a change makes no click */
@@ -2592,27 +2649,16 @@ index 0000000..2e15fa6
 +music_fill(uint32_t p)
 +{
 +	int16_t *frame = (int16_t *)(void *)(samples + 4096 * p);
-+	bool fade = false;
 +
-+	if (music.late != 0) {
-+		uint32_t there = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE) - queue.tail;
-+		bool over = now_ms() - music.late >= MUSIC_LATE_MS;
-+
-+		/* a sound without a pause: down to nothing in this period, and up again where it should be */
-+		fade = over && there > RING_MOST;
-+		if (over || there <= RING_START + 2 * PERIOD_FRAMES) {
-+			music.late = 0;
-+		}
-+	}
 +	if (music.waking) {
 +		bzero(frame, PERIOD_BYTES);
 +	} else {
-+		queue_take(frame, PERIOD_FRAMES, music.late != 0 || fade);
++		queue_take(frame, PERIOD_FRAMES);
 +	}
 +	if (!music.open) {
 +		bzero(frame, PERIOD_BYTES);
 +	}
-+	guard_run(frame, fade);
++	guard_run(frame);
 +	if (!music.open) {
 +		bzero(frame, PERIOD_BYTES);     /* (the filter rings on for a moment) */
 +	}
@@ -3596,15 +3642,15 @@ index 0000000..2e15fa6
 +music_say(const char *when)
 +{
 +	printf("SWEET ADSP: [SPK5] %s: peak in %u, out %u; held down in %u periods (to %u/1000), peaks limited in %u frames; "
-+	    "%u gaps, %u frames skipped, %u lost; %u times dry\n", when, guard.peak_in, guard.peak_out, guard.held,
-+	    (uint32_t)(guard.least * 1000 >> 30), guard.limited, queue.gaps, queue.skipped, queue.lost, stream.dry);
++	    "%u gaps, %u frames left out in %u cuts, %u lost; %u times dry\n", when, guard.peak_in, guard.peak_out, guard.held,
++	    (uint32_t)(guard.least * 1000 >> 30), guard.limited, queue.gaps, queue.skipped, queue.cuts, queue.lost, stream.dry);
 +	guard.peak_in = guard.peak_out = guard.held = guard.limited = 0;
 +	printf("SWEET ADSP: [10C.43] amplifiers at most at %d and %d C, %u dB down for it, %u times not read\n", heat.most[0],
 +	    heat.most[1], heat.steps, heat.unread);
 +	heat.most[0] = heat.most[1] = 0;
 +	heat.unread = 0;
 +	guard.least = GUARD_ONE;
-+	queue.gaps = queue.skipped = queue.lost = 0;
++	queue.gaps = queue.skipped = queue.cuts = queue.lost = 0;
 +	music.told = now_ms();
 +}
 +
@@ -3735,7 +3781,7 @@ index 0000000..2e15fa6
 +			music.waking = false;
 +			if (good) {
 +				guard.volume = 0;
-+				music.late = now_ms();
++				queue.behind = true;
 +				music.looked = music.told = now_ms();
 +				music.open = true;
 +				if (++music.starts <= 20 || music.starts % 50 == 0) {

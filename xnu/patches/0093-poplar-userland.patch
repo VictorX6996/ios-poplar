@@ -1,7 +1,7 @@
 What iOS needs from the kernel: the boot image's files put in place, code signing, tweaks, helper programs, crash reports, a root volume that grows.
 
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index 291a546..f017b1f 100644
+index 291a546..3174402 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
 @@ -164,14 +164,62 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
@@ -30,12 +30,12 @@ index 291a546..f017b1f 100644
 +	if (!uio_isuserspace(uio) || length < sizeof(start)) {
 +		return false;
 +	}
-+	if (__atomic_load_n(&sweet_dump_lines, __ATOMIC_RELAXED) < 2400u) {
++	if (__atomic_load_n(&sweet_dump_lines, __ATOMIC_RELAXED) < 4200u) {
 +		if (copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
 +			return false;
 +		}
 +		if (strncmp(start, "poplar-dump:", 12) == 0) {
-+			return __atomic_fetch_add(&sweet_dump_lines, 1u, __ATOMIC_RELAXED) < 2400u;
++			return __atomic_fetch_add(&sweet_dump_lines, 1u, __ATOMIC_RELAXED) < 4200u;
 +		}
 +	}
 +	if ((__atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u &&

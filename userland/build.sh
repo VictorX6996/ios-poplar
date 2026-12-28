@@ -68,6 +68,7 @@ python3 "${USERLAND_DIR}/gpu/mkeagl.py" \
 	"${OUT}/poplar/lib/libOSMesa.8.dylib" \
 	-o "${OUT}/poplar/lib/libpoplar-gl.dylib" \
 	"${USERLAND_DIR}/gpu/eagl.c" \
+	"${USERLAND_DIR}/gpu/screen_copy.c" \
 	"${USERLAND_DIR}/gpu/gl_osmesa.c"
 nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 "${STRIP_BIN}" -x "${OUT}/poplar/lib/libpoplar-gl.dylib"

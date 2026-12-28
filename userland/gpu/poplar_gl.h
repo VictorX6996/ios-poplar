@@ -21,6 +21,9 @@ int poplar_gl_surface_texture(struct poplar_gl *gl, uint32_t surface);
  */
 int poplar_gl_surface_written(uint32_t surface, uint32_t stamp[2]);
 
+/* eagl.c: another context than CoreAnimation's was this thread's; its own is to be made so again before it is used. */
+void poplar_eagl_left(void);
+
 #define POPLAR_CA_FUNCTIONS \
 	"clr img ida cim cid mua m1a lrp lrc lra add spl s1a cma bds bco bim c33 c3b c4b c4p c3a c3x c4x bia grl ds4 ds6 " \
 	"ds8 ups db2 db4 nb7 n11 n15 n19 n23 n27 vrd vrb sb3 axl rad rac con vcm vdk vlt map mpc crv hue clm hom opa met " \

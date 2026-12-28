@@ -677,6 +677,12 @@ sample_draw(unsigned frame, unsigned kind)
 	}
 }
 
+void
+poplar_eagl_left(void)
+{
+	current = NULL;
+}
+
 static void
 eagl_enter(struct eagl *e, unsigned offset)
 {
@@ -2539,10 +2545,10 @@ badge_flushed(struct eagl *e)
 }
 
 #define GRABS           3u
-#define GRAB_PIECES     160u
-#define GRAB_LINES      2300u           /* (the kernel lets 2400 of them through) */
-#define GRAB_ACROSS     540u            /* bytes in a line */
-struct grab_piece { char about[220]; uint8_t *data; size_t size; GLint width, height; };
+#define GRAB_PIECES     420u            /* (a picture has about 100) */
+#define GRAB_LINES      4000u           /* (the kernel lets 4200 of them through) */
+#define GRAB_ACROSS     150u            /* bytes in a line: the kernel cuts it at 255 letters, with the name before it */
+struct grab_piece { char about[190]; uint8_t *data; size_t size; GLint width, height; };
 static struct {
 	unsigned left, picture, count;
 	bool done;
@@ -2673,9 +2679,9 @@ grab_corners(struct eagl *e, unsigned function, const GLfloat *matrix, GLenum mo
 	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
 	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
 	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
-	snprintf(piece->about, sizeof(piece->about), "picture %u, draw: function %u, program %u, mode %u, %d corners, matrix %s, into %u, reads %u %u %u %u, "
+	snprintf(piece->about, sizeof(piece->about), "picture %u, draw: f %u, p %u, mode %u, %d corners%s, into %u, reads %u %u %u %u, "
 	    "view %d %d %d %d, clip %d %d %d %d %d, filter %#x, blend %d %#x %#x", grab.picture, function, e->program, mode, count,
-	    matrix != NULL ? "there" : "NOT KNOWN", e->colour, e->bound[0], e->bound[1], e->bound[2], e->bound[3], view[0], view[1], view[2], view[3],
+	    matrix != NULL ? "" : ", NO MATRIX", e->colour, e->bound[0], e->bound[1], e->bound[2], e->bound[3], view[0], view[1], view[2], view[3],
 	    glIsEnabled(GL_SCISSOR_TEST), clip[0], clip[1], clip[2], clip[3], filter, glIsEnabled(GL_BLEND), blend[0], blend[1]);
 }
 
@@ -2791,7 +2797,7 @@ grab_write(void *unused)
 		free(piece->data);
 		piece->data = NULL;
 	}
-	say("poplar-why: [10C.63] badges: %u pieces written down in %u lines, %u left out%s\n", grab.count - left, lines, left, pack == NULL ? ", NO ZLIB" : "");
+	say("poplar-why: [10C.64] badges: %u pieces written down in %u lines, %u left out%s\n", grab.count - left, lines, left, pack == NULL ? ", NO ZLIB" : "");
 	return NULL;
 }
 
@@ -2820,7 +2826,7 @@ grab_picture_ends(struct eagl *e)
 		grab.done = true;
 		grab.left = GRABS;
 		grab.picture = e->frames + 1;
-		say("poplar-why: [10C.63] badges: pictures %u to %u are written down\n", grab.picture, grab.picture + GRABS - 1);
+		say("poplar-why: [10C.64] badges: pictures %u to %u are written down\n", grab.picture, grab.picture + GRABS - 1);
 	}
 }
 

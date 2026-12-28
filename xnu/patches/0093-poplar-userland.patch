@@ -1,10 +1,10 @@
 What iOS needs from the kernel: the boot image's files put in place, code signing, tweaks, helper programs, crash reports, a root volume that grows.
 
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index 291a546..964d817 100644
+index 291a546..f017b1f 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -164,14 +164,51 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+@@ -164,14 +164,62 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
   */
  static char sweet_null_names[128];
  static int sweet_null_parsed;
@@ -12,11 +12,12 @@ index 291a546..964d817 100644
 +static uint32_t sweet_media_lines, sweet_remote_lines, sweet_video_lines, sweet_webgpu_lines, sweet_webcontent_lines;
 +uint32_t poplar_video_seen;
 +static uint32_t sweet_null_max = 600;
-+static uint32_t sweet_kept_lines, sweet_why_lines;
++static uint32_t sweet_kept_lines, sweet_why_lines, sweet_dump_lines;
 +
 +/*
 + * Stage 10C.27: lines that have a count of their own, so that what was said before cannot use it up.
 + * Stage 10C.48: and what a program says of itself ("poplar-why:") has one apart from the pictures'.
++ * Stage 10C.63: and pictures written down as letters ("poplar-dump:", badge=1), whose lines are long.
 + */
 +static bool
 +sweet_null_kept(struct uio *uio)
@@ -26,8 +27,18 @@ index 291a546..964d817 100644
 +	char start[20] = "";
 +	user_size_t length = uio_curriovlen(uio);
 +
-+	if (!uio_isuserspace(uio) || length < sizeof(start) ||
-+	    (__atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u &&
++	if (!uio_isuserspace(uio) || length < sizeof(start)) {
++		return false;
++	}
++	if (__atomic_load_n(&sweet_dump_lines, __ATOMIC_RELAXED) < 2400u) {
++		if (copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
++			return false;
++		}
++		if (strncmp(start, "poplar-dump:", 12) == 0) {
++			return __atomic_fetch_add(&sweet_dump_lines, 1u, __ATOMIC_RELAXED) < 2400u;
++		}
++	}
++	if ((__atomic_load_n(&sweet_kept_lines, __ATOMIC_RELAXED) >= 2400u &&
 +	    __atomic_load_n(&sweet_why_lines, __ATOMIC_RELAXED) >= 800u) ||
 +	    copyin(uio_curriovbase(uio), start, sizeof(start) - 1) != 0) {
 +		return false;
@@ -57,7 +68,7 @@ index 291a546..964d817 100644
  		sweet_null_parsed = 1;
  	}
  	proc_selfname(name, (int)len);
-@@ -180,7 +217,19 @@ sweet_null_tee(char *name, size_t len)
+@@ -180,7 +228,19 @@ sweet_null_tee(char *name, size_t len)
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
  		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
@@ -78,19 +89,24 @@ index 291a546..964d817 100644
  		}
  		if (!end) {
  			break;
-@@ -257,7 +306,11 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -257,9 +317,14 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  			{
  				char name[32];
 -				if (sweet_null_tee(name, sizeof(name))) {
+-					char buf[256];
+-					c = MIN(uio_curriovlen(uio), sizeof(buf));
 +				bool kept = sweet_null_kept(uio);
 +				if (kept) {
 +					proc_selfname(name, (int)sizeof(name));
 +				}
 +				if (kept || sweet_null_tee(name, sizeof(name))) {
- 					char buf[256];
- 					c = MIN(uio_curriovlen(uio), sizeof(buf));
++					char buf[800];
++					/* (a line is cut at 256, but for those that say so) */
++					c = MIN(uio_curriovlen(uio), kept ? sizeof(buf) : 256);
  					error = uiomove(buf, (int)c, uio);
+ 					if (error) {
+ 						break;
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..cb38d9c 100644
 --- a/bsd/kern/bsd_init.c

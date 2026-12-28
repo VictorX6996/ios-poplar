@@ -6,6 +6,7 @@
 #ifndef VIDEO_TEST
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <errno.h>
@@ -28,7 +29,7 @@
 
 extern int video_test(void);
 
-#define SAY(...) fprintf(stderr, "poplar-why: [10C.62] video test: " __VA_ARGS__)
+#define SAY(...) fprintf(stderr, "poplar-why: [10C.63] video test: " __VA_ARGS__)
 
 /* Where the pictures go. */
 struct target {
@@ -680,7 +681,7 @@ written(void *to, void *number, OSStatus status, VTEncodeInfoFlags info, CMSampl
 
 struct reader {
 	pthread_mutex_t lock;
-	uint32_t came, alike;
+	uint32_t came, alike, told;
 	double worst;
 	uint32_t width, height;
 };
@@ -700,6 +701,31 @@ read_again(void *to, void *number, OSStatus status, VTDecodeInfoFlags info, CVIm
 			(uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 0), (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 1),
 			r->width, r->height };
 		error = drawn_error(&t, (uint32_t)(uintptr_t)number);
+		(void)CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	}
+	/*
+	 * Stage 10C.63: a wrong one, is it another of the pictures? Later by as many as there are buffers: it was drawn over before it
+	 * was looked at. And again a little later: if that changes, it is drawn over while it is looked at.
+	 */
+	if (error > MOST_ERROR && error < 1e9 && __atomic_fetch_add(&r->told, 1, __ATOMIC_RELAXED) < 6 &&
+	    CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) == 0) {
+		const struct target t = { CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBaseAddressOfPlane(picture, 1),
+			(uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 0), (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 1),
+			r->width, r->height };
+		const uint32_t wanted = (uint32_t)(uintptr_t)number;
+		uint32_t like = wanted;
+		double least = error;
+
+		for (uint32_t i = wanted > 8 ? wanted - 8 : 0; i <= wanted + 8 && i < DRAWN; i++) {
+			const double by = drawn_error(&t, i);
+			if (by < least) {
+				least = by;
+				like = i;
+			}
+		}
+		const double later = drawn_error(&t, like);
+		SAY("picture %u: error %.1f; IT LOOKS LIKE %u (%.1f, a little later %.1f), surface %u\n", wanted, error, like, least, later,
+		    IOSurfaceGetID(CVPixelBufferGetIOSurface(picture)));
 		(void)CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
 	}
 	pthread_mutex_lock(&r->lock);

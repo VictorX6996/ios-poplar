@@ -2062,11 +2062,215 @@ sharingd_fixes(void)
 
 /* userland/video/poplar_decoder.c */
 extern void poplar_decoder_register(void);
+extern void (*poplar_encoder_began)(void);     /* poplar_encoder.c */
+
+/*
+ * Stage 10C.63, screen recording: the video's encoder is there, and no picture comes to it. Its pictures are to come by a display
+ * that is none: mediaserverd has up to three of them ("virtual framebuffers", MediaToolbox) and starts one, tells backboardd over
+ * XPC that a display was plugged in, CoreAnimation there mirrors the screen onto it, and gives each picture back to mediaserverd.
+ * Which of these steps fails is written down on both sides. The addresses are those of 20H392; each is looked at before it is used.
+ */
+#define VFB_FRAMEBUFS           0x1dd2e0928UL   /* mediaserverd, _vfblocal_getFramebufs.framebufs, and their count */
+#define VFB_COUNT               0x1dd2e0930UL
+#define VFB_REMOTE_COUNT        0x1dd2de690UL   /* backboardd, _FigVirtualFramebufferGetRemoteFramebufs.framebufCount */
+#define VFB_PROCESS             0x1dd2e0948UL   /* 1 mediaserverd, 2 a client of it */
+#define IOMFB_VIRT_FUNCS        0x1e20eeb60UL   /* IOMobileFramebuffer's copy of the functions of MediaToolbox */
+#define IOMFB_VIRT_COUNT        0x1e20eeaf0UL
+#define IOMFB_INFOS             0x1e20eec38UL   /* 0xa0 bytes for each display: at 8 its kind (2 wireless), at 0x98 the main one */
+#define IOMFB_INFO_COUNT        0x1e20ef638UL
+
+static bool
+cache_slide_find(void)
+{
+	size_t length = 0;
+	const void *cache = get_shared_cache_range(&length);
+
+	if (cache == NULL) {
+		return false;
+	}
+	cache_slide = (uintptr_t)cache - CACHE_BASE;
+	return true;
+}
+
+struct vfb_state { uint32_t state, frames; bool processor, plug; };
+
+static void *
+capture_watch(void *running)
+{
+	void *(*storage)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
+	struct vfb_state had[4];
+
+	memset(had, 0xff, sizeof(had));
+	for (unsigned turn = 0; turn < 60; turn++) {
+		void **all = *(void ***)(VFB_FRAMEBUFS + cache_slide);
+		const uint64_t count = *(uint64_t *)(VFB_COUNT + cache_slide);
+
+		if (storage == NULL || all == NULL || count == 0 || count > 4) {
+			fprintf(stderr, "poplar-why: [10C.63] capture: mediaserverd has NO VIRTUAL FRAMEBUFFERS (%p, %llu, process kind %u)\n", (void *)all,
+			    (unsigned long long)count, *(uint32_t *)(VFB_PROCESS + cache_slide));
+			break;
+		}
+		for (uint64_t i = 0; i < count; i++) {
+			const uint8_t *s = all[i] != NULL ? storage(all[i]) : NULL;
+			if (s == NULL) {
+				continue;
+			}
+			struct vfb_state is;
+			memset(&is, 0, sizeof(is));
+			is.state = *(const uint32_t *)(const void *)s;
+			is.frames = *(const uint32_t *)(const void *)(s + 0x5c);
+			is.processor = *(void *const *)(const void *)(s + 8) != NULL;
+			is.plug = *(void *const *)(const void *)(s + 0x30) != NULL;
+			const bool frames = (is.frames == 0) != (had[i].frames == 0) || turn == 59 || turn % 10 == 9;
+			if (is.state == had[i].state && is.processor == had[i].processor && is.plug == had[i].plug && (!frames || is.frames == had[i].frames)) {
+				continue;
+			}
+			had[i] = is;
+			fprintf(stderr, "poplar-why: [10C.63] capture: %u ms: virtual framebuffer %llu is %s, %s to take its pictures, backboardd %s, %u PICTURES\n",
+			    turn * 500, (unsigned long long)i, is.state == 0 ? "off" : is.state == 1 ? "HELD UP" : is.state == 2 ? "started" : "?",
+			    is.processor ? "somebody" : "nobody", is.plug ? "listens for it" : "DOES NOT LISTEN", is.frames);
+		}
+		usleep(500000);
+	}
+	__atomic_clear((bool *)running, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void
+capture_begins(void)
+{
+	static bool running;
+	static unsigned times;
+	pthread_t thread;
+
+	if (__atomic_test_and_set(&running, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (__atomic_fetch_add(&times, 1, __ATOMIC_RELAXED) >= 6 || !cache_slide_find() ||
+	    pthread_create(&thread, NULL, capture_watch, &running) != 0) {
+		__atomic_clear(&running, __ATOMIC_RELEASE);
+		return;
+	}
+	pthread_detach(thread);
+}
+
+/* backboardd: the functions by which CoreAnimation uses such a display, with what they answer. */
+enum { VIRT_MODES, VIRT_SET_MODE, VIRT_SUBMIT, VIRT_VSYNC, VIRT_PLUG, VIRT_MIRROR, VIRTS };
+static const struct { const char *name; unsigned at; uintptr_t is; } virts[VIRTS] = {
+	{ "its modes asked for", 0x08, 0x1954fee0cUL }, { "a mode set", 0x10, 0x1954fee68UL }, { "A PICTURE GIVEN", 0x18, 0x1954feec4UL },
+	{ "beats asked for", 0x38, 0x1954ff0d4UL }, { "plugging listened for", 0x50, 0x1954ff1b0UL }, { "mirroring", 0x70, 0x1954ff354UL },
+};
+static uintptr_t virt_original[VIRTS];
+static unsigned virt_calls[VIRTS];
+
+static void
+displays_say(const char *when)
+{
+	Class class = objc_getClass("CAWindowServer");
+	id server = class != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)class, sel_registerName("serverIfRunning")) : nil;
+	id all = server != nil ? ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays")) : nil;
+	const unsigned long count = all != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(all, sel_registerName("count")) : 0;
+
+	for (unsigned long i = 0; i < count && i < 6; i++) {
+		id display = ((id (*)(id, SEL, unsigned long))objc_msgSend)(all, sel_registerName("objectAtIndex:"), i);
+		id name = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("name"));
+		const char *text = name != nil ? ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String")) : NULL;
+		id master = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("cloneMaster"));
+		fprintf(stderr, "poplar-why: [10C.63] capture: %s: display %lu of %lu is %s, %u%s\n", when, i + 1, count, text != NULL ? text : "?",
+		    ((unsigned (*)(id, SEL))objc_msgSend)(display, sel_registerName("displayId")), master != nil ? ", a mirror" : "");
+	}
+	if (count == 0) {
+		fprintf(stderr, "poplar-why: [10C.63] capture: %s: the window server names no displays\n", when);
+	}
+}
+
+static void
+displays_later(void *when)
+{
+	displays_say((const char *)when);
+}
+
+static void
+virt_said(unsigned which, uint64_t a, uint64_t b, uint64_t answer)
+{
+	const unsigned n = __atomic_add_fetch(&virt_calls[which], 1, __ATOMIC_RELAXED);
+
+	if (n <= 6 || n % 1000 == 0) {
+		fprintf(stderr, "poplar-why: [10C.63] capture: %s (%u), %#llx %#llx: %d\n", virts[which].name, n, (unsigned long long)a,
+		    (unsigned long long)b, (int)answer);
+	}
+	if (which == VIRT_MODES && n == 4) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+		    (void *)(uintptr_t)"3 s after its modes", displays_later);
+	}
+}
+
+#define VIRT(which, name) \
+static uint64_t \
+name(uint64_t a, uint64_t b, uint64_t c, uint64_t d) \
+{ \
+	uint64_t answer = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))virt_original[which])(a, b, c, d); \
+	virt_said(which, a, b, answer); \
+	return answer; \
+}
+VIRT(VIRT_MODES, virt_modes)
+VIRT(VIRT_SET_MODE, virt_set_mode)
+VIRT(VIRT_VSYNC, virt_vsync)
+VIRT(VIRT_PLUG, virt_plug)
+VIRT(VIRT_MIRROR, virt_mirror)
+
+/* (two rectangles in the eight registers of numbers) */
+static uint64_t
+virt_submit(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, double g, double h, double i, double j, double k,
+    double l, double m, double n)
+{
+	uint64_t answer = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double, double, double,
+	    double, double))virt_original[VIRT_SUBMIT])(a, b, c, d, e, f, g, h, i, j, k, l, m, n);
+	virt_said(VIRT_SUBMIT, b, c, answer);
+	return answer;
+}
+
+static void *
+capture_display_thread(void *unused)
+{
+	void *const with[VIRTS] = { (void *)virt_modes, (void *)virt_set_mode, (void *)virt_submit, (void *)virt_vsync, (void *)virt_plug,
+		(void *)virt_mirror };
+	unsigned waited = 0, count = 0, wrapped = 0;
+
+	(void)unused;
+	if (!cache_slide_find()) {
+		return NULL;
+	}
+	while (waited < 60 && (count = *(volatile uint32_t *)(IOMFB_VIRT_COUNT + cache_slide)) == 0) {
+		sleep(1);
+		waited++;
+	}
+	for (unsigned i = 0; i < VIRTS && count != 0; i++) {
+		uintptr_t *entry = (uintptr_t *)(IOMFB_VIRT_FUNCS + virts[i].at + cache_slide);
+		if (*entry == virts[i].is + cache_slide) {
+			virt_original[i] = *entry;
+			__atomic_store_n(entry, (uintptr_t)with[i], __ATOMIC_RELEASE);
+			wrapped++;
+		}
+	}
+	fprintf(stderr, "poplar-why: [10C.63] capture: after %u s backboardd has %u virtual displays (%llu by MediaToolbox, process kind %u), %u of %u "
+	    "functions watched\n", waited, count, (unsigned long long)*(uint64_t *)(VFB_REMOTE_COUNT + cache_slide), *(uint32_t *)(VFB_PROCESS + cache_slide), wrapped, VIRTS);
+	sleep(60);
+	const uint32_t infos = *(uint32_t *)(IOMFB_INFO_COUNT + cache_slide);
+	for (uint32_t i = 0; i < infos && i < 16; i++) {
+		const uint8_t *info = (const uint8_t *)(IOMFB_INFOS + cache_slide) + i * 0xa0;
+		fprintf(stderr, "poplar-why: [10C.63] capture: IOMobileFramebuffer's display %u of %u: kind %u%s\n", i + 1, infos,
+		    *(const uint32_t *)(const void *)(info + 8), info[0x98] ? ", the main one" : "");
+	}
+	displays_say("a minute later");
+	return NULL;
+}
 
 static void
 video_decoder_start(void *unused)
 {
 	(void)unused;
+	poplar_encoder_began = capture_begins;
 	poplar_decoder_register();
 }
 
@@ -2147,6 +2351,13 @@ poplar_inject_init(void)
 		pthread_t thread;
 
 		if (pthread_create(&thread, NULL, jb_thread, NULL) == 0) {
+			pthread_detach(thread);
+		}
+	}
+	if (bootarg_has(args, "-vid")) {
+		pthread_t thread;
+
+		if (pthread_create(&thread, NULL, capture_display_thread, NULL) == 0) {
 			pthread_detach(thread);
 		}
 	}

@@ -508,6 +508,7 @@ static const char *eagl_slot_name(unsigned offset);
 static void census_report(void);
 static void clear_now(struct eagl *e);
 static void badge_flushed(struct eagl *e);
+static const GLfloat *badge_numbers(unsigned function);
 
 /*
  * Where the processor is in Mesa (Stage 10C.20): in a busy picture, one of 8, a thread stops the drawing one each
@@ -2446,13 +2447,14 @@ keep_end(const struct kept *kept)
 }
 
 /*
- * Stage 10C.62, with the boot argument badge=1: the round "-" badges of the Home screen's edit mode flicker, each for itself,
- * and neither what 10C.46/47 save, binning, the read cache nor the flushes spared are to blame (gltrial=1, glreads=1). So it
- * is measured. A badge is a small square on the screen's picture that comes from a picture that was drawn reading itself. When
- * a buffer of the screen is about to be drawn into again, it has long been shown, and the processor looks at the lower half of
- * each badge in it: nothing of that changes what the GPU is told, or when. A badge whose colour is another than a picture before
- * has jumped. While there are badges, one of these ways to draw after the other is taken, WAY_SECONDS each, and the jumps are
- * counted for each; for some jumps the draws that made the badge are said, of the picture before too.
+ * Stage 10C.62/63, with the boot argument badge=1: the round "-" badges of the Home screen's edit mode flicker, each for itself,
+ * and neither what 10C.46/47 save, binning, the read cache, the flushes spared, the groups nor the copies of what is behind are to
+ * blame. So it is measured. When a buffer of the screen is about to be drawn into again, it has long been shown, and the processor
+ * looks at the lower half of each badge in it. A badge whose colour is another than a picture before has jumped. While there are
+ * badges, one of the ways to draw after the other is taken, WAY_SECONDS each, and the jumps are counted for each.
+ * What is behind all badges is taken at once, into one sheet: the screen eight times smaller (function 28), blurred there, and four
+ * times smaller again; each badge reads its two by two pixels of that. So of GRABS pictures, one after the other, each step is written
+ * into the log (grab_draw()), for the PC to do the arithmetic again and to find the first step that is wrong.
  */
 #define WAY_SECONDS     12u
 #define BADGE_FRAMES    8u              /* pictures whose draws are remembered */
@@ -2461,10 +2463,8 @@ keep_end(const struct kept *kept)
 #define BADGE_SITES     48u
 #define BADGE_NAMES     8192u
 #define JUMP            16              /* of 255 */
-enum { WAY_AS_IT_IS, WAY_LOOSE, WAY_COPIES, WAY_NO_GROUPS, WAY_TILES, WAY_WAITS, WAY_OLD_MEMORY, WAYS };
-static const char *const way_names[WAYS] = { "as it is", "draws not kept to their boxes", "a new copy of what is behind for each draw",
-	"no groups for the small pictures", "always in tiles", "the GPU waited for before the small pictures are read",
-	"no new memory for the small pictures" };
+enum { WAY_AS_IT_IS, WAY_CLEARED, WAYS };
+static const char *const way_names[WAYS] = { "as it is", "the sheet of what is behind cleared first" };
 struct badge_draw {
 	GLuint into, read[4], program;
 	GLint box[4];
@@ -2477,7 +2477,8 @@ struct badge_shown { GLint box[4]; GLuint from; };
 struct badge_site { GLint x, y; int mean[3], contrast; unsigned frame; };
 static struct {
 	bool on, small[BADGE_NAMES];            /* small: pictures that were drawn reading themselves, by name */
-	bool settled, sampled, tight;
+	bool settled, sampled;
+	GLuint sheet;                           /* function 28's, in this picture */
 	unsigned way, since, seen, told, smalls, nowhere, dumps;
 	uint64_t dumped, chosen;
 	struct badge_frame {
@@ -2487,7 +2488,7 @@ static struct {
 	struct badge_screen {
 		uint32_t surface;
 		unsigned frame, count, way;
-		bool settled;
+		bool settled, grabbed;
 		struct badge_shown shown[BADGES];
 	} screens[4];
 	struct badge_site sites[BADGE_SITES];
@@ -2537,6 +2538,317 @@ badge_flushed(struct eagl *e)
 	}
 }
 
+#define GRABS           3u
+#define GRAB_PIECES     160u
+#define GRAB_LINES      2300u           /* (the kernel lets 2400 of them through) */
+#define GRAB_ACROSS     540u            /* bytes in a line */
+struct grab_piece { char about[220]; uint8_t *data; size_t size; GLint width, height; };
+static struct {
+	unsigned left, picture, count;
+	bool done;
+	GLuint last, fine, own[2], program;     /* the picture drawn into last; the one made of the sheet; two badges' */
+	uint8_t function;
+	unsigned box_count;
+	GLfloat boxes[256][4];                  /* what function 28 reads of the screen */
+	struct grab_piece pieces[GRAB_PIECES];
+} grab;
+
+static struct grab_piece *
+grab_room(size_t size)
+{
+	struct grab_piece *piece = grab.count < GRAB_PIECES ? &grab.pieces[grab.count] : NULL;
+
+	if (piece == NULL || size == 0 || (piece->data = calloc(1, size)) == NULL) {
+		return NULL;
+	}
+	piece->size = size;
+	piece->width = piece->height = 0;
+	grab.count++;
+	return piece;
+}
+
+/* A texture as it is now. */
+static void
+grab_picture(struct eagl *e, GLuint texture, const char *what)
+{
+	GLint width = 0, height = 0, bound = 0, read = 0, pack = 0, length = 0;
+
+	if (texture == 0) {
+		return;
+	}
+	if (texture == e->colour) {
+		clear_now(e);
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	struct grab_piece *piece = width > 0 && height > 0 && width <= 4096 && height <= 4096 ? grab_room((size_t)width * (size_t)height * 4) : NULL;
+	if (piece == NULL) {
+		return;
+	}
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+	glGetIntegerv(GL_PACK_ROW_LENGTH, &length);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, piece->data);
+	const GLenum error = glGetError();
+	glPixelStorei(GL_PACK_ALIGNMENT, pack);
+	glPixelStorei(GL_PACK_ROW_LENGTH, length);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	piece->width = width;
+	piece->height = height;
+	snprintf(piece->about, sizeof(piece->about), "picture %u, %s: texture %u, %dx%d, error %#x", grab.picture, what, texture, width,
+	    height, error);
+}
+
+/* A draw: its numbers, and four arrays of four numbers for each corner. */
+static void
+grab_corners(struct eagl *e, unsigned function, const GLfloat *matrix, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	GLint view[4] = { 0 }, clip[4] = { 0 }, elements = 0, filter = 0, blend[2] = { 0 };
+
+	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elements);
+	if (count <= 0 || count > 1024 || e->array_buffer != 0 || (type != 0 && (elements != 0 || indices == NULL))) {
+		return;
+	}
+	struct grab_piece *piece = grab_room((16 + 20 + (size_t)count * 16) * sizeof(GLfloat));
+	if (piece == NULL) {
+		return;
+	}
+	GLfloat *to = (GLfloat *)(void *)piece->data;
+	if (matrix != NULL) {
+		memcpy(to, matrix, 16 * sizeof(GLfloat));
+	}
+	if (function < 90) {
+		memcpy(to + 16, badge_numbers(function), 20 * sizeof(GLfloat));
+	}
+	to += 36;
+	for (GLsizei i = 0; i < count; i++, to += 16) {
+		const unsigned corner = type == 0 ? (unsigned)(first + i) : type == GL_UNSIGNED_SHORT ? ((const uint16_t *)indices)[i] :
+		    type == GL_UNSIGNED_BYTE ? ((const uint8_t *)indices)[i] : ((const uint32_t *)indices)[i];
+		for (unsigned a = 0; a < 4; a++) {
+			const uint8_t *at = e->arrays[a].pointer;
+			const GLint size = e->arrays[a].size > 4 ? 4 : e->arrays[a].size;
+			const GLenum kind = e->arrays[a].type;
+			const size_t each = kind == GL_FLOAT ? 4 : kind == 0x140b /* GL_HALF_FLOAT */ || kind == GL_UNSIGNED_SHORT ? 2 : 1;
+			GLint on = 0;
+
+			glGetVertexAttribiv(a, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &on);
+			if (at == NULL || size <= 0 || !on) {
+				continue;
+			}
+			at += (size_t)corner * (e->arrays[a].stride != 0 ? (size_t)e->arrays[a].stride : (size_t)size * each);
+			for (GLint c = 0; c < size; c++) {
+				uint16_t half;
+				if (each == 4) {
+					memcpy(&to[a * 4 + (unsigned)c], at + 4 * c, 4);
+				} else if (each == 2) {
+					memcpy(&half, at + 2 * c, 2);
+					to[a * 4 + (unsigned)c] = half;
+				} else {
+					to[a * 4 + (unsigned)c] = at[c];
+				}
+			}
+		}
+	}
+	if (function == 28) {
+		const GLfloat *corners = (const GLfloat *)(const void *)piece->data + 36;
+		for (GLsizei i = 0; i + 2 < count && mode == GL_TRIANGLES && grab.box_count < 256; i += 3) {
+			GLfloat *box = grab.boxes[grab.box_count++];
+			for (unsigned axis = 0; axis < 2; axis++) {
+				const GLfloat a = corners[i * 16 + 8 + (GLint)axis], b = corners[(i + 1) * 16 + 8 + (GLint)axis], c = corners[(i + 2) * 16 + 8 + (GLint)axis];
+				box[axis] = a < b ? (a < c ? a : c) : b < c ? b : c;
+				box[2 + axis] = a > b ? (a > c ? a : c) : b > c ? b : c;
+			}
+		}
+	}
+	glGetIntegerv(GL_VIEWPORT, view);
+	glGetIntegerv(GL_SCISSOR_BOX, clip);
+	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
+	snprintf(piece->about, sizeof(piece->about), "picture %u, draw: function %u, program %u, mode %u, %d corners, matrix %s, into %u, reads %u %u %u %u, "
+	    "view %d %d %d %d, clip %d %d %d %d %d, filter %#x, blend %d %#x %#x", grab.picture, function, e->program, mode, count,
+	    matrix != NULL ? "there" : "NOT KNOWN", e->colour, e->bound[0], e->bound[1], e->bound[2], e->bound[3], view[0], view[1], view[2], view[3],
+	    glIsEnabled(GL_SCISSOR_TEST), clip[0], clip[1], clip[2], clip[3], filter, glIsEnabled(GL_BLEND), blend[0], blend[1]);
+}
+
+/* Before a draw of a picture that is written down: what the draws before made of their picture, and this draw. */
+static void
+grab_draw(struct eagl *e, bool screen, unsigned function, const GLfloat *matrix, GLenum mode, GLenum type, const void *indices, GLint first,
+    GLsizei count)
+{
+	const GLuint into = e->colour;
+	bool wanted = false;
+
+	if (grab.last != 0 && (grab.last != into || grab.function != function || grab.program != e->program)) {
+		char what[60];
+
+		snprintf(what, sizeof(what), "after function %u, program %u", grab.function, grab.program);
+		grab_picture(e, grab.last, what);
+		grab.last = 0;
+	}
+	if (screen || into == 0 || badge.sheet == 0) {
+		return;
+	}
+	for (unsigned unit = 0; unit < 4; unit++) {
+		const GLuint read = e->bound[unit];
+		if (read != 0 && read == badge.sheet && into != badge.sheet && grab.fine == 0) {
+			grab.fine = into;
+		}
+		for (unsigned i = 0; i < 2 && read != 0 && read == grab.fine && into != grab.fine; i++) {
+			if (grab.own[i] == into) {
+				break;
+			}
+			if (grab.own[i] == 0) {
+				grab.own[i] = into;
+				break;
+			}
+		}
+	}
+	wanted = into == badge.sheet || into == grab.fine || into == grab.own[0] || into == grab.own[1];
+	if (wanted) {
+		grab_corners(e, function, matrix, mode, type, indices, first, count);
+		grab.last = into;
+		grab.function = (uint8_t)function;
+		grab.program = e->program;
+	}
+}
+
+/* The screen's picture half as large, and only where function 28 read it. */
+static void
+grab_smaller(struct grab_piece *piece, const GLfloat boxes[][4], unsigned count)
+{
+	const GLint width = piece->width / 2, height = piece->height / 2;
+	uint8_t *to = calloc(1, (size_t)width * (size_t)height * 4);
+
+	for (unsigned i = 0; i < count && to != NULL; i++) {
+		const GLint left = (GLint)boxes[i][0] / 2 - 6, low = (GLint)boxes[i][1] / 2 - 6, right = (GLint)boxes[i][2] / 2 + 6,
+		    high = (GLint)boxes[i][3] / 2 + 6;
+		for (GLint y = low > 0 ? low : 0; y < high && y < height; y++) {
+			for (GLint x = left > 0 ? left : 0; x < right && x < width; x++) {
+				const uint8_t *at = piece->data + ((size_t)y * 2 * (size_t)piece->width + (size_t)x * 2) * 4, *next = at + (size_t)piece->width * 4;
+				for (unsigned k = 0; k < 4; k++) {
+					to[((size_t)y * (size_t)width + (size_t)x) * 4 + k] = (uint8_t)((at[k] + at[4 + k] + next[k] + next[4 + k] + 2) / 4);
+				}
+			}
+		}
+	}
+	if (to != NULL) {
+		free(piece->data);
+		piece->data = to;
+		piece->size = (size_t)width * (size_t)height * 4;
+	}
+}
+
+/* Into the log, slowly, on a thread of its own: each piece packed by zlib and in letters. */
+static void *
+grab_write(void *unused)
+{
+	static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	void *zlib = dlopen("/usr/lib/libz.1.dylib", RTLD_NOW);
+	int (*pack)(uint8_t *, unsigned long *, const uint8_t *, unsigned long) = zlib != NULL ?
+	    (int (*)(uint8_t *, unsigned long *, const uint8_t *, unsigned long))dlsym(zlib, "compress") : NULL;
+	unsigned lines = 0, left = 0;
+
+	(void)unused;
+	for (unsigned i = 0; i < grab.count; i++) {
+		struct grab_piece *piece = &grab.pieces[i];
+		unsigned long size = piece->size + piece->size / 500 + 64;
+		uint8_t *packed = pack != NULL ? malloc(size) : NULL;
+
+		if (packed == NULL || pack(packed, &size, piece->data, piece->size) != 0 || lines + size / GRAB_ACROSS + 2 > GRAB_LINES) {
+			left++;
+			free(packed);
+			free(piece->data);
+			piece->data = NULL;
+			continue;
+		}
+		say("poplar-dump: %u about %zu bytes in %lu; %s\n", i, piece->size, size, piece->about);
+		lines++;
+		for (unsigned long at = 0; at < size; at += GRAB_ACROSS, lines++) {
+			char line[GRAB_ACROSS / 3 * 4 + 1];
+			unsigned n = 0;
+
+			for (unsigned long k = at; k < at + GRAB_ACROSS && k < size; k += 3) {
+				const uint32_t three = (uint32_t)packed[k] << 16 | (k + 1 < size ? (uint32_t)packed[k + 1] << 8 : 0) | (k + 2 < size ? packed[k + 2] : 0);
+				line[n++] = letters[three >> 18];
+				line[n++] = letters[three >> 12 & 63];
+				line[n++] = k + 1 < size ? letters[three >> 6 & 63] : '=';
+				line[n++] = k + 2 < size ? letters[three & 63] : '=';
+			}
+			line[n] = 0;
+			say("poplar-dump: %u.%lu %s\n", i, at / GRAB_ACROSS, line);
+			usleep(4000);
+		}
+		free(packed);
+		free(piece->data);
+		piece->data = NULL;
+	}
+	say("poplar-why: [10C.63] badges: %u pieces written down in %u lines, %u left out%s\n", grab.count - left, lines, left, pack == NULL ? ", NO ZLIB" : "");
+	return NULL;
+}
+
+/* After each picture. */
+static void
+grab_picture_ends(struct eagl *e)
+{
+	pthread_t thread;
+
+	if (grab.left != 0) {
+		if (grab.last != 0) {
+			grab_picture(e, grab.last, "at the end");
+		}
+		for (unsigned i = 0; i < grab.count; i++) {
+			if (strstr(grab.pieces[i].about, "the screen before") != NULL && grab.pieces[i].size == (size_t)grab.pieces[i].width * (size_t)grab.pieces[i].height * 4) {
+				grab_smaller(&grab.pieces[i], grab.boxes, grab.box_count);
+			}
+		}
+		grab.last = grab.fine = grab.own[0] = grab.own[1] = 0;
+		grab.box_count = 0;
+		grab.picture++;
+		if (--grab.left == 0 && pthread_create(&thread, NULL, grab_write, NULL) == 0) {
+			pthread_detach(thread);
+		}
+	} else if (!grab.done && badge.settled && badge.way == WAY_AS_IT_IS && badge.pictures[WAY_AS_IT_IS] > 60) {
+		grab.done = true;
+		grab.left = GRABS;
+		grab.picture = e->frames + 1;
+		say("poplar-why: [10C.63] badges: pictures %u to %u are written down\n", grab.picture, grab.picture + GRABS - 1);
+	}
+}
+
+/* Nothing of what the sheet of what is behind had in it before. */
+static void
+sheet_clear(struct eagl *e)
+{
+	GLfloat colour[4] = { 0, 0, 0, 0 };
+	GLboolean mask[4] = { 1, 1, 1, 1 };
+	const bool boxed = glIsEnabled(GL_SCISSOR_TEST);
+
+	clear_now(e);
+	glGetFloatv(0x0c22 /* GL_COLOR_CLEAR_VALUE */, colour);
+	glGetBooleanv(0x0c23 /* GL_COLOR_WRITEMASK */, mask);
+	if (boxed) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glColorMask(1, 1, 1, 1);
+	glClearColor(0, 0, 0, 0);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFlush();                              /* (a draw that reads the sheet is not told of this one) */
+	glClearColor(colour[0], colour[1], colour[2], colour[3]);
+	glColorMask(mask[0], mask[1], mask[2], mask[3]);
+	if (boxed) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+}
+
 /* Before a draw. */
 static struct badge_draw *
 badge_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2580,10 +2892,6 @@ badge_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 			badge.nowhere++;
 		}
 	}
-	if (small && badge.way == WAY_WAITS) {
-		clear_now(e);
-		glFinish();
-	}
 	if (small && image != NULL && image->target && image->width == SCREEN_WIDTH && image->height == SCREEN_HEIGHT &&
 	    badge_square(box, 50, 180)) {
 		const uint32_t surface = IOSurfaceGetID(image->surface);
@@ -2597,9 +2905,22 @@ badge_before_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 			for (unsigned unit = 4; unit-- > 0;) {
 				b->from = badge_small(e->bound[unit]) ? e->bound[unit] : b->from;
 			}
+			screen->grabbed = grab.left != 0;
 			badge.seen = e->frames + 1;
 			badge.nowhere = 0;
 		}
+	}
+	if (d != NULL && d->function == 28 && image == NULL && badge.sheet == 0 && e->colour != 0) {
+		badge.sheet = e->colour;
+		if (grab.left != 0) {
+			grab_picture(e, e->bound[0], "the screen before");
+		}
+		if (badge.way == WAY_CLEARED) {
+			sheet_clear(e);
+		}
+	}
+	if (grab.left != 0) {
+		grab_draw(e, image != NULL, d != NULL ? d->function : 255, matrix, mode, type, indices, first, count);
 	}
 	return d;
 }
@@ -2613,10 +2934,10 @@ badge_tell(const struct eagl *e, unsigned number, const struct badge_shown *b, c
 	unsigned said = 0, flushes = 0, count = 1;
 
 	if (f->number != number) {
-		say("poplar-why: [10C.62] badges: picture %u (%s) is forgotten\n", number, what);
+		say("poplar-why: [10C.63] badges: picture %u (%s) is forgotten\n", number, what);
 		return;
 	}
-	say("poplar-why: [10C.62] badges: picture %u (%s), %u draws, %u not noted; the badge at %d,%d to %d,%d from texture %u\n", number, what, f->count,
+	say("poplar-why: [10C.63] badges: picture %u (%s), %u draws, %u not noted; the badge at %d,%d to %d,%d from texture %u\n", number, what, f->count,
 	    f->lost, b->box[0], b->box[1], b->box[2], b->box[3], b->from);
 	/* (and the pictures that one is made of) */
 	for (unsigned i = 0; i < f->count; i++) {
@@ -2647,7 +2968,7 @@ badge_tell(const struct eagl *e, unsigned number, const struct badge_shown *b, c
 		if (!meets || d->kind == 'F') {
 			continue;
 		}
-		say("poplar-why: [10C.62]   %u.%u %c%c into %u%s, box %d,%d to %d,%d; function %u, program %u, %u corners%s; reads %u %u %u %u\n", i, flushes,
+		say("poplar-why: [10C.63]   %u.%u %c%c into %u%s, box %d,%d to %d,%d; function %u, program %u, %u corners%s; reads %u %u %u %u\n", i, flushes,
 		    d->kind, d->made, d->into, image != NULL ? " (screen)" : "", d->box[0], d->box[1], d->box[2], d->box[3], d->function, d->program, d->count,
 		    d->blend ? ", blended" : "", d->read[0], d->read[1], d->read[2], d->read[3]);
 		said++;
@@ -2725,6 +3046,10 @@ badge_look(struct eagl *e, const struct image *image)
 				continue;
 			}
 			is.frame = screen->frame;
+			if (screen->grabbed) {
+				say("poplar-why: [10C.63] badges: picture %u showed %d %d %d, contrast %d, at %d,%d to %d,%d\n", is.frame, is.mean[0], is.mean[1],
+				    is.mean[2], is.contrast, screen->shown[i].box[0], screen->shown[i].box[1], screen->shown[i].box[2], screen->shown[i].box[3]);
+			}
 			for (unsigned k = 0; k < BADGE_SITES; k++) {
 				struct badge_site *s = &badge.sites[k];
 				if (s->frame != 0 && s->frame < is.frame && is.frame - s->frame <= 6 && abs(s->x - is.x) <= 14 && abs(s->y - is.y) <= 14) {
@@ -2749,7 +3074,7 @@ badge_look(struct eagl *e, const struct image *image)
 			if (most > JUMP && screen->settled && screen->way == WAY_AS_IT_IS && badge.dumps < 4 && now_us() - badge.dumped > 3000000) {
 				badge.dumps++;
 				badge.dumped = now_us();
-				say("poplar-why: [10C.62] badges: A JUMP at %d,%d of picture %u: %d %d %d, contrast %d; in picture %u %d %d %d, contrast %d\n", is.x, is.y,
+				say("poplar-why: [10C.63] badges: A JUMP at %d,%d of picture %u: %d %d %d, contrast %d; in picture %u %d %d %d, contrast %d\n", is.x, is.y,
 				    is.frame, is.mean[0], is.mean[1], is.mean[2], is.contrast, site->frame, site->mean[0], site->mean[1], site->mean[2],
 				    site->contrast);
 				badge_tell(e, site->frame, &screen->shown[i], "before");
@@ -2772,6 +3097,7 @@ badge_look(struct eagl *e, const struct image *image)
 	screen->count = 0;
 	screen->way = badge.way;
 	screen->settled = badge.settled;
+	screen->grabbed = false;
 }
 
 static void
@@ -2779,7 +3105,7 @@ badge_counts(void)
 {
 	for (unsigned way = 0; way < WAYS; way++) {
 		if (badge.looks[way] != 0) {
-			say("poplar-why: [10C.62] badges, way %u (%s): %u OF %u PICTURES JUMPED; %u of %u looks, the farthest %u\n", way, way_names[way],
+			say("poplar-why: [10C.63] badges, way %u (%s): %u OF %u PICTURES JUMPED; %u of %u looks, the farthest %u\n", way, way_names[way],
 			    badge.jumped[way], badge.pictures[way], badge.jumps[way], badge.looks[way], badge.most[way]);
 		}
 	}
@@ -2792,23 +3118,8 @@ badge_way(struct eagl *e, unsigned way)
 	if (way == badge.way) {
 		return;
 	}
-	if (badge.way == WAY_NO_GROUPS && e->groups != NULL) {
-		/* (what is in them was not kept account of) */
-		for (unsigned i = 0; i < GROUP_TEXTURES && i < BADGE_NAMES; i++) {
-			if (badge.small[i]) {
-				memset(&e->groups[i], 0, sizeof(e->groups[i]));
-			}
-		}
-	}
-	if (badge.way == WAY_LOOSE) {
-		tight_draws = badge.tight;
-	} else if (way == WAY_LOOSE) {
-		badge.tight = tight_draws;
-		tight_draws = 0;
-	}
 	badge.way = way;
 	badge.since = e->frames;
-	poplar_trial = way == WAY_TILES ? 3 : way == WAY_OLD_MEMORY ? 4 : 0;
 }
 
 static void
@@ -2819,13 +3130,13 @@ badge_picture_ends(struct eagl *e)
 	}
 	if (badge.nowhere > 2000 && badge.told == 0) {
 		badge.told = 1;
-		say("poplar-why: [10C.62] badges: %u small pictures that read themselves, and NONE OF THEM ON THE SCREEN\n", badge.smalls);
+		say("poplar-why: [10C.63] badges: %u small pictures that read themselves, and NONE OF THEM ON THE SCREEN\n", badge.smalls);
 	}
 	const bool there = badge.seen != 0 && e->frames - badge.seen < 120;
 	const unsigned turn = (unsigned)(now_us() / (WAY_SECONDS * 1000000ull));
-	const unsigned way = there ? turn % WAYS : WAY_AS_IT_IS;
+	const unsigned way = there && grab.done && grab.left == 0 ? turn % WAYS : WAY_AS_IT_IS;
 	if (there && badge.chosen == 0) {
-		say("poplar-why: [10C.62] badges: there are some, %u small pictures\n", badge.smalls);
+		say("poplar-why: [10C.63] badges: there are some, %u small pictures\n", badge.smalls);
 	}
 	if ((badge.chosen != 0 && !there) || (there && way != badge.way && way == WAY_AS_IT_IS)) {
 		badge_counts();
@@ -2833,6 +3144,8 @@ badge_picture_ends(struct eagl *e)
 	badge.chosen = there;
 	badge_way(e, way);
 	badge.settled = there && e->frames - badge.since > 30;
+	badge.sheet = 0;
+	grab_picture_ends(e);
 }
 
 /*
@@ -3899,6 +4212,12 @@ static const char box_fragment[] =
 static void *ca_context;                /* CoreAnimation's GLContext */
 static GLfloat function_values[90][20];
 static uint8_t function_given[90];
+
+static const GLfloat *
+badge_numbers(unsigned function)
+{
+	return function_values[function];
+}
 
 /* From inject.c, at every GLContext::function_uniform(): the numbers a function is given, which no shader of CoreAnimation's takes. */
 void
@@ -5086,8 +5405,7 @@ clamp01(GLfloat value)
 static struct group_texture *
 group_of(struct eagl *e, GLuint texture)
 {
-	if (!group_vibrant_on || texture == 0 || texture >= GROUP_TEXTURES || image_of(e, texture) != NULL ||
-	    (badge.way == WAY_NO_GROUPS && badge_small(texture))) {
+	if (!group_vibrant_on || texture == 0 || texture >= GROUP_TEXTURES || image_of(e, texture) != NULL) {
 		return NULL;
 	}
 	if (e->groups == NULL && (e->groups = calloc(GROUP_TEXTURES, sizeof(*e->groups))) == NULL) {
@@ -5139,7 +5457,7 @@ under_ready(struct eagl *e, const GLfloat *matrix)
 		memcpy(boxes[0], all, sizeof(all));
 		count = 1;
 	}
-	kept = badge.way != WAY_COPIES && e->under.texture != 0 && e->under.of == e->colour && e->under.frame == e->frames &&
+	kept = e->under.texture != 0 && e->under.of == e->colour && e->under.frame == e->frames &&
 	    e->under.draws + 1 == e->draws && e->under.clears == e->clears && e->under.count + count <= READ_BOXES;
 	memcpy(want, count > 0 ? boxes[0] : all, sizeof(want));
 	for (int i = 0; i < count; i++) {
@@ -6036,7 +6354,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 	GLfloat matrix[16], texmat[4] = { 1, 1, 0, 0 };
 	bool cover;
 
-	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0 || (badge.way == WAY_NO_GROUPS && badge_small(e->colour))) {
+	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0) {
 		return 0;
 	}
 	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && ((fetch_offered && driver_has_fb_fetch()) || under_wanted(e)) && function_given[function] == 20 &&

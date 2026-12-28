@@ -26,8 +26,11 @@
 #include "poplar_chip.h"
 
 #define SAY(...) do { if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 300) { \
-	fprintf(stderr, "poplar-why: [10C.62] encoder: " __VA_ARGS__); } } while (0)
+	fprintf(stderr, "poplar-why: [10C.63] encoder: " __VA_ARGS__); } } while (0)
 static uint32_t said;
+
+/* poplar_inject.c's: a session has begun, perhaps for screen recording. */
+void (*poplar_encoder_began)(void);
 
 #define IN_CHIP                 4u      /* pictures under way at most */
 #define STALL_MS                3000u   /* one that takes longer does not come */
@@ -761,6 +764,42 @@ encoder_describe(object_ref self)
 	return CFStringCreateWithFormat(NULL, NULL, CFSTR("<poplar video chip encoder %p>"), self);
 }
 
+/* Stage 10C.63: every setting that is asked for, once with each answer: screen recording gives no picture, and does not say why. */
+static void
+setting_say(const char *what, CFStringRef key, CFTypeRef value, OSStatus status)
+{
+	static uint32_t seen[96];
+	static uint32_t count;
+	char name[80] = "?", as[100] = "nothing";
+	uint32_t hash = 2166136261u ^ (uint32_t)status ^ (uint32_t)what[0];
+
+	(void)CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+	for (const char *c = name; *c != 0; c++) {
+		hash = (hash ^ (uint8_t)*c) * 16777619u;
+	}
+	const uint32_t have = __atomic_load_n(&count, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0; i < have && i < 96; i++) {
+		if (seen[i] == hash) {
+			return;
+		}
+	}
+	const uint32_t place = __atomic_fetch_add(&count, 1, __ATOMIC_ACQ_REL);
+	if (place >= 96) {
+		return;
+	}
+	seen[place] = hash;
+	if (value != NULL) {
+		CFStringRef text = CFCopyDescription(value);
+		if (text != NULL) {
+			if (!CFStringGetCString(text, as, sizeof(as), kCFStringEncodingUTF8)) {
+				strcpy(as, "(long)");
+			}
+			CFRelease(text);
+		}
+	}
+	SAY("%s %s: %s: %s (%d)\n", what, name, as, status == 0 ? "taken" : "REFUSED", (int)status);
+}
+
 static OSStatus
 encoder_copy_property(object_ref self, CFStringRef key, CFAllocatorRef allocator, void *to)
 {
@@ -785,6 +824,9 @@ encoder_copy_property(object_ref self, CFStringRef key, CFAllocatorRef allocator
 	}
 	*(CFTypeRef *)to = value != NULL ? CFRetain(value) : NULL;
 	pthread_mutex_unlock(&e->lock);
+	if (status != 0) {
+		setting_say("asked for", key, NULL, status);
+	}
 	return status;
 }
 
@@ -797,6 +839,7 @@ encoder_set_property(object_ref self, CFStringRef key, CFTypeRef value)
 		return BAD_PARAMETER;
 	}
 	if (is_named(key, BY_HARDWARE)) {
+		setting_say("set", key, value, READ_ONLY);
 		return READ_ONLY;
 	}
 	for (size_t i = 0; i < PROPERTIES; i++) {
@@ -806,6 +849,7 @@ encoder_set_property(object_ref self, CFStringRef key, CFTypeRef value)
 		const enum kind kind = properties[i].kind;
 		if (value != NULL && CFGetTypeID(value) != (kind == A_NUMBER ? CFNumberGetTypeID() : kind == A_SWITCH ? CFBooleanGetTypeID() :
 		    kind == A_NAME ? CFStringGetTypeID() : CFArrayGetTypeID())) {
+			setting_say("set", key, value, BAD_PARAMETER);
 			return BAD_PARAMETER;
 		}
 		pthread_mutex_lock(&e->lock);
@@ -816,8 +860,10 @@ encoder_set_property(object_ref self, CFStringRef key, CFTypeRef value)
 		}
 		e->paced = e->paced || properties[i].pace;
 		pthread_mutex_unlock(&e->lock);
+		setting_say("set", key, value, 0);
 		return 0;
 	}
+	setting_say("set", key, value, NOT_SUPPORTED);
 	return NOT_SUPPORTED;
 }
 
@@ -901,6 +947,9 @@ encoder_start(object_ref self, object_ref session, CMVideoDimensions size, CFDic
 	const bool good = e->worker;
 	pthread_mutex_unlock(&e->lock);
 	SAY("%dx%d: a session%s\n", size.width, size.height, good ? "" : " WITHOUT A WORKER");
+	if (poplar_encoder_began != NULL) {
+		poplar_encoder_began();
+	}
 	return good ? 0 : NO_MEMORY;
 }
 

@@ -31,7 +31,7 @@ As of **2026-12-28** the phone boots to the **iOS home screen** on its four Gold
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
 | Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, (`adsp=5`). It uses Sony's own equalizer settings for each speaker and the same 12 dB boost as Android, with a limiter against distortion and overload. The volume buttons follow Android's volume curve, and the sound is turned down if an amplifier gets hot. It is ready before the lock screen appears |
-| Video | The phone's own video chip (Venus) decodes **H.264 and HEVC** for iOS, up to 1080p, so the CPU no longer has to. Apps get it through VideoToolbox, with a plug-in of ours. **Making** H.264 with the chip, for screen recording and export, passed its test on the phone, but **screen recording does not work yet**: no picture of the screen reaches it |
+| Video | The phone's own video chip (Venus) decodes **H.264 and HEVC** for iOS, up to 1080p, so the CPU no longer has to. Apps get it through VideoToolbox, with a plug-in of ours. **Making** H.264 with the chip, for screen recording and export, works too: **the screen can be recorded** and the recording is saved to Photos |
 | Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages also runs and fetches its sources, but the easy install below does not include it: its pack is made separately with `tools/mk-jb.py` |
 
 ## What does not work (yet)
@@ -274,7 +274,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
 3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, ~~no re-reading of pictures that have not changed~~, ~~cheaper labels~~, ~~only the touched parts of the screen read back~~, ~~less CPU time for each picture, first part~~, then more of that, fewer full-screen passes, and CoreAnimation on Metal.
 4. **Tweaks**: ~~a loader~~, ~~ElleKit~~, ~~Sileo with the Procursus packages~~, ~~tweaks in the home screen and in apps~~.
-5. **Video chip**: ~~start its firmware~~, ~~open a session~~, ~~decode H.264~~, ~~give it to iOS~~, ~~HEVC~~, ~~make H.264~~, then screen recording (it gets no pictures yet), and two videos at once.
+5. **Video chip**: ~~start its firmware~~, ~~open a session~~, ~~decode H.264~~, ~~give it to iOS~~, ~~HEVC~~, ~~make H.264~~, ~~screen recording~~, then two videos at once.
 6. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits

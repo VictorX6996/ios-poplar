@@ -465,7 +465,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  */
 static int blit_targets = 1;
 static int fresh_pictures = 1;          /* a label's picture is new each time it is cleared (nothing_read(), clear_now()) */
-static int trials;                      /* backboardd: fresh_pictures as asked for, plus 1 (trial_choose()) */
+static bool trials;                     /* backboardd with boot-arg gltrial=1 (trial_choose()) */
 extern unsigned poplar_trial;           /* Mesa's, a5xx/fd5_gmem.c */
 static int shrink_targets;              /* backboardd: the kernel has buffers of the panel's size for the display's surfaces (panel_draw()) */
 static uint32_t panel_ids[2];
@@ -1927,25 +1927,27 @@ frame_begin(struct eagl *e)
 }
 
 /*
- * Stage 10C.57: Maps' panels vanish for a picture, and three things may do it. With the boot argument
- * gltrial=1 the way to draw is chosen between two pictures by the minute the status bar shows, so that a video of the
- * screen tells which of them was tried: the minute modulo 4 is 0: as before; 1: the GPU is waited for before its read cache is emptied; 2: no visibility streams;
- * 3: without the savings of 10C.46 and 10C.47.
+ * Maps' panels vanish for a picture. With the boot argument gltrial=1 the way to draw is chosen between two pictures by the
+ * minute the status bar shows, and the kernel counts the pictures with the dashes that come with it (Stage 10C.67,
+ * SweetFramebuffer.cpp, sweet_say_dashes()). The minute modulo 4 is 0: as before; 1: always in tiles (a pass of up to five
+ * draws goes past them otherwise); 2: never in tiles where that can be; 3: as before, but all is waited for and the caches
+ * emptied before a tile is loaded. Not it (Stage 10C.57): waits around the read cache, visibility streams, the savings of
+ * 10C.46 and 10C.47.
  */
 static void
 trial_choose(void)
 {
-	static const char *const names[] = { "as before", "waits around the read cache", "no visibility streams", "no savings of 10C.46/47" };
+	static const struct { unsigned mesa; const char *name; } ways[] = { { 0, "as before" }, { 3, "always in tiles" },
+		{ 5, "without tiles" }, { 6, "all waited for and emptied before a load" } };
 	static time_t said;
 	time_t minute = time(NULL) / 60;
 
-	if (trials == 0 || minute == said) {
+	if (!trials || minute == said) {
 		return;
 	}
 	said = minute;
-	poplar_trial = (unsigned)(minute % 4);
-	fresh_pictures = poplar_trial != 3 && trials == 2;
-	say("poplar-gl: [10C.57] minute %u: %s\n", (unsigned)(minute % 60), names[poplar_trial]);
+	poplar_trial = ways[minute % 4].mesa;
+	say("poplar-why: [10C.67] minute %u, way %u: %s\n", (unsigned)(minute % 60), (unsigned)(minute % 4), ways[minute % 4].name);
 }
 
 /*
@@ -8239,7 +8241,7 @@ install(void)
 		tight_draws = strstr(arguments, "gltight=0") == NULL;
 		fresh_pictures = strstr(arguments, "glfresh=0") == NULL;
 		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "gltrial=1") != NULL) {
-			trials = fresh_pictures + 1;
+			trials = true;
 		}
 		if (getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0 && strstr(arguments, "badge=1") != NULL) {
 			badge.frames = calloc(BADGE_FRAMES, sizeof(*badge.frames));

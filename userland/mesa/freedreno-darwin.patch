@@ -223,7 +223,7 @@
  
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -138,9 +138,22 @@
+@@ -138,9 +138,25 @@
  fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
@@ -232,6 +232,9 @@
 +   /* (poplar, 10C.62) one of the ways that are tried: always in tiles */
 +   if (poplar_trial == 3)
 +      return false;
++   /* (10C.67) and without tiles, whatever a stock driver prefers */
++   if (poplar_trial == 5)
++      return !batch->cleared && pfb->samples <= 1;
 +   unsigned gmem_reason = batch->gmem_reason;
 +   unsigned max_draws = 5;
 +
@@ -668,7 +671,7 @@
     const struct fd_gmem_stateobj *gmem = batch->gmem_state;
  
     /* workaround: Like on a3xx, hw binning and scissor optimization
-@@ -399,6 +405,13 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+@@ -399,6 +405,19 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
     OUT_PKT4(ring, REG_A5XX_VFD_POWER_CNTL, 1);
     OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* VFD_POWER_CNTL */
  
@@ -677,12 +680,18 @@
 +    */
 +   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
 +   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++   /* (10C.67) one of the ways that are tried: everything is waited for and emptied before a load */
++   if (poplar_trial == 6) {
++      fd5_event_write(batch, ring, CACHE_FLUSH_TS, true);
++      fd5_cache_flush(batch, ring);
++      OUT_PKT7(ring, CP_WAIT_FOR_ME, 0);
++   }
 +   fd_reset_wfi(batch);
 +
     /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
     fd_wfi(batch, ring);
     OUT_PKT4(ring, REG_A5XX_RB_CCU_CNTL, 1);
-@@ -691,6 +704,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+@@ -691,6 +710,13 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
  
     fd5_emit_lrz_flush(batch, ring);
  

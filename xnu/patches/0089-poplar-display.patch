@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..793cc5a 100644
+index a62416c..5082084 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -1038,7 +1038,7 @@ index a62416c..793cc5a 100644
  }
  
  static uint32_t
-@@ -286,119 +1098,1998 @@ get32(const uint8_t *p, uint32_t off)
+@@ -286,119 +1098,2084 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -2660,6 +2660,93 @@ index a62416c..793cc5a 100644
 +	}
 +}
 +
++/*
++ * Stage 10C.67: Maps' panels vanish for a picture, and dark dashes come with that: one row high, 16 pixels wide, 64 bytes of a
++ * picture stored row by row. They are counted in every second picture as CoreAnimation drew it, before the shrink, in its right
++ * third. A stroke of a letter is two rows high at least. gltrial=1 has backboardd draw in another way each minute (eagl.c,
++ * trial_choose()): the counts are kept by the minute modulo 4, so that the log says which way has them.
++ */
++static void
++sweet_say_dashes(const uint8_t *rec)
++{
++	static struct { uint32_t looks, torn; } ways[4];
++	static uint32_t wanted = 2u, pictures, said, minutes;
++	uint32_t id = 0, dashes = 0, left = ~0u, right = 0, top = ~0u, bottom = 0;
++	clock_sec_t seconds = 0;
++	clock_usec_t micro = 0;
++
++	if (wanted == 2u) {
++		uint32_t on = 0;
++		wanted = PE_parse_boot_argn("gltrial", &on, sizeof(on)) && on != 0u;
++	}
++	if (wanted == 0u || (++pictures & 1u) != 0u || sweet_layers_shown(rec) != 1u) {
++		return;
++	}
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS && id == 0u; i++) {
++		id = (get32(rec, 0x104) & (1u << i)) != 0u ? get32(rec, 0x54 + 4 * i) : 0u;
++	}
++	SweetSurface *s = id != 0u ? sweet_surface_copy(id) : NULL;
++	if (s == NULL) {
++		return;
++	}
++	const uint32_t width = s->width, height = s->height, rowBytes = s->bytesPerRow;
++	const uint8_t *pixels = (const uint8_t *)s->kernelAddress();
++
++	if (pixels == NULL || width < 1000u || height < 1000u || s->memory == NULL || rowBytes / 4u < width ||
++	    (s->bytesPerElement != 0u && s->bytesPerElement != 4u) ||
++	    (uint64_t)s->offset + (uint64_t)height * rowBytes > s->memory->getLength()) {
++		s->release();
++		return;
++	}
++	pixels += s->offset;
++	auto green = [&](uint32_t x, uint32_t y) -> uint32_t {
++		return pixels[(uint64_t)y * rowBytes + x * 4u + 1u];
++	};
++	const uint32_t first = (width * 2u / 3u) & ~15u;
++	for (uint32_t y = 100u + (pictures >> 1 & 1u); y < height - 100u; y += 2u) {
++		/* (the GPU drew it: the CPU's cache may have older rows) */
++		sweet_dcache_flush((vm_offset_t)(pixels + (uint64_t)y * rowBytes + first * 4u), (width - first) * 4u);
++		for (uint32_t x = first; x + 16u <= width; x += 16u) {
++			if (green(x + 4u, y) >= 72u || green(x + 2u, y) >= 72u || green(x + 6u, y) >= 72u) {
++				continue;
++			}
++			sweet_dcache_flush((vm_offset_t)(pixels + (uint64_t)(y - 1u) * rowBytes + x * 4u), 64u);
++			sweet_dcache_flush((vm_offset_t)(pixels + (uint64_t)(y + 1u) * rowBytes + x * 4u), 64u);
++			if (green(x + 4u, y - 1u) < 120u || green(x + 4u, y + 1u) < 120u) {
++				continue;
++			}
++			dashes++;
++			left = x < left ? x : left;
++			right = x > right ? x : right;
++			top = y < top ? y : top;
++			bottom = y;
+ 		}
+-		if (dy < 0) {
+-			sy -= dy;
+-			h += dy;
+-			dy = 0;
++	}
++	clock_get_calendar_microtime(&seconds, &micro);
++	const uint32_t minute = (uint32_t)(seconds / 60u), way = minute & 3u;
++	const bool torn = dashes >= 12u && bottom - top >= 128u;
++
++	if (minutes != minute) {
++		minutes = minute;
++		IOLog("SWEET FB: [10C.67] pictures with dashes, by the way to draw: 0: %u of %u, 1: %u of %u, 2: %u of %u, 3: %u of %u; now way %u\n",
++		    ways[0].torn, ways[0].looks, ways[1].torn, ways[1].looks, ways[2].torn, ways[2].looks, ways[3].torn, ways[3].looks, way);
++	}
++	ways[way].looks++;
++	ways[way].torn += torn;
++	if (torn && ++said <= 200u) {
++		uint64_t now = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++		IOLog("SWEET FB: [10C.67] DASHES: %u in swap %u, surface %u fence %u, x %u-%u y %u-%u, way %u, second %u of the minute, at %llu us\n",
++		    dashes, get32(rec, 0x50), id, s->wrote, left, right, top, bottom, way, (uint32_t)(seconds % 60u), now / NSEC_PER_USEC);
++	}
++	s->release();
++}
++
 +/* Which of those buffers may be drawn into: not shown, and not waiting for the display to let go of it. */
 +extern "C" unsigned
 +sweet_fb_panels_free(void)
@@ -2677,10 +2764,8 @@ index a62416c..793cc5a 100644
 +		if (2u + i != shown && 2u + i != prior) {
 +			mask |= 1u << i;
  		}
--		if (dy < 0) {
--			sy -= dy;
--			h += dy;
--			dy = 0;
+-		if (w > (int32_t)s->width - sx) {
+-			w = (int32_t)s->width - sx;
 +	}
 +	return mask;
 +}
@@ -2709,8 +2794,8 @@ index a62416c..793cc5a 100644
 +		if ((mask & (1u << i)) == 0u || id == 0u) {
 +			continue;
  		}
--		if (w > (int32_t)s->width - sx) {
--			w = (int32_t)s->width - sx;
+-		if (h > (int32_t)s->height - sy) {
+-			h = (int32_t)s->height - sy;
 +		SweetSurface *s = sweet_surface_copy(id);
 +		if (s == NULL || s->width != fLogicalW || s->height != fLogicalH || get32(a, 0) != 0u || get32(a, 4) != 0u ||
 +		    get32(b, 0) != 0u || get32(b, 4) != 0u || get32(b, 8) != fLogicalW || get32(b, 12) != fLogicalH) {
@@ -2726,8 +2811,8 @@ index a62416c..793cc5a 100644
 +				slot = 1u + s->panel;
 +			}
  		}
--		if (h > (int32_t)s->height - sy) {
--			h = (int32_t)s->height - sy;
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
 +		OSSafeReleaseNULL(s);
 +	}
 +	counts[why]++;
@@ -2834,6 +2919,9 @@ index a62416c..793cc5a 100644
 +	uint64_t begin = mach_absolute_time();
 +	t.pre = begin - start;
 +	bool drew = ready && (shrunk ? panelDrawn(rec, next, t) : composeFrame(rec, dst, direct, t));
++	if (drew && !t.gpuTimeout) {
++		sweet_say_dashes(rec);
++	}
 +	uint64_t composed = mach_absolute_time();
 +	uint64_t tick = 0, submitted = 0;
 +	/* The previous displayed slot remains untouched until CTL clears. */
@@ -2855,8 +2943,8 @@ index a62416c..793cc5a 100644
 +			memcpy((void *)target, (const void *)fShadow, (size_t)fRowBytes * fHeight);
 +			t.copy += mach_absolute_time() - composed;
  		}
--		if (w > (int32_t)fWidth - dx) {
--			w = (int32_t)fWidth - dx;
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		if (flip) {
 +			tick = __atomic_load_n(&fLastTick, __ATOMIC_ACQUIRE);
@@ -2880,8 +2968,11 @@ index a62416c..793cc5a 100644
 +			}
 +			t.post = mach_absolute_time() - submit;
  		}
--		if (h > (int32_t)fHeight - dy) {
--			h = (int32_t)fHeight - dy;
+-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+-		    (uint64_t)(sx + w) * 4;
+-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+-		    s->memory == NULL || last > s->memory->getLength()) {
+-			src = 0;
 +	}
 +	uint64_t end = mach_absolute_time();
 +
@@ -2948,11 +3039,11 @@ index a62416c..793cc5a 100644
 +			IOLog("SWEET BL: [d14g14] %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
 +			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0ULL);
  		}
--		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
--		    (uint64_t)(sx + w) * 4;
--		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
--		    s->memory == NULL || last > s->memory->getLength()) {
--			src = 0;
+-		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
 +	}
 +	OSSafeReleaseNULL(it);
 +}
@@ -3010,12 +3101,7 @@ index a62416c..793cc5a 100644
 +			scaled = 16ULL;
 +		} else if (scaled > 4095ULL) {
 +			scaled = 4095ULL;
- 		}
--		if (src != 0 && bpe == 4) {
--			for (int32_t y = 0; y < h; y++) {
--				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
--				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
--				    (size_t)w * 4);
++		}
 +		lvl = (uint16_t)scaled;
 +	}
 +	IOLockLock(fLock);
@@ -3106,7 +3192,7 @@ index a62416c..793cc5a 100644
  }
  
  bool
-@@ -519,6 +3210,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -519,6 +3296,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
@@ -3124,7 +3210,7 @@ index a62416c..793cc5a 100644
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
-@@ -535,17 +3237,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,17 +3323,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -3220,7 +3306,7 @@ index a62416c..793cc5a 100644
  	default:
  		break;
  	}
-@@ -568,4 +3346,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +3432,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

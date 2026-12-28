@@ -2046,6 +2046,11 @@ rw_metal_wanted_here(void)
 		if (!strcmp(arg, "metal=1")) enabled = YES;
 		if (!strcmp(arg, "metal_webgl=1")) web = YES;
 	}
+	/* the whole screen (Stage 10C.67): libpoplar-inject says at each start whether it is Metal's turn (metal_turn()) */
+	if (!strcmp(me, "backboardd")) {
+		const char *turn = getenv("POPLAR_METAL_CA");
+		return enabled && turn != NULL && !strcmp(turn, "1");
+	}
 	return enabled && (!strcmp(me, "Weather") || !strcmp(me, "Maps") ||
 	    !strcmp(me, "com.apple.MapKit.SnapshotService") || !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
 }
@@ -9672,11 +9677,42 @@ static rw_spec5_t rw_metal_spec5;
 static rw_spec_async_t rw_metal_spec_async;
 static rw_spec_async_task_t rw_metal_spec_async_task;
 
+/*
+ * The generic uber shader where Metal makes the specialisations itself (metal_fc=0): backboardd is not to have it compiled
+ * (see rw_generic_mode()). libpoplar-inject has CoreAnimation not ask for it (metal_turn()); one that comes all the same is
+ * refused and said.
+ */
+static bool
+rw_generic_refused(id base, id descriptor, NSError **error)
+{
+	static int here = -1;
+	static unsigned refused;
+
+	if (here < 0) {
+		here = !strcmp(getprogname(), "backboardd");
+	}
+	if (!here || descriptor == nil ||
+	    !rw_is_generic(base, ((id (*)(id, SEL))objc_msgSend)(descriptor, sel_getUid("constantValues")))) {
+		return false;
+	}
+	if (++refused <= 8 || refused % 100 == 0) {
+		rw_print("Stage 10C.67 the generic shader is REFUSED (%u so far)\n", refused);
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"HakiosMetal" code:2 userInfo:@{
+		    NSLocalizedDescriptionKey: @"the generic uber shader is not compiled on this device" }];
+	}
+	return true;
+}
+
 /* -newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error: */
 static id
 rw_spec4(id self, SEL cmd, id descriptor, id archive, id cache, NSError **error)
 {
 	if (!rw_function_constants_enabled()) {
+		if (rw_generic_refused(self, descriptor, error)) {
+			return nil;
+		}
 		return rw_metal_spec4(self, cmd, descriptor, archive, cache, error);
 	}
 	return rw_specialized_from_descriptor(self, descriptor, error);
@@ -9687,6 +9723,9 @@ static id
 rw_spec5(id self, SEL cmd, id descriptor, id archive, id cache, id task, NSError **error)
 {
 	if (!rw_function_constants_enabled()) {
+		if (rw_generic_refused(self, descriptor, error)) {
+			return nil;
+		}
 		return rw_metal_spec5(self, cmd, descriptor, archive, cache, task, error);
 	}
 	return rw_specialized_from_descriptor(self, descriptor, error);
@@ -9697,6 +9736,13 @@ static void
 rw_spec_async(id self, SEL cmd, id descriptor, id archive, id cache, BOOL sync, id handler)
 {
 	if (!rw_function_constants_enabled()) {
+		NSError *why = nil;
+		if (rw_generic_refused(self, descriptor, &why)) {
+			if (handler != nil) {
+				((void (^)(id, NSError *))handler)(nil, why);
+			}
+			return;
+		}
 		rw_metal_spec_async(self, cmd, descriptor, archive, cache, sync, handler);
 		return;
 	}
@@ -9713,6 +9759,13 @@ rw_spec_async_task(id self, SEL cmd, id descriptor, id archive, id cache, BOOL s
 		   id handler)
 {
 	if (!rw_function_constants_enabled()) {
+		NSError *why = nil;
+		if (rw_generic_refused(self, descriptor, &why)) {
+			if (handler != nil) {
+				((void (^)(id, NSError *))handler)(nil, why);
+			}
+			return;
+		}
 		rw_metal_spec_async_task(self, cmd, descriptor, archive, cache, sync, task, handler);
 		return;
 	}

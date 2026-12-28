@@ -31,7 +31,7 @@ Tính đến **28/12/2026**, máy khởi động được vào **màn hình chí
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
 | Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x (`adsp=5`). Dùng đúng bộ chỉnh âm (EQ) của Sony cho từng loa và mức tăng 12 dB như Android, kèm bộ giới hạn để tránh méo tiếng và quá tải. Phím âm lượng theo đường cong âm lượng của Android, và máy tự giảm tiếng nếu mạch khuếch đại bị nóng. Loa sẵn sàng trước khi màn hình khoá hiện ra |
-| Video | Chip video riêng của máy (Venus) giải mã **H.264 và HEVC** cho iOS, tối đa 1080p, nên CPU không phải làm việc này nữa. Ứng dụng dùng chip qua VideoToolbox, nhờ một plug-in của dự án. Phần **nén** H.264 bằng chip, dùng khi quay màn hình và xuất video, đã chạy đúng khi thử trên máy, nhưng **quay màn hình vẫn chưa hoạt động**: chưa có hình nào của màn hình được đưa tới bộ nén |
+| Video | Chip video riêng của máy (Venus) giải mã **H.264 và HEVC** cho iOS, tối đa 1080p, nên CPU không phải làm việc này nữa. Ứng dụng dùng chip qua VideoToolbox, nhờ một plug-in của dự án. Phần **nén** H.264 bằng chip, dùng khi quay màn hình và xuất video, cũng đã hoạt động: **quay được màn hình** và video quay được lưu vào Ảnh |
 | Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus cũng chạy và tải được nguồn, nhưng phần cài đặt dễ dàng bên dưới không kèm theo Sileo: gói này được tạo riêng bằng `tools/mk-jb.py` |
 
 ## Những gì chưa chạy
@@ -274,7 +274,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
 3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, ~~không đọc lại những hình chưa thay đổi~~, ~~vẽ nhãn chữ nhẹ hơn~~, ~~chỉ đọc lại phần màn hình cần dùng~~, ~~giảm thời gian CPU cho mỗi hình, phần đầu~~, tiếp theo là giảm thêm nữa, bớt số lượt vẽ cả màn hình, và chạy CoreAnimation trên Metal.
 4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, ~~Sileo cùng các gói Procursus~~, ~~tweak trong màn hình chính và các ứng dụng~~.
-5. **Chip video**: ~~khởi động firmware~~, ~~mở phiên làm việc~~, ~~giải mã H.264~~, ~~đưa vào iOS~~, ~~HEVC~~, ~~nén H.264~~, tiếp theo là quay màn hình (hiện chưa nhận được hình), và hai video cùng lúc.
+5. **Chip video**: ~~khởi động firmware~~, ~~mở phiên làm việc~~, ~~giải mã H.264~~, ~~đưa vào iOS~~, ~~HEVC~~, ~~nén H.264~~, ~~quay màn hình~~, tiếp theo là hai video cùng lúc.
 6. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
 
 ## Ghi công

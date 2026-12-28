@@ -68,6 +68,8 @@ get_shared_cache_range(size_t *length)
 #define VT_WINDOW_SURFACE       0x1d5b2cbe8UL   /* CA::WindowServer::IOSurface */
 #define FN_COPY_IOSURFACE       0x18832aa6cUL
 
+#define CA_NO_GENERIC           0x1e1df7762UL   /* QuartzCore: not 0 = the generic Metal shader is not asked for */
+
 static uintptr_t cache_slide;
 
 static bool
@@ -200,6 +202,78 @@ quartz_core_gles_fixes(void *lib)
 	    my_copy_iosurface) != NULL;
 	fprintf(stderr, "poplar-inject: GLESContext hooks: function_supported %s, function_uniform %s; [10C.64] screen copy %s\n",
 	    orig_function_supported ? "on" : "OFF", orig_function_uniform ? "on" : "OFF", copies ? "on" : "OFF");
+}
+
+/*
+ * Stage 10C.67, boot argument metal_ca=1: an experiment, CoreAnimation draws the whole screen with Metal and not with OpenGL ES.
+ * It takes Metal if there is a device when backboardd starts, and our driver has one here only if POPLAR_METAL_CA says so
+ * (metal_driver.m, rw_metal_wanted_here()). A file is written first, and one that is there means OpenGL and is taken away: so
+ * the two take turns from start to start, and after a crash or a black screen the next start is OpenGL's.
+ *
+ * CoreAnimation draws a layer whose own shader is not ready with one that has every feature in it, which is more than this
+ * phone can compile. With the byte at CA_NO_GENERIC set, it waits for the layer's own.
+ */
+static const char *const metal_turns[] = { "/private/var/tmp/.poplar_metal_ca", "/private/var/mobile/Library/Caches/.poplar_metal_ca" };
+
+static void *
+metal_steady_thread(void *arg)
+{
+	(void)arg;
+	sleep(60);
+	fprintf(stderr, "poplar-why: [10C.67] Metal: this backboardd has been there for 60 s\n");
+	return NULL;
+}
+
+static void
+metal_turn(const char *args)
+{
+	const unsigned places = sizeof(metal_turns) / sizeof(metal_turns[0]);
+	unsigned there = 0, written = 0;
+	pthread_t thread;
+
+	unsetenv("POPLAR_METAL_CA");
+	if (!bootarg_has(args, "metal_ca=1")) {
+		return;
+	}
+	for (unsigned i = 0; i < places; i++) {
+		if (access(metal_turns[i], F_OK) == 0) {
+			there++;
+			if (unlink(metal_turns[i]) != 0) {
+				fprintf(stderr, "poplar-why: [10C.67] %s stays (errno %d): OpenGL from now on\n", metal_turns[i], errno);
+			}
+		}
+	}
+	if (there != 0) {
+		fprintf(stderr, "poplar-why: [10C.67] the screen is drawn by OPENGL: the start before this one was Metal's\n");
+		return;
+	}
+	if (orig_function_supported == NULL) {
+		fprintf(stderr, "poplar-why: [10C.67] the screen is drawn by OPENGL: this is not the QuartzCore that is known\n");
+		return;
+	}
+	for (unsigned i = 0; i < places; i++) {
+		int fd = open(metal_turns[i], O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+
+		if (fd < 0) {
+			fprintf(stderr, "poplar-why: [10C.67] %s: errno %d\n", metal_turns[i], errno);
+			continue;
+		}
+		/* (the phone may hang: it must be on the disk before) */
+		written += write(fd, "1\n", 2) == 2 && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0);
+		close(fd);
+	}
+	if (written == 0) {
+		fprintf(stderr, "poplar-why: [10C.67] the screen is drawn by OPENGL: there would be no way back from Metal\n");
+		return;
+	}
+	volatile uint8_t *no_generic = (volatile uint8_t *)(CA_NO_GENERIC + cache_slide);
+	const uint8_t was = *no_generic;
+	*no_generic = 1;
+	setenv("POPLAR_METAL_CA", "1", 1);
+	fprintf(stderr, "poplar-why: [10C.67] THE SCREEN IS DRAWN BY METAL (generic shader switch %u -> 1); the next start is OpenGL's\n", was);
+	if (pthread_create(&thread, NULL, metal_steady_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
 }
 
 /* for ca_compare.m, whose process has the same OpenGL ES renderer and nothing else of this */
@@ -2662,6 +2736,7 @@ poplar_inject_init(void)
 		return;
 	}
 	quartz_core_gles_fixes(lib);
+	metal_turn(args);
 	fprintf(stderr, "poplar-inject: [d14g14] handlers set, %s loaded\n", POPLAR_GL);
 	syslog(LOG_NOTICE, "poplar-inject: [d14g14] %s loaded", POPLAR_GL);
 }

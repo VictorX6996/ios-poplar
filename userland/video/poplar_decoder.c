@@ -574,14 +574,20 @@ frame_forget(struct frame *f)
 	memset(f, 0, sizeof(*f));
 }
 
+/*
+ * Apple's HEVC decoder writes what it did to `info` without a look at the pointer: the worker, who has nobody to tell it to,
+ * gave none, and mediaserverd ended, with the screen recording it had at work (Stage 10C.66's log).
+ */
 static OSStatus
 apples_decode(struct decoder *d, object_ref frame, CMSampleBufferRef sample, uint32_t flags, uint32_t *info)
 {
+	uint32_t unheard = 0;
+
 	if (d->anew) {
 		d->anew = false;
 		(void)inner_class(d)->start(d->inner, d->session, CMSampleBufferGetFormatDescription(sample));
 	}
-	return inner_class(d)->decode(d->inner, frame, sample, flags, info);
+	return inner_class(d)->decode(d->inner, frame, sample, flags, info != NULL ? info : &unheard);
 }
 
 /* Not under the lock: what VideoToolbox does with it may lead back here. */

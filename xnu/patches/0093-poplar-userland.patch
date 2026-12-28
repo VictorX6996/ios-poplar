@@ -126,7 +126,7 @@ index bb2a2bf..cb38d9c 100644
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 68612db..8bc8a78 100644
+index 68612db..09bfd08 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -667,12 +667,43 @@ exec_shell_imgact(struct image_params *imgp)
@@ -243,12 +243,44 @@ index 68612db..8bc8a78 100644
  
  			error = open1(imgp->ip_vfs_context, ndp,
  			    psfa->psfaa_openargs.psfao_oflag,
-@@ -3344,6 +3428,60 @@ spawn_posix_cred_adopt(proc_t p,
+@@ -3344,6 +3428,92 @@ spawn_posix_cred_adopt(proc_t p,
  	return 0;
  }
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +extern volatile uint32_t sweet_screen_off;      /* bsd/dev/sweet_cpufreq.c */
++
++/*
++ * Stage 10C.67: launchd ends an extension that has not checked in after 5 s. Since PosterBoard goes first (10C.62) the
++ * wallpaper's has its start in the thickest of the boot, and was ended twice in every boot. The limit is a number in launchd's
++ * data, copied into each service as that is made: it is 20 from launchd's first posix_spawn() on. Only this launchd's
++ * (iOS 16.7.16: the limit, then 30) is changed, and only in memory.
++ */
++#define LAUNCHD_EXTENSION_TIME  0x71790
++extern mach_vm_address_t sweet_task_header(task_t task);
++
++static void
++sweet_extension_time(proc_t p)
++{
++	static uint32_t done;
++	uint32_t is[2] = { 0, 0 }, wanted = 20;
++	user_addr_t at;
++	int error;
++
++	if (proc_getpid(p) != 1 || p != current_proc() || __atomic_exchange_n(&done, 1u, __ATOMIC_RELAXED) != 0) {
++		return;
++	}
++	at = (user_addr_t)sweet_task_header(proc_task(p));
++	error = at == 0 ? EINVAL : copyin(at + LAUNCHD_EXTENSION_TIME, is, sizeof(is));
++	if (error == 0 && (is[0] != 5 || is[1] != 30)) {
++		error = ENOENT;
++	}
++	if (error == 0) {
++		error = copyout(&wanted, at + LAUNCHD_EXTENSION_TIME, sizeof(wanted));
++	}
++	printf("SWEET: [10C.67] launchd gives an extension %u s (%u, %u were there): %s %d\n", error == 0 ? wanted : is[0], is[0], is[1],
++	    error == 0 ? "done" : "LEFT ALONE, error", error);
++}
 +
 +/*
 + * poplar, Stage 10C.32: these have no hardware to work with, end at once and are started again without end (lskdd
@@ -304,18 +336,19 @@ index 68612db..8bc8a78 100644
  /*
   * posix_spawn
   *
-@@ -3416,6 +3554,10 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3416,6 +3586,11 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		struct vnode_attr origva;
  	} *__spawn_data;
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_extension_time(p);
 +	sweet_hold_start(p, uap->path);
 +#endif
 +
  	/*
  	 * Allocate a big chunk for locals instead of using stack since these
  	 * structures are pretty big.
-@@ -5568,10 +5710,130 @@ bad:
+@@ -5568,10 +5743,130 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -446,7 +479,7 @@ index 68612db..8bc8a78 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -5741,6 +6003,33 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5741,6 +6036,33 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -480,7 +513,7 @@ index 68612db..8bc8a78 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -6265,6 +6554,24 @@ exec_check_permissions(struct image_params *imgp)
+@@ -6265,6 +6587,24 @@ exec_check_permissions(struct image_params *imgp)
  		vap->va_mode &= ~(VSUID | VSGID);
  	}
  
@@ -505,7 +538,7 @@ index 68612db..8bc8a78 100644
  	/*
  	 * Disable _POSIX_SPAWN_ALLOW_DATA_EXEC and _POSIX_SPAWN_DISABLE_ASLR
  	 * flags for setuid/setgid binaries.
-@@ -7414,6 +7721,28 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7414,6 +7754,28 @@ process_signature(proc_t p, struct image_params *imgp)
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  			/* SWEET runs every iOS binary this way: one short line per exec. */
  			printf("exec %s\n", p->p_name);
@@ -2745,7 +2778,7 @@ index a20a764..4fb569f 100644
  			continue;
  		}
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
-index 67c5f79..4731f9b 100644
+index 67c5f79..716c09d 100644
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
 @@ -87,6 +87,7 @@
@@ -2756,7 +2789,24 @@ index 67c5f79..4731f9b 100644
  #include <mach/boolean.h>
  #include <mach/host_priv.h>
  #include <mach/machine/vm_types.h>
-@@ -7502,7 +7503,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS(void)
+@@ -712,6 +713,16 @@ task_set_mach_header_address(
+ 	task_unlock(task);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Where a task's own program begins (kern_exec.c, sweet_extension_time()). */
++mach_vm_address_t sweet_task_header(task_t task);
++mach_vm_address_t
++sweet_task_header(task_t task)
++{
++	return task->mach_header_vm_address;
++}
++#endif
++
+ void
+ task_bank_reset(__unused task_t task)
+ {
+@@ -7502,7 +7513,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS(void)
  
  	kr = send_resource_violation(send_cpu_wakes_violation, task, &lei,
  	    fatal ? kRNFatalLimitFlag : 0);
@@ -2765,7 +2815,7 @@ index 67c5f79..4731f9b 100644
  		printf("send_resource_violation(CPU wakes, ...): error %#x\n", kr);
  	}
  
-@@ -7736,7 +7737,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MUCH_IO(int flavor)
+@@ -7736,7 +7747,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MUCH_IO(int flavor)
  	    pid, flavor, (lei.lei_balance / (1024 * 1024)), (lei.lei_limit / (1024 * 1024)), (lei.lei_refill_period / NSEC_PER_SEC));
  
  	kr = send_resource_violation(send_disk_writes_violation, task, &lei, kRNFlagsNone);

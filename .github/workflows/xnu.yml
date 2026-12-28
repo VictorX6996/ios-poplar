@@ -315,7 +315,7 @@ jobs:
           grep -q 'SWEET_HOLD_OFTEN' xnu/bsd/kern/kern_exec.c
           grep -q 'sweet_hold_start(p, uap->path)' xnu/bsd/kern/kern_exec.c
           grep -q '"driverkitd"' xnu/bsd/kern/kern_memorystatus.c
-          grep -q 'MUSIC_LATE_MS' xnu/bsd/dev/sweet_poplar_adsp.c
+          grep -q 'queue_cut(tail)' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q '\[10C.26\] the codec starts over' xnu/bsd/dev/sweet_poplar_adsp.c
           grep -q 'sweetsurf10' xnu/iokit/Kernel/arm/SweetSurface.cpp
           grep -q 'AegirPoster.appex' xnu/bsd/kern/sweet_stage.c

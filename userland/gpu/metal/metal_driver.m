@@ -750,6 +750,7 @@ static struct {
 				 const unsigned *, char *, size_t);
 	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3], const unsigned[3],
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3], char *, size_t);
+	int (*texture_shrink)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	int (*half_test)(struct rwa_device *, char *, size_t);
 	int (*texture_discard)(struct rwa_texture *);
 	unsigned (*render_touches)(const struct rwa_render *);
@@ -840,6 +841,7 @@ mesa_available(void)
 	*(void **)&mesa.clear_pass = dlsym(mesa.handle, "rwa_clear_pass");
 	*(void **)&mesa.clear_pass_levels = dlsym(mesa.handle, "rwa_clear_pass_levels");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
+	*(void **)&mesa.texture_shrink = dlsym(mesa.handle, "rwa_texture_shrink");
 	*(void **)&mesa.half_test = dlsym(mesa.handle, "rwa_half_test");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.render_touches = dlsym(mesa.handle, "rwa_render_touches");
@@ -1121,11 +1123,142 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 	}
 }
 
+/*
+ * THE PANEL'S BUFFERS (Stage 10C.68). iOS draws 1125x2001 and the panel has 1080x1920. The kernel shrinks each picture on
+ * the processor unless backboardd has done it: into one of two buffers of its own that the display then shows as they are.
+ * eagl.c does that for OpenGL (panel_draw()), and this is the same for Metal: a surface of the screen's size keeps one of
+ * the two for as long as there is a texture over it. A buffer that is still on the screen is not drawn into; such a
+ * picture is the kernel's. All of this under the pipe's lock.
+ */
+#define RW_SCREEN_WIDTH         1125
+#define RW_SCREEN_HEIGHT        2001
+
+static struct {
+	bool looked, on;
+	uint32_t id[2];
+	struct rwa_texture *texture[2];
+	IOSurfaceRef of[2];             /* whose picture it holds */
+	unsigned users[2];              /* textures over that surface that have been drawn into */
+	unsigned shrunk, left;
+} rw_panels;
+
+static bool
+rw_panels_here(struct rwa_device *mesa_device)
+{
+	char why[256] = { 0 };
+
+	rw_pipe_enter();
+	if (!rw_panels.looked) {
+		io_service_t display = IO_OBJECT_NULL;
+		CFTypeRef ids = NULL;
+
+		rw_panels.looked = true;
+		if (!strcmp(getprogname(), "backboardd") && mesa.texture_shrink != NULL) {
+			display = IOServiceGetMatchingService(0, IOServiceMatching("IOMobileFramebuffer"));
+		}
+		if (display != IO_OBJECT_NULL) {
+			ids = IORegistryEntryCreateCFProperty(display, CFSTR("PoplarPanels"), kCFAllocatorDefault, 0);
+			IOObjectRelease(display);
+		}
+		if (ids != NULL && CFGetTypeID(ids) == CFArrayGetTypeID() && CFArrayGetCount(ids) == 2) {
+			rw_panels.on = true;
+			for (int i = 0; i < 2 && rw_panels.on; i++) {
+				CFTypeRef number = CFArrayGetValueAtIndex(ids, i);
+
+				rw_panels.on = CFGetTypeID(number) == CFNumberGetTypeID() &&
+				    CFNumberGetValue(number, kCFNumberSInt32Type, &rw_panels.id[i]) &&
+				    (rw_panels.texture[i] = rwd_texture_of_panel(mesa_device, rw_panels.id[i], why, sizeof(why))) != NULL;
+			}
+		}
+		if (ids != NULL) {
+			CFRelease(ids);
+		}
+		if (!strcmp(getprogname(), "backboardd")) {
+			rw_print("Stage 10C.68 the panel's buffers %u, %u: the picture is shrunk by the %s%s%s\n", rw_panels.id[0],
+			    rw_panels.id[1], rw_panels.on ? "GPU" : "CPU", why[0] ? ": " : "", why);
+		}
+	}
+	bool on = rw_panels.on;
+	rw_pipe_leave();
+	return on;
+}
+
+/* The kernel is told which buffer holds a surface's picture; 0: none does. */
+static void
+rw_panel_tell(IOSurfaceRef surface, int panel)
+{
+	CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &panel);
+
+	if (number != NULL) {
+		IOSurfaceSetValue(surface, CFSTR("PoplarPanel"), number);
+		CFRelease(number);
+	}
+}
+
+/* A texture over the screen goes; `panel` as rw_panel_draw() gave it. */
+static void
+rw_panel_leave(unsigned panel)
+{
+	rw_pipe_enter();
+	if (panel != 0 && rw_panels.users[panel - 1] != 0) {
+		rw_panels.users[panel - 1]--;
+	}
+	rw_pipe_leave();
+}
+
+/* `had`: the buffer this texture has already, 1 or 2, or 0. The one it has now. */
+static unsigned
+rw_panel_draw(struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
+{
+	unsigned unused = 0, panel = had;
+	size_t length = sizeof(unused);
+	char why[256] = { 0 };
+
+	if (!rw_panels.on) {
+		return had;
+	}
+	for (unsigned i = 0; i < 2 && panel == 0; i++) {
+		if (rw_panels.of[i] != NULL && IOSurfaceGetID(rw_panels.of[i]) == IOSurfaceGetID(surface)) {
+			panel = i + 1;
+		}
+	}
+	for (unsigned i = 0; i < 2 && panel == 0; i++) {
+		if (rw_panels.users[i] == 0) {
+			if (rw_panels.of[i] != NULL) {
+				rw_panel_tell(rw_panels.of[i], 0);
+				CFRelease(rw_panels.of[i]);
+			}
+			rw_panels.of[i] = (IOSurfaceRef)CFRetain(surface);
+			rw_panel_tell(surface, (int)i + 1);
+			rw_print("Stage 10C.68 surface %u is shrunk into buffer %u\n", IOSurfaceGetID(surface), rw_panels.id[i]);
+			panel = i + 1;
+		}
+	}
+	if (panel == 0) {
+		return 0;
+	}
+	rw_panels.users[panel - 1] += had == 0;
+	if (sysctlbyname("kern.poplar_panels_free", &unused, &length, NULL, 0) != 0 || (unused & 1u << (panel - 1)) == 0) {
+		rw_panels.left++;
+	} else if (MESA(texture_shrink, texture, rw_panels.texture[panel - 1], why, sizeof(why)) != 0) {
+		rw_print("Stage 10C.68 a picture is not shrunk (%s): the CPU does it from now on\n", why);
+		rw_panels.on = false;
+	} else {
+		rw_panels.shrunk++;
+	}
+	if ((rw_panels.shrunk + rw_panels.left) % 480 == 1) {
+		rw_print("Stage 10C.68 %u pictures shrunk here, %u left to the kernel, the buffer being shown\n", rw_panels.shrunk,
+		    rw_panels.left);
+	}
+	return panel;
+}
+
 /* The private base class. Only what is used of it is declared, and nothing of its layout.
  * -init is its own (its method list has it); -initWithAcceleratorPort: is abstract there,
  * which is precisely the invitation this file accepts. */
 @interface _MTLDevice : NSObject
 - (instancetype)init;
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
 @end
 
 /* The private bases this driver stands on. Only what is used of each is declared, and
@@ -1614,8 +1747,16 @@ rw_bisect_within(void)
 	uint64_t _copiedAt, _copiedHash;
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
+	NSUInteger _copiedPlane;   /* which of the surface's planes, if it has any */
+	id _viewOf;                /* a view of such a copy: the copy, which is what is kept up to date */
+	IOSurfaceRef _screen;      /* backboardd: a surface of the screen's size that the GPU draws into itself (rw_panel_draw()) */
+	unsigned _panel;           /* 1 or 2: the panel's buffer that its picture is shrunk into */
 }
 - (BOOL)copyFromSurface:(IOSurfaceRef)surface;
+- (void)setCopiedPlane:(NSUInteger)plane;
+- (void)setScreen:(IOSurfaceRef)surface;
+- (BOOL)isScreen;
+- (void)shrinkForPanel;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (BOOL)needsWriteback;
 - (void)writeBackToSurface;
@@ -3393,14 +3534,20 @@ static NSData *rw_function_air(id function);
 		 * What that loses is the sharing: a later change to the surface is not seen. The
 		 * surfaces this happens to are icons and other pictures made once and shown.
 		 */
-		id copy = (p == 0 && [d textureType] == MTLTextureType2D) ? [self newTextureWithDescriptor:d] : nil;
+		size_t planes = s != NULL ? IOSurfaceGetPlaneCount((IOSurfaceRef)s) : 0;
+		id copy = (p < MAX(planes, (size_t)1) && [d textureType] == MTLTextureType2D) ? [self newTextureWithDescriptor:d] : nil;
 
 		if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
 			const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
 			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
 
+			[(HakiosMetalTexture *)copy setCopiedPlane:p];
+			if (planes != 0) {
+				RW_AGAIN("Stage 10C.68 plane %lu of a surface of %zu planes ('%#x') is copied: %ux%u format %u\n", p, planes,
+				    (unsigned)IOSurfaceGetPixelFormat((IOSurfaceRef)s), shape.width, shape.height, shape.pixel_format);
+			}
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-			if (base != NULL && row != 0 && [(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s]) {
+			if ((planes != 0 || (base != NULL && row != 0)) && [(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s]) {
 				RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
 				return copy;
 			}
@@ -3409,9 +3556,27 @@ static NSData *rw_function_air(id function);
 		RW_AGAIN("no drawable: %s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:self
-							 texture:texture
-							   shape:&shape];
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture shape:&shape];
+
+	if (shape.width == RW_SCREEN_WIDTH && shape.height == RW_SCREEN_HEIGHT && rw_panels_here(_mesa)) {
+		[made setScreen:(IOSurfaceRef)s];
+	}
+	return made;
+}
+
+/*
+ * CoreAnimation lays its own memory under a picture's texture where this allows it (CA::OGL::MetalContext::
+ * copy_image_to_texture()) and then never hands the picture over again: it counts on the GPU seeing what is written there.
+ * Here that memory is copied, so a label that changed kept its old text, and every draw read all of it again. No address is
+ * a multiple of this, so CoreAnimation gives each picture, and each change of one, with -replaceRegion: (Stage 10C.68).
+ */
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	if (!strcmp(getprogname(), "backboardd")) {
+		RW_ONCE("Stage 10C.68 pictures are handed over, not laid over CoreAnimation's own memory\n");
+		return (NSUInteger)1 << 47;
+	}
+	return [super deviceLinearReadOnlyTextureAlignmentBytes];
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
 /*
@@ -4031,10 +4196,34 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 		MESA_VOID(texture_destroy, _texture);
 	}
 	[_copiedFromBuffer release];
+	[_viewOf release];
 	if (_copiedFrom != NULL) {
 		CFRelease(_copiedFrom);
 	}
+	if (_screen != NULL) {
+		rw_panel_leave(_panel);
+		CFRelease(_screen);
+	}
 	[super dealloc];
+}
+
+- (void)setCopiedPlane:(NSUInteger)plane { _copiedPlane = plane; }
+- (BOOL)isScreen { return _screen != NULL; }
+
+- (void)setScreen:(IOSurfaceRef)surface
+{
+	_screen = (IOSurfaceRef)CFRetain(surface);
+}
+
+/* What was drawn into it, shrunk into the panel's buffer that goes with it; nothing if it is not the screen's. */
+- (void)shrinkForPanel
+{
+	if (_screen != NULL) {
+		if (IOSurfaceLock(_screen, 0, NULL) == 0) {     /* (its seed: before anything reads it, as eagl.c does) */
+			IOSurfaceUnlock(_screen, 0, NULL);
+		}
+		_panel = rw_panel_draw(_texture, _screen, _panel);
+	}
 }
 
 /*
@@ -4042,10 +4231,8 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
  * changed: a surface copied once was copied before its owner had drawn it (black).
  */
 static uint64_t
-rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
+rw_surface_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 {
-	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	size_t row = IOSurfaceGetBytesPerRow(surface);
 	uint64_t h = 1469598103934665603ull;
 
 	if (base == NULL) {
@@ -4068,11 +4255,16 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		RW_AGAIN("Stage 10B.4 copy lock failed sid=%u\n", IOSurfaceGetID(surface));
 		return NO;
 	}
-	const void *base = IOSurfaceGetBaseAddress(surface);
-	size_t row = IOSurfaceGetBytesPerRow(surface);
+	const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+	const void *base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane) : IOSurfaceGetBaseAddress(surface);
+	size_t row = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane) : IOSurfaceGetBytesPerRow(surface);
 
+	if (planar && (_shape.width > IOSurfaceGetWidthOfPlane(surface, _copiedPlane) ||
+	    _shape.height > IOSurfaceGetHeightOfPlane(surface, _copiedPlane))) {
+		base = NULL;            /* (more than the plane has) */
+	}
 	if (base != NULL && row != 0) {
-		uint64_t h = rw_surface_hash(surface, _shape.height, MIN(row, (size_t)_shape.width * 4));
+		uint64_t h = rw_surface_hash(base, row, _shape.height, MIN(row, (size_t)_shape.width * 4));
 
 		if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
 			_copiedStable++;
@@ -4082,7 +4274,9 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 			    IOSurfaceGetID(surface), seed, _copiedSeed, row);
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
 				  withBytes:base bytesPerRow:row];
-			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			if (!planar) {
+				rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			}
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
@@ -4107,10 +4301,17 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
  * command buffer once its work has finished, for each copy it drew or blitted into. The surface's
  * new seed and contents are taken as the copy's, so the copy is not taken back in again.
  */
-- (BOOL)needsWriteback { return _copiedFrom != NULL || _copiedFromBuffer != nil; }
+- (BOOL)needsWriteback
+{
+	return (_copiedFrom != NULL && IOSurfaceGetPlaneCount(_copiedFrom) == 0) || _copiedFromBuffer != nil || [_viewOf needsWriteback];
+}
 
 - (void)writeBackToSurface
 {
+	if (_viewOf != nil) {
+		[_viewOf writeBackToSurface];
+		return;
+	}
 	if (_copiedFromBuffer != nil) {
 		uint8_t *base = [_copiedFromBuffer contents];
 		size_t rows = _shape.height ? _shape.height : 1;
@@ -4139,7 +4340,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		rw_say_surface_colour(_copiedFrom, base, row, width, height, false);
 	}
 	if (base != NULL && row != 0 && width != 0 && height != 0) {
-		_copiedHash = rw_surface_hash(_copiedFrom, height, MIN(row, width * 4));
+		_copiedHash = rw_surface_hash(base, row, height, MIN(row, width * 4));
 	}
 	IOSurfaceUnlock(_copiedFrom, 0, &_copiedSeed);
 	_copiedAt = mach_absolute_time();
@@ -4197,6 +4398,7 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row
 {
+	(void)[buffer mesaBuffer];      /* (a no-copy buffer takes in what its caller has written since) */
 	const uint8_t *base = [buffer contents];
 
 	if (base == NULL) {
@@ -4219,6 +4421,9 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 
 - (struct rwa_texture *)mesaTexture
 {
+	if (_viewOf != nil) {
+		(void)[_viewOf mesaTexture];
+	}
 	if (_copiedFromBuffer != nil) {
 		[self copyFromBuffer:_copiedFromBuffer offset:_bufferOffset bytesPerRow:_bufferRow];
 	}
@@ -4413,7 +4618,12 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	struct rwa_texture_shape shape = _shape;
 
 	shape.pixel_format = (unsigned)format;
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner texture:view shape:&shape];
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner texture:view shape:&shape];
+
+	if (made != nil && (_copiedFrom != NULL || _copiedFromBuffer != nil || _viewOf != nil)) {
+		made->_viewOf = [self retain];
+	}
+	return made;
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
@@ -6070,6 +6280,23 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 				rw_print("the dispatch failed: %s\n", why);
 			}
 		}
+	}
+	/* the screen's picture, once it is drawn, into the panel's buffer */
+	{
+		HakiosMetalTexture *screen = nil;
+
+		for (HakiosMetalWork *work in _work) {
+			if (work->blit != 0) {
+				screen = [work->blitTo isKindOfClass:[HakiosMetalTexture class]] && [work->blitTo isScreen] ? work->blitTo : screen;
+				continue;
+			}
+			for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+				if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]] && [work->color[i] isScreen]) {
+					screen = work->color[i];
+				}
+			}
+		}
+		[screen shrinkForPanel];
 	}
 	/* Textures that are copies of memory the GPU cannot take: written back by the processor, so the
 	 * work that drew them is waited for here. Any other work is given to the GPU and left to it. */

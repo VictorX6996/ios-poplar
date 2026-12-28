@@ -680,3 +680,27 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	}
 	return texture;
 }
+
+struct rwa_texture *
+rwd_texture_of_panel(struct rwa_device *mesa_device, uint32_t id, char *why, size_t why_size)
+{
+	struct rwd_surface surface;
+	struct rwd_texture_shape shape = { .pixel_format = 80, .type = 2, .depth = 1, .array_length = 1, .mip_levels = 1,
+	    .sample_count = 1, .usage = 5 };        /* MTLPixelFormatBGRA8Unorm, MTLTextureType2D, read and drawn into */
+	rwd_import_call import = rwd_import();
+
+	if (mesa_device == NULL || import == NULL) {
+		rwd_say(why, why_size, "the compiler library imports no surfaces");
+		return NULL;
+	}
+	if (rwd_surface_describe(rwd_shared_connection(), id, &surface, why, why_size) != 0) {
+		return NULL;
+	}
+	if (surface.pixelFormat != 'BGRA' || surface.width == 0 || surface.height == 0) {
+		rwd_say(why, why_size, "surface %u is %ux%u of format %#x", id, surface.width, surface.height, surface.pixelFormat);
+		return NULL;
+	}
+	shape.width = surface.width;
+	shape.height = surface.height;
+	return import(mesa_device, &shape, (int)id, surface.offset, surface.rowBytes, why, why_size);
+}

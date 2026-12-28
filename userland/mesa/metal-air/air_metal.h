@@ -234,6 +234,8 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
  * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
  * of 0 means tightly packed. 0, or -1 and a sentence.
  */
+/* All of `src` drawn over all of `dst`, smoothed: the screen's picture into a buffer of the panel's size (Stage 10C.68). */
+int rwa_texture_shrink(struct rwa_texture *src, struct rwa_texture *dst, char *why, size_t why_size);
 int rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
 		      const unsigned origin[3], const unsigned size[3], const void *bytes,
 		      size_t stride, char *why, size_t why_size);

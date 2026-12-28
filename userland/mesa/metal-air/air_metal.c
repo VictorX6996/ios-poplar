@@ -5780,6 +5780,29 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
 }
 
 int
+rwa_texture_shrink(struct rwa_texture *src, struct rwa_texture *dst, char *why, size_t why_size)
+{
+   struct pipe_blit_info blit = { 0 };
+
+   if (src->res->nr_samples > 1 || dst->res->nr_samples > 1) {
+      say(why, why_size, "a multisample texture is not shrunk");
+      return -1;
+   }
+   fetch_kept_drop(dst->device, dst->res);
+   blit.src.resource = src->res;
+   blit.dst.resource = dst->res;
+   /* (the bytes as they are: an _sRGB name on one side only would change the colours) */
+   blit.src.format = util_format_linear(src->res->format);
+   blit.dst.format = util_format_linear(dst->res->format);
+   u_box_3d(0, 0, 0, src->res->width0, src->res->height0, 1, &blit.src.box);
+   u_box_3d(0, 0, 0, dst->res->width0, dst->res->height0, 1, &blit.dst.box);
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_LINEAR;
+   src->device->pipe->blit(src->device->pipe, &blit);
+   return 0;
+}
+
+int
 rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
                 size_t dst_offset, size_t size, char *why, size_t why_size)
 {

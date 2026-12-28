@@ -68,6 +68,11 @@ get_shared_cache_range(size_t *length)
 #define VT_WINDOW_SURFACE       0x1d5b2cbe8UL   /* CA::WindowServer::IOSurface */
 #define FN_COPY_IOSURFACE       0x18832aa6cUL
 
+#define VS_METAL_BIND_IMAGE     0x1d5b301f0UL   /* CA::OGL::MetalContext's own slot of bind_image_impl() */
+#define FN_METAL_BIND_IMAGE     0x18832dc24UL
+#define METAL_LIMITS            0xa3cUL         /* in a MetalContext: bits, what its GPU can do */
+#define METAL_YCBCR_WHOLE       0x14u           /* ... read a picture of two planes as one texture, of 8 bits (4) and more (16) */
+
 #define CA_NO_GENERIC           0x1e1df7762UL   /* QuartzCore: not 0 = the generic Metal shader is not asked for */
 
 static uintptr_t cache_slide;
@@ -213,6 +218,27 @@ quartz_core_gles_fixes(void *lib)
  * CoreAnimation draws a layer whose own shader is not ready with one that has every feature in it, which is more than this
  * phone can compile. With the byte at CA_NO_GENERIC set, it waits for the layer's own.
  */
+/*
+ * Stage 10C.68. CoreAnimation takes it from the GPU's family that a picture in luma and chroma can be read as one texture
+ * (MTLPixelFormat 500 and up), which this one cannot: the wallpaper came out in the wrong colours. Without those bits it asks
+ * for each plane and has its own shader put them together, as it does with OpenGL ES. Every picture comes through here first.
+ */
+static uint64_t (*orig_metal_bind_image)(void *context, uint64_t unit, void *texture, uint64_t flags, uint64_t smaller, uint64_t larger,
+    float bias, uint64_t edge, float *scale, const char *label);
+
+static uint64_t
+my_metal_bind_image(void *context, uint64_t unit, void *texture, uint64_t flags, uint64_t smaller, uint64_t larger,
+    float bias, uint64_t edge, float *scale, const char *label)
+{
+	uint32_t *limits = (uint32_t *)((uintptr_t)context + METAL_LIMITS);
+
+	if (*limits & METAL_YCBCR_WHOLE) {
+		fprintf(stderr, "poplar-why: [10C.68] pictures of two planes are read plane by plane (%#x)\n", *limits);
+		*limits &= ~METAL_YCBCR_WHOLE;
+	}
+	return orig_metal_bind_image(context, unit, texture, flags, smaller, larger, bias, edge, scale, label);
+}
+
 static const char *const metal_turns[] = { "/private/var/tmp/.poplar_metal_ca", "/private/var/mobile/Library/Caches/.poplar_metal_ca" };
 
 static void *
@@ -269,6 +295,8 @@ metal_turn(const char *args)
 	volatile uint8_t *no_generic = (volatile uint8_t *)(CA_NO_GENERIC + cache_slide);
 	const uint8_t was = *no_generic;
 	*no_generic = 1;
+	orig_metal_bind_image = (uint64_t (*)(void *, uint64_t, void *, uint64_t, uint64_t, uint64_t, float, uint64_t, float *,
+	    const char *))replace_virtual("metal bind_image", VS_METAL_BIND_IMAGE, FN_METAL_BIND_IMAGE, my_metal_bind_image);
 	setenv("POPLAR_METAL_CA", "1", 1);
 	fprintf(stderr, "poplar-why: [10C.67] THE SCREEN IS DRAWN BY METAL (generic shader switch %u -> 1); the next start is OpenGL's\n", was);
 	if (pthread_create(&thread, NULL, metal_steady_thread, NULL) == 0) {

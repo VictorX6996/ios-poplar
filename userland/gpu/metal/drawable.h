@@ -194,6 +194,9 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *mesa_device, void
  * decides whether a drawable can exist in this boot. Said once, by the first caller. */
 int rwd_import_available(void);
 
+/* One of the kernel's buffers of the panel's size, by its surface's ID, as a BGRA8 texture to draw into (Stage 10C.68). */
+struct rwa_texture *rwd_texture_of_panel(struct rwa_device *mesa_device, uint32_t id, char *why, size_t why_size);
+
 #ifdef __cplusplus
 }
 #endif

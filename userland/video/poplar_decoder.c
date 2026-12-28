@@ -28,11 +28,12 @@
 #include <unistd.h>
 #include "sweet_poplar_video.h"
 #endif
+#include "poplar_chip.h"
 
 extern void poplar_decoder_register(void);
 
 #define SAY(...) do { if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 400) { \
-	fprintf(stderr, "poplar-why: [10C.61] video: " __VA_ARGS__); } } while (0)
+	fprintf(stderr, "poplar-why: [10C.62] video: " __VA_ARGS__); } } while (0)
 static uint32_t said;
 
 #define IN_CHIP                 4u      /* frames under way at most */
@@ -42,6 +43,7 @@ static uint32_t said;
 #define PARK_MS                 15000u  /* a video without frames for so long gives the chip up */
 #define YIELD_MS                500u    /* and after so long when another one wants it */
 #define WANT_MS                 1200u   /* how long that one waits at most; half of it for one that is playing */
+#define CLAIM_MS                700u    /* an encoder waits so long at most for a picture that needs no other */
 #define KEPT                    900u    /* pictures and bytes kept for going on */
 #define KEPT_BYTES              (16u << 20)
 #define FAILURES                3u      /* so many, and the chip is left alone until mediaserverd starts anew */
@@ -153,6 +155,8 @@ static struct {
 	pthread_cond_t changed;
 	uint32_t closing, failures[2], sessions, wanted;
 	bool off[2], held;                      /* H.264, HEVC */
+	bool coder;                             /* the one that holds it is an encoder: it keeps it */
+	uint64_t claimed;                       /* since when an encoder waits for it; 0: none does */
 	uint64_t last;                          /* when the one that holds it last had a frame */
 } chip = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
@@ -648,11 +652,60 @@ kept_add(struct decoder *d, const struct frame *f)
 	d->kept_bytes += f->size;
 }
 
-static void
+void
 chip_used(void)
 {
 	pthread_mutex_lock(&chip.lock);
 	chip.last = ms_now();
+	pthread_mutex_unlock(&chip.lock);
+}
+
+/* An encoder's: it has the chip for itself, before any decoder that has it now (nothing else makes H.264 here). */
+int
+chip_claim(uint32_t wait)
+{
+	const uint64_t before = ms_now();
+	int device, error;
+
+	pthread_mutex_lock(&chip.lock);
+	if (wait != 0) {
+		chip.claimed = before;
+	}
+	chip.wanted += wait != 0;
+	pthread_mutex_unlock(&chip.lock);
+	for (;;) {
+		device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
+		error = device < 0 ? errno : 0;
+		if (error != EBUSY || ms_now() - before >= wait) {
+			break;
+		}
+		usleep(5000);
+	}
+	pthread_mutex_lock(&chip.lock);
+	if (wait != 0) {
+		chip.wanted--;
+		chip.claimed = 0;
+	}
+	if (device >= 0) {
+		chip.held = chip.coder = true;
+		chip.last = ms_now();
+	}
+	pthread_mutex_unlock(&chip.lock);
+	errno = error;
+	return device;
+}
+
+void
+chip_release(int device)
+{
+	pthread_mutex_lock(&chip.lock);
+	chip.closing++;
+	chip.held = chip.coder = false;
+	pthread_mutex_unlock(&chip.lock);
+	close(device);
+	pthread_mutex_lock(&chip.lock);
+	chip.closing--;
+	pthread_cond_broadcast(&chip.changed);
 	pthread_mutex_unlock(&chip.lock);
 }
 
@@ -776,7 +829,7 @@ chip_open(struct decoder *d)
 			wanting = true;
 			chip.wanted++;
 		}
-		bool hope = chip.closing != 0 ? waited < 1500 : chip.held ? waited < WANT_MS / 2 ||
+		bool hope = chip.closing != 0 ? waited < 1500 : chip.held && !chip.coder ? waited < WANT_MS / 2 ||
 		    (waited < WANT_MS && now - chip.last > 100) : waited < 50;
 		bool off = chip.off[is_hevc(d)];
 		pthread_mutex_unlock(&chip.lock);
@@ -1056,6 +1109,33 @@ idle(struct decoder *d, uint64_t since)
 	(void)pthread_cond_timedwait(&d->changed, &d->lock, &until);
 }
 
+/*
+ * An encoder waits for the chip: once what is under way is there, Apple's decoder goes on, from a picture that needs no other
+ * if one comes soon. (waiting[0] is there, and only the worker takes it away.) True: nothing is to be given to the chip now.
+ */
+static bool
+chip_yielded(struct decoder *d)
+{
+	pthread_mutex_lock(&chip.lock);
+	const uint64_t since = chip.claimed;
+	pthread_mutex_unlock(&chip.lock);
+	const bool clean = d->waiting[0].sync;
+	if (since == 0 || (!clean && ms_now() - since < CLAIM_MS)) {
+		return false;
+	}
+	if (d->flies != 0) {
+		(void)picture_take(d, 4);
+		return true;
+	}
+	SAY("%s %ux%u: LEAVES THE CHIP TO AN ENCODER, %s\n", name_of(d), d->width, d->height,
+	    clean ? "at a picture that needs no other" : "in the middle: the next pictures are left out");
+	d->busy = true;                         /* it asks again when the encoder is gone */
+	d->asked = ms_now();
+	device_close(d);
+	apples_from_here(d, clean);
+	return true;
+}
+
 static void *
 worker_main(void *argument)
 {
@@ -1094,6 +1174,9 @@ worker_main(void *argument)
 				continue;
 			}
 			d->parked = false;
+		}
+		if (waits != 0 && chip_yielded(d)) {
+			continue;
 		}
 		if (waits != 0 && !picture_give(d, &full)) {
 			continue;
@@ -1294,7 +1377,7 @@ chip_again(struct decoder *d)
 	}
 	d->asked = now;
 	pthread_mutex_lock(&chip.lock);
-	bool no = chip.off[is_hevc(d)] || (chip.held && now - chip.last < YIELD_MS);
+	bool no = chip.off[is_hevc(d)] || chip.coder || chip.claimed != 0 || (chip.held && now - chip.last < YIELD_MS);
 	bool ours = chip.held || chip.closing != 0;
 	pthread_mutex_unlock(&chip.lock);
 	if (no) {
@@ -1471,4 +1554,5 @@ poplar_decoder_register(void)
 	CFRelease(number);
 	SAY("the chip's decoder is %s for H.264 (%d), %s for HEVC (%d)\n", status == 0 ? "REGISTERED" : "NOT registered", (int)status,
 	    hevc == 0 ? "REGISTERED" : "NOT registered", (int)hevc);
+	poplar_encoder_register();
 }

@@ -110,7 +110,7 @@ index bb2a2bf..cb38d9c 100644
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 68612db..d68fa80 100644
+index 68612db..884b559 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -667,12 +667,43 @@ exec_shell_imgact(struct image_params *imgp)
@@ -489,7 +489,7 @@ index 68612db..d68fa80 100644
  	/*
  	 * Disable _POSIX_SPAWN_ALLOW_DATA_EXEC and _POSIX_SPAWN_DISABLE_ASLR
  	 * flags for setuid/setgid binaries.
-@@ -7414,6 +7721,24 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7414,6 +7721,28 @@ process_signature(proc_t p, struct image_params *imgp)
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  			/* SWEET runs every iOS binary this way: one short line per exec. */
  			printf("exec %s\n", p->p_name);
@@ -498,6 +498,10 @@ index 68612db..d68fa80 100644
 +
 +				absolutetime_to_nanoseconds(mach_absolute_time(), &up);
 +				printf("SWEET: [10C.22] %s starts %llu ms after boot\n", p->p_name, up / NSEC_PER_MSEC);
++				if (strcmp(p->p_name, "PosterBoard") == 0) {
++					extern void sweet_poster_started(void);
++					sweet_poster_started();
++				}
 +			}
 +			if (strcmp(p->p_name, "Preferences") == 0) {
 +				__atomic_fetch_add(&poplar_settings_epoch, 1, __ATOMIC_RELAXED);
@@ -2573,7 +2577,7 @@ index 163fce1..08d79ab 100644
  		sweet_iolog_parsed = 1;
  	}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index a20a764..ce67961 100644
+index a20a764..4fb569f 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -824,6 +824,52 @@ exception_triage(
@@ -2648,7 +2652,59 @@ index a20a764..ce67961 100644
  			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
  			    entry->max_protection, (int)VME_ALIAS(entry));
  			if (inside) {
-@@ -1001,7 +1051,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -996,12 +1046,59 @@ sweet_crash_strings(const char *name)
+  */
+ void sweet_sample_task(const char *name, int pid, task_t task);
+ 
++/*
++ * Stage 10C.62, for the wallpaper that comes late (bsd/dev/sweet_sample.c): what a process is doing right now, and with
++ * `raise` the role of a program in front for it, if it has a lesser one. SWEET_RAN: a thread of it is on a core; SWEET_READY:
++ * none is, and one could be; SWEET_DISK: neither, and one waits for what cannot be given up; SWEET_WAITS: all wait.
++ */
++#include <kern/policy_internal.h>
++enum { SWEET_RAN, SWEET_READY, SWEET_DISK, SWEET_WAITS };
++int sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority);
++void sweet_task_role(task_t task, int role);
++
++int
++sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority)
++{
++	int doing = SWEET_WAITS;
++	thread_t thread;
++
++	*priority = 0;
++	task_lock(task);
++	*type = (int)task->requested_policy.trp_apptype;
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		processor_t last = thread->last_processor;
++		int one = (thread->state & TH_RUN) == 0 ? (thread->state & TH_UNINT) != 0 ? SWEET_DISK : SWEET_WAITS :
++		    last != PROCESSOR_NULL && last->active_thread == thread ? SWEET_RAN : SWEET_READY;
++
++		doing = one < doing ? one : doing;
++		if (one <= SWEET_READY && thread->sched_pri > *priority) {
++			*priority = thread->sched_pri;
++		}
++	}
++	task_unlock(task);
++	*role = proc_get_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE);
++	*background = proc_get_effective_task_policy(task, TASK_POLICY_DARWIN_BG);
++	if (raise && *type == TASK_APPTYPE_APP_DEFAULT && *role != TASK_FOREGROUND_APPLICATION && *role != TASK_CONTROL_APPLICATION) {
++		proc_set_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE, TASK_FOREGROUND_APPLICATION);
++	}
++	return doing;
++}
++
++/* The role it had, unless it was given another since. */
++void
++sweet_task_role(task_t task, int role)
++{
++	if (proc_get_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE) == TASK_FOREGROUND_APPLICATION) {
++		proc_set_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE, role);
++	}
++}
++
+ void
+ sweet_sample_task(const char *name, int pid, task_t task)
  {
  	vm_map_t map = get_task_map(task);
  	uint64_t slide = 0;
@@ -2657,7 +2713,7 @@ index a20a764..ce67961 100644
  	thread_t thread;
  	vm_shared_region_t sr = vm_shared_region_get(task);
  
-@@ -1018,6 +1068,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1018,6 +1115,14 @@ sweet_sample_task(const char *name, int pid, task_t task)
  		int n;
  		uint64_t fp;
  

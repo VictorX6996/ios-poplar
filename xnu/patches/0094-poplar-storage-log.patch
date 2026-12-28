@@ -1,10 +1,10 @@
 UFS, the log kept in userdata, the log of what each program uses.
 
 diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
-index b40eccd..941aaf0 100644
+index b40eccd..94b5c48 100644
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
-@@ -3,26 +3,34 @@
+@@ -3,26 +3,37 @@
   *
   * The phone has no debugger and daemons log nowhere readable. Every
   * interval a kernel thread prints, for each process named in boot-arg
@@ -36,12 +36,15 @@ index b40eccd..941aaf0 100644
 +extern void sweet_cpulog_exit(proc_t);
 +extern bool sweet_cpu_idle_time(int, uint64_t *);
 +extern uint64_t sweet_task_time(task_t);
++extern int sweet_task_doing(task_t task, bool raise, int *role, int *type, int *background, int *priority); /* osfmk/kern/exception.c */
++extern void sweet_task_role(task_t task, int role);
++extern void sweet_poster_started(void);
 +
 +#define SWEET_SAMPLE_DEFAULT "MobileSafari,sharingd" /* 10C.41: the share button hangs */
  
  static char sweet_sample_names[128];
  
-@@ -33,7 +41,8 @@ sweet_sample_wanted(const char *name)
+@@ -33,7 +44,8 @@ sweet_sample_wanted(const char *name)
  	for (const char *t = sweet_sample_names; *t;) {
  		const char *end = strchr(t, ',');
  		size_t tl = end ? (size_t)(end - t) : strlen(t);
@@ -51,7 +54,7 @@ index b40eccd..941aaf0 100644
  			return true;
  		}
  		if (!end) {
-@@ -65,16 +74,274 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -65,16 +77,383 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  {
  	static int chan;
  	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
@@ -68,6 +71,115 @@ index b40eccd..941aaf0 100644
  		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
 -		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
 +		(void)tsleep(&chan, PZERO, "sweetsmp", 20 * hz);
++	}
++}
++
++/*
++ * Stage 10C.62: the wallpaper comes 6 to 8 s after the lock screen. PosterBoard and its extensions make it, while some 70
++ * other services start and all cores are full. For the first POSTER_SECONDS of PosterBoard they have the role of a program in
++ * front, and ten times a second it is noted what each is doing: running, ready with no core for it, waiting for the disk, or
++ * waiting for somebody else. The last would mean that more processor time does not help. poster=0: only noted.
++ */
++#define POSTER_SECONDS  25
++#define POSTERS         16
++static struct poster {
++	uint64_t id, from, ran;
++	int      pid, role, type, low, high;
++	uint32_t looks, did[4], background, raised;
++	char     name[17];
++} posters[POSTERS];
++static uint32_t poster_count, poster_raise = 1;
++static uint32_t poster_begun;
++
++static uint64_t
++poster_now(void)
++{
++	uint64_t now = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	return now / NSEC_PER_MSEC;
++}
++
++static int
++poster_look(proc_t p, void *arg)
++{
++	const bool ends = arg != NULL;
++	const uint64_t id = proc_uniqueid(p) + 1;
++	task_t task = proc_task(p);
++	struct poster *o = NULL;
++	int role = 0, type = 0, background = 0, priority = 0, doing;
++
++	if (task == TASK_NULL || strnstr(p->p_comm, "Poster", sizeof(p->p_comm)) == NULL) {
++		return PROC_RETURNED;
++	}
++	for (uint32_t i = 0; i < poster_count && o == NULL; i++) {
++		o = posters[i].id == id ? &posters[i] : NULL;
++	}
++	if (ends) {
++		if (o != NULL && o->raised != 0) {
++			sweet_task_role(task, o->role);
++		}
++		return PROC_RETURNED;
++	}
++	if (o == NULL) {
++		if (poster_count == POSTERS) {
++			return PROC_RETURNED;
++		}
++		o = &posters[poster_count++];
++		o->id = id;
++		o->from = poster_now();
++		o->pid = proc_pid(p);
++		strlcpy(o->name, p->p_comm, sizeof(o->name));
++	}
++	doing = sweet_task_doing(task, poster_raise != 0, &role, &type, &background, &priority);
++	if (o->looks == 0 || role != 1 /* TASK_FOREGROUND_APPLICATION */) {
++		o->role = role;
++		o->raised += poster_raise != 0 && role != 1;
++	}
++	o->type = type;
++	o->looks++;
++	o->did[doing & 3]++;
++	o->background += background != 0;
++	if (priority != 0) {
++		o->low = o->low == 0 || priority < o->low ? priority : o->low;
++		o->high = priority > o->high ? priority : o->high;
++	}
++	o->ran = sweet_task_time(task);
++	return PROC_RETURNED;
++}
++
++static void
++poster_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan, ends;
++	const uint64_t begun = poster_now();
++
++	(void)PE_parse_boot_argn("poster", &poster_raise, sizeof(poster_raise));
++	while (poster_now() - begun < POSTER_SECONDS * 1000) {
++		proc_iterate(PROC_ALLPROCLIST, poster_look, NULL, NULL, NULL);
++		(void)tsleep(&chan, PZERO, "sweetpos", hz / 10);
++	}
++	proc_iterate(PROC_ALLPROCLIST, poster_look, &ends, NULL, NULL);
++	for (uint32_t i = 0; i < poster_count; i++) {
++		const struct poster *o = &posters[i];
++		uint64_t ran = 0;
++
++		absolutetime_to_nanoseconds(o->ran, &ran);
++		printf("SWEET: [10C.62] wallpaper: %s[%d] from %llu ms, %u looks: ran %u, READY WITHOUT A CORE %u, disk %u, waited %u; %llu ms of "
++		    "processor time, priority %d to %d, in the background %u; type %d, role %d, raised %u times\n", o->name, o->pid, o->from,
++		    o->looks, o->did[0], o->did[1], o->did[2], o->did[3], ran / NSEC_PER_MSEC, o->low, o->high, o->background, o->type, o->role,
++		    o->raised);
++	}
++}
++
++/* PosterBoard is being started: once a boot. */
++void
++sweet_poster_started(void)
++{
++	thread_t thread;
++
++	if (__atomic_exchange_n(&poster_begun, 1, __ATOMIC_RELAXED) == 0 && kernel_thread_start(poster_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
 +	}
 +}
 +
@@ -329,7 +441,7 @@ index b40eccd..941aaf0 100644
  	}
  }
  
-@@ -82,6 +349,12 @@ void
+@@ -82,6 +461,12 @@ void
  sweet_sample_start(void)
  {
  	thread_t thread;

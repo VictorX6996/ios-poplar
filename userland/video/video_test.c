@@ -1,6 +1,7 @@
 /*
  * gl_test --video: a known clip through /dev/poplar-video into an IOSurface, then two as any app has them decoded, by
- * VideoToolbox: each picture compared with what it has to be, and how fast it goes. Started once a boot by libpoplar-inject (boot argument vidtest=1); the log is all that comes of it.
+ * VideoToolbox: each picture compared with what it has to be, and how fast it goes. Then the other way round: drawn pictures
+ * made H.264 by the chip, decoded again and compared with what was drawn. Started once a boot by libpoplar-inject (boot argument vidtest=1); the log is all that comes of it.
  */
 #ifndef VIDEO_TEST
 #include <CoreFoundation/CoreFoundation.h>
@@ -27,7 +28,7 @@
 
 extern int video_test(void);
 
-#define SAY(...) fprintf(stderr, "poplar-why: [10C.61] video test: " __VA_ARGS__)
+#define SAY(...) fprintf(stderr, "poplar-why: [10C.62] video test: " __VA_ARGS__)
 
 /* Where the pictures go. */
 struct target {
@@ -180,6 +181,204 @@ film_test(const struct film *f, const struct target *to, uint32_t rounds)
 	start = now_ms();
 	close(device);
 	SAY("%s: closed in %.0f ms\n", f->name, now_ms() - start);
+	return good;
+}
+
+/* ---- the other way round: H.264 made of pictures ---- */
+
+#define DRAWN           60u
+#define LEAST_LIKENESS  30.0            /* dB; 1080p at 8 million bits a second should have more than 35 of these */
+
+/* Picture `number': shades that move, a bright box that moves faster, and other colours all over. */
+static uint8_t
+drawn_luma(uint32_t x, uint32_t y, uint32_t number)
+{
+	const uint32_t left = (number * 12) % 512, top = 40 + number * 2;
+
+	if (x >= left && x < left + 96 && y >= top && y < top + 64) {
+		return 220;
+	}
+	const uint32_t shade = (x + y / 2 + number * 4) >> 2 & 0xff;
+	return (uint8_t)(32 + (shade < 128 ? shade : 255 - shade));
+}
+
+static uint8_t
+drawn_chroma(uint32_t x, uint32_t y, uint32_t number)
+{
+	return (uint8_t)((x & 1) != 0 ? 96 + (y >> 4 & 63) : 96 + ((x >> 5) + number & 63));
+}
+
+static void
+draw(const struct target *to, uint32_t number)
+{
+	for (uint32_t y = 0; y < to->height; y++) {
+		for (uint32_t x = 0; x < to->width; x++) {
+			to->luma[(size_t)y * to->luma_row + x] = drawn_luma(x, y, number);
+		}
+	}
+	for (uint32_t y = 0; y < to->height / 2; y++) {
+		for (uint32_t x = 0; x < to->width; x++) {
+			to->chroma[(size_t)y * to->chroma_row + x] = drawn_chroma(x, y, number);
+		}
+	}
+}
+
+/* How far it is from what was drawn: the mean of the squares, brightness and colour. */
+static double
+drawn_error(const struct target *t, uint32_t number)
+{
+	uint64_t sum = 0;
+
+	for (uint32_t y = 0; y < t->height; y++) {
+		for (uint32_t x = 0; x < t->width; x++) {
+			const int by = (int)t->luma[(size_t)y * t->luma_row + x] - drawn_luma(x, y, number);
+			sum += (uint64_t)(by * by);
+		}
+	}
+	for (uint32_t y = 0; y < t->height / 2; y++) {
+		for (uint32_t x = 0; x < t->width; x++) {
+			const int by = (int)t->chroma[(size_t)y * t->chroma_row + x] - drawn_chroma(x, y, number);
+			sum += (uint64_t)(by * by);
+		}
+	}
+	return (double)sum / ((double)t->width * t->height * 1.5);
+}
+
+/* 10^(LEAST_LIKENESS / -10) * 255^2: more error than that is not alike. */
+#define MOST_ERROR      (255.0 * 255.0 / 1000.0)
+
+struct coded { uint8_t *data; uint32_t size, flags; uint64_t time; };
+
+/* The chip makes H.264 of DRAWN pictures, one that needs no other every 30, and picture 40 asked to be one. */
+static bool
+coder_by_device(uint32_t width, uint32_t height, const struct target *t, struct coded *all, uint8_t *into, uint32_t room)
+{
+	const struct poplar_video_encode wanted = { .width = width, .height = height, .bits = 8000000, .rate = 30 << 16, .key_every = 30,
+		.profile = POPLAR_VIDEO_HIGH };
+	uint32_t given = 0, taken = 0, used = 0, full = 0, first_bytes = 0;
+	double start = now_ms(), heard, first = 0;
+	int device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
+
+	if (device < 0) {
+		SAY("encoder: " POPLAR_VIDEO_DEVICE " does not open (errno %d)\n", errno);
+		return false;
+	}
+	bool good = ioctl(device, POPLAR_VIDEO_ENCODE_OPEN, &wanted) == 0;
+	SAY("encoder %ux%u: the chip is %s after %.0f ms (errno %d)\n", width, height, good ? "ready" : "NOT READY", now_ms() - start,
+	    good ? 0 : errno);
+	draw(t, 0);
+	start = heard = now_ms();
+	while (good && taken < DRAWN) {
+		while (given < DRAWN) {
+			const struct poplar_video_source source = { .luma = (uintptr_t)t->luma, .chroma = (uintptr_t)t->chroma,
+				.time = 1000000 + given * 33333ull, .luma_row = t->luma_row, .chroma_row = t->chroma_row, .key = given == 40 };
+			if (ioctl(device, POPLAR_VIDEO_ENCODE, &source) != 0) {
+				if (errno == EAGAIN) {
+					full++;
+					break;
+				}
+				SAY("encoder: picture %u is refused (errno %d)\n", given, errno);
+				good = false;
+				break;
+			}
+			if (++given < DRAWN) {
+				draw(t, given);
+			}
+		}
+		struct poplar_video_coded coded = { .at = (uintptr_t)(into + used), .room = room - used, .wait = 20 };
+		if (!good || ioctl(device, POPLAR_VIDEO_TAKE_CODED, &coded) != 0) {
+			SAY("encoder: no H.264 after %u of %u (errno %d)\n", taken, DRAWN, errno);
+			good = false;
+		} else if (coded.state == POPLAR_VIDEO_NONE) {
+			if (now_ms() - heard > 5000) {
+				SAY("encoder: NOTHING for 5 s, after %u of %u, %u given\n", taken, DRAWN, given);
+				good = false;
+			}
+		} else {
+			heard = now_ms();
+			first = taken == 0 ? heard - start : first;
+			first_bytes = taken == 0 ? coded.size : first_bytes;
+			if (coded.time != 1000000 + taken * 33333ull || coded.size == 0) {
+				SAY("encoder: H.264 %u has time %llu and %u bytes\n", taken, (unsigned long long)coded.time, coded.size);
+				good = false;
+			}
+			all[taken++] = (struct coded){ into + used, coded.size, coded.flags, coded.time };
+			used += coded.size;
+		}
+	}
+	const double whole = heard - start;
+	SAY("encoder %ux%u: %u of %u pictures, %u bytes (the first %u): %.0f thousand bits a second; %.0f ms: %.1f A SECOND with drawing; first "
+	    "after %.1f ms, %u times full\n", width, height, taken, DRAWN, used, first_bytes, used * 8.0 * 30 / DRAWN / 1000, whole,
+	    whole > 0 ? taken * 1e3 / whole : 0, first, full);
+	if (taken != 0) {
+		const uint8_t *b = all[0].data;
+		SAY("encoder: it begins %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", b[0], b[1], b[2], b[3],
+		    b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+	}
+	start = now_ms();
+	close(device);
+	SAY("encoder: closed in %.0f ms\n", now_ms() - start);
+	return good;
+}
+
+/* What it made, through the chip's decoder: is it what was drawn? */
+static bool
+coder_checked(uint32_t width, uint32_t height, const struct target *t, const struct coded *all)
+{
+	struct poplar_video_open size = { .codec = POPLAR_VIDEO_H264, .width = width, .height = height };
+	uint32_t given = 0, taken = 0, alike = 0;
+	double worst = 0, sum = 0, heard = now_ms();
+	int device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC);
+	bool good = device >= 0 && ioctl(device, POPLAR_VIDEO_OPEN, &size) == 0;
+
+	while (good && taken < DRAWN) {
+		while (given < DRAWN) {
+			struct poplar_video_data data = { .at = (uintptr_t)all[given].data, .size = all[given].size, .time = given };
+			if (ioctl(device, POPLAR_VIDEO_DECODE, &data) != 0) {
+				good = errno == EAGAIN;
+				break;
+			}
+			given++;
+		}
+		struct poplar_video_picture picture = {
+			.luma = (uintptr_t)t->luma, .chroma = (uintptr_t)t->chroma, .luma_row = t->luma_row, .chroma_row = t->chroma_row,
+			.room_width = t->width, .room_height = t->height, .wait = 20,
+		};
+		if (!good || ioctl(device, POPLAR_VIDEO_TAKE, &picture) != 0 || picture.state == POPLAR_VIDEO_END) {
+			good = false;
+		} else if (picture.state == POPLAR_VIDEO_NONE) {
+			good = now_ms() - heard < 5000;
+		} else {
+			const double error = drawn_error(t, (uint32_t)picture.time);
+			heard = now_ms();
+			alike += error <= MOST_ERROR;
+			worst = error > worst ? error : worst;
+			sum += error;
+			taken++;
+		}
+	}
+	if (device >= 0) {
+		close(device);
+	}
+	SAY("encoder: decoded again, %u OF %u PICTURES ARE WHAT WAS DRAWN; mean square error %.1f, the worst %.1f (at most %.1f)%s\n", alike, DRAWN,
+	    taken != 0 ? sum / taken : 0, worst, MOST_ERROR, good ? "" : "; THE DECODER STOPPED");
+	return good && alike == DRAWN;
+}
+
+static bool
+coder_test(uint32_t width, uint32_t height)
+{
+	const uint32_t row = (width + 127) & ~127u, room = 16u << 20;
+	uint8_t *picture = malloc((size_t)row * height * 3 / 2), *into = malloc(room);
+	static struct coded all[DRAWN];
+	bool good = false;
+
+	if (picture != NULL && into != NULL) {
+		const struct target t = { picture, picture + (size_t)row * height, row, row, width, height };
+		good = coder_by_device(width, height, &t, all, into, room) && coder_checked(width, height, &t, all);
+	}
+	free(picture);
+	free(into);
 	return good;
 }
 
@@ -449,6 +648,170 @@ film_by_ios(const struct film *f, uint32_t entry)
 	return good;
 }
 
+/* ---- the encoder as any app has it ---- */
+
+struct writer {
+	pthread_mutex_t lock;
+	CMSampleBufferRef samples[DRAWN];
+	uint32_t came, failed, dropped, keys, disordered;
+	size_t bytes;
+};
+
+static void
+written(void *to, void *number, OSStatus status, VTEncodeInfoFlags info, CMSampleBufferRef sample)
+{
+	struct writer *w = to;
+	const uint32_t i = (uint32_t)(uintptr_t)number;
+
+	pthread_mutex_lock(&w->lock);
+	w->failed += status != 0;
+	w->dropped += status == 0 && (sample == NULL || (info & kVTEncodeInfo_FrameDropped) != 0);
+	w->disordered += i != w->came++;
+	if (sample != NULL && i < DRAWN && w->samples[i] == NULL) {
+		CFArrayRef notes = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+		const bool other = notes != NULL && CFArrayGetCount(notes) > 0 &&
+		    CFDictionaryGetValue(CFArrayGetValueAtIndex(notes, 0), kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue;
+		w->keys += !other;
+		w->bytes += CMSampleBufferGetTotalSampleSize(sample);
+		w->samples[i] = (CMSampleBufferRef)CFRetain(sample);
+	}
+	pthread_mutex_unlock(&w->lock);
+}
+
+struct reader {
+	pthread_mutex_t lock;
+	uint32_t came, alike;
+	double worst;
+	uint32_t width, height;
+};
+
+static void
+read_again(void *to, void *number, OSStatus status, VTDecodeInfoFlags info, CVImageBufferRef picture, CMTime at, CMTime lasts)
+{
+	struct reader *r = to;
+	double error = 1e9;
+
+	(void)status;
+	(void)info;
+	(void)at;
+	(void)lasts;
+	if (picture != NULL && CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) == 0) {
+		const struct target t = { CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBaseAddressOfPlane(picture, 1),
+			(uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 0), (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 1),
+			r->width, r->height };
+		error = drawn_error(&t, (uint32_t)(uintptr_t)number);
+		(void)CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	}
+	pthread_mutex_lock(&r->lock);
+	r->came++;
+	r->alike += error <= MOST_ERROR;
+	r->worst = error > r->worst ? error : r->worst;
+	pthread_mutex_unlock(&r->lock);
+}
+
+static bool
+written_read(struct writer *w, uint32_t width, uint32_t height)
+{
+	struct reader r = { .width = width, .height = height };
+	const VTDecompressionOutputCallbackRecord to = { read_again, &r };
+	CFMutableDictionaryRef wanted = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	VTDecompressionSessionRef session = NULL;
+	CMVideoFormatDescriptionRef format = w->samples[0] != NULL ? CMSampleBufferGetFormatDescription(w->samples[0]) : NULL;
+
+	number_set(wanted, kCVPixelBufferPixelFormatTypeKey, '420v');
+	pthread_mutex_init(&r.lock, NULL);
+	OSStatus status = format != NULL ? VTDecompressionSessionCreate(NULL, format, NULL, wanted, &to, &session) : -1;
+	for (uint32_t i = 0; status == 0 && i < DRAWN && w->samples[i] != NULL; i++) {
+		status = VTDecompressionSessionDecodeFrame(session, w->samples[i], kVTDecodeFrame_EnableAsynchronousDecompression,
+		    (void *)(uintptr_t)i, NULL);
+	}
+	if (session != NULL) {
+		(void)VTDecompressionSessionWaitForAsynchronousFrames(session);
+		VTDecompressionSessionInvalidate(session);
+		CFRelease(session);
+	}
+	CFRelease(wanted);
+	SAY("encoder by VideoToolbox: decoded again (%d), %u came, %u OF %u ARE WHAT WAS DRAWN, the worst error %.1f\n", (int)status, r.came,
+	    r.alike, DRAWN, r.worst);
+	return status == 0 && r.alike == DRAWN;
+}
+
+static bool
+coder_by_ios(uint32_t width, uint32_t height)
+{
+	struct writer w = { .came = 0 };
+	VTCompressionSessionRef session = NULL;
+	CFMutableDictionaryRef wanted = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	int bits = 8000000, rate = 30, every = 30;
+	CFNumberRef numbers[] = { CFNumberCreate(NULL, kCFNumberIntType, &bits), CFNumberCreate(NULL, kCFNumberIntType, &rate),
+		CFNumberCreate(NULL, kCFNumberIntType, &every) };
+	CFTypeRef hardware = NULL;
+
+	pthread_mutex_init(&w.lock, NULL);
+	number_set(wanted, kCVPixelBufferPixelFormatTypeKey, '420v');
+	number_set(wanted, kCVPixelBufferWidthKey, (int)width);
+	number_set(wanted, kCVPixelBufferHeightKey, (int)height);
+	OSStatus status = VTCompressionSessionCreate(NULL, (int32_t)width, (int32_t)height, kCMVideoCodecType_H264, NULL, wanted, NULL, written, &w,
+	    &session);
+	SAY("encoder by VideoToolbox: a session is %s (%d)\n", status == 0 ? "there" : "NOT there", (int)status);
+	if (status == 0) {
+		const OSStatus said[] = {
+			VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel),
+			VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, numbers[0]),
+			VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, numbers[1]),
+			VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, numbers[2]),
+			VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+			VTSessionCopyProperty(session, CFSTR("UsingHardwareAcceleratedVideoEncoder"), NULL, &hardware),
+			VTCompressionSessionPrepareToEncodeFrames(session),
+		};
+		SAY("encoder by VideoToolbox: properties %d %d %d %d %d, by hardware %d (%s), prepared %d\n", (int)said[0], (int)said[1], (int)said[2],
+		    (int)said[3], (int)said[4], (int)said[5], hardware == kCFBooleanTrue ? "yes" : "NO", (int)said[6]);
+	}
+	const double start = now_ms();
+	uint32_t given = 0;
+	for (; status == 0 && given < DRAWN; given++) {
+		CVPixelBufferRef picture = NULL;
+		CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
+		status = pool != NULL ? CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &picture) : -1;
+		if (status != 0 || CVPixelBufferLockBaseAddress(picture, 0) != 0) {
+			SAY("encoder by VideoToolbox: no pixel buffer (%d)\n", (int)status);
+			break;
+		}
+		const struct target t = { CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBaseAddressOfPlane(picture, 1),
+			(uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 0), (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(picture, 1),
+			width, height };
+		draw(&t, given);
+		(void)CVPixelBufferUnlockBaseAddress(picture, 0);
+		status = VTCompressionSessionEncodeFrame(session, picture, CMTimeMake(given, 30), CMTimeMake(1, 30), NULL,
+		    (void *)(uintptr_t)given, NULL);
+		CVPixelBufferRelease(picture);
+	}
+	if (session != NULL) {
+		const OSStatus done = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+		const double whole = now_ms() - start;
+		SAY("encoder by VideoToolbox: %u of %u given (%d), %u came, %u out of order, %u failed, %u left out, %u need no other, %zu bytes, "
+		    "complete %d, %.0f ms: %.1f a second with drawing\n", given, DRAWN, (int)status, w.came, w.disordered, w.failed, w.dropped,
+		    w.keys, w.bytes, (int)done, whole, whole > 0 ? w.came * 1e3 / whole : 0);
+		VTCompressionSessionInvalidate(session);
+		CFRelease(session);
+	}
+	bool good = status == 0 && w.came == DRAWN && w.failed + w.dropped + w.disordered == 0 && w.keys >= 2 && written_read(&w, width, height);
+	for (uint32_t i = 0; i < DRAWN; i++) {
+		if (w.samples[i] != NULL) {
+			CFRelease(w.samples[i]);
+		}
+	}
+	for (uint32_t i = 0; i < 3; i++) {
+		CFRelease(numbers[i]);
+	}
+	if (hardware != NULL) {
+		CFRelease(hardware);
+	}
+	CFRelease(wanted);
+	SAY("encoder by VideoToolbox: %s\n", good ? "PASSED" : "FAILED");
+	return good;
+}
+
 int
 video_test(void)
 {
@@ -461,6 +824,10 @@ video_test(void)
 	bool ios = film_by_ios(&hevc, HEVC_ENTRY);
 	ios = film_by_ios(&big, 0) && ios;
 	SAY("STEP 5, by iOS: %s\n", ios ? "PASSED" : "FAILED");
-	return chip && ios ? 0 : 1;
+	bool made = coder_test(1280, 720) && coder_test(1920, 1080);
+	SAY("STEP 6, the chip makes H.264: %s\n", made ? "PASSED" : "FAILED");
+	bool written = coder_by_ios(1920, 1080);
+	SAY("STEP 6, by iOS: %s\n", written ? "PASSED" : "FAILED");
+	return chip && ios && made && written ? 0 : 1;
 }
 #endif

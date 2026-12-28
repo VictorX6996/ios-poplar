@@ -3982,12 +3982,12 @@ index 0000000..2e15fa6
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..e987a8d
+index 0000000..1a15cdf
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,1769 @@
+@@ -0,0 +1,2111 @@
 +/*
-+ * The video chip (Venus, "video decoder and encoder"): H.264 decoded for one program at a time, by /dev/poplar-video
++ * The video chip (Venus, "video decoder and encoder"): H.264 decoded or made for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
 + *   1  the chip gets power and clocks, and its version is read
 + *   2  the multimedia SMMU is made to let pass what the chip asks of memory, where it would be refused
@@ -4136,6 +4136,21 @@ index 0000000..e987a8d
 +#define PROPERTY_NEEDS          0x202001u
 +#define PROPERTY_ORDER          0x1203005u
 +#define FORMAT_NV12             2u
++/* An encoder's (step 6). */
++#define PROPERTY_PLANES         0x1002u
++#define PROPERTY_PROFILE        0x1005u
++#define PROPERTY_RATE           0x2001u
++#define PROPERTY_ENTROPY        0x2005002u
++#define PROPERTY_CONTROL        0x2005004u
++#define PROPERTY_BITS           0x2006001u
++#define PROPERTY_IDR            0x2006002u
++#define PROPERTY_INTRA          0x2006003u
++#define PROPERTY_KEY_NOW        0x2006004u
++#define PROPERTY_HEADERS        0x2006008u      /* SPS and PPS before each picture that needs no other */
++#define ENTROPY_CAVLC           1u
++#define ENTROPY_CABAC           2u
++#define CONTROL_VARIABLE        0x1000003u      /* no picture is left out in either */
++#define CONTROL_CONSTANT        0x1000005u
 +#define ORDER_DECODED           0x1000002u
 +#define MODE_DYNAMIC            0x1000003u      /* an output buffer is told of when it is to be filled, not before the start */
 +#define FLUSH_OUTPUT            0x1000002u
@@ -4145,6 +4160,7 @@ index 0000000..e987a8d
 +#define BUFFER_OUTPUT           2u
 +#define FLAG_END                1u
 +#define FLAG_HELD               0x200u          /* it still goes back to this picture: not to be written */
++#define ENCODER                 1u
 +#define DECODER                 2u
 +#define H264                    2u
 +#define HEVC                    0x2000u         /* 8 bits a colour: more would need pictures of another format */
@@ -4203,6 +4219,7 @@ index 0000000..e987a8d
 +	bool lost;                              /* it is not to be started any more in this boot */
 +	bool dynamic;                           /* it knows MODE_DYNAMIC */
 +	uint32_t pace;                          /* ms of quiet before a step that is said first */
++	bool coder_tried;                       /* the first start of an encoder is guarded too */
 +} video;
 +static uint32_t packet[PACKET_WORDS];
 +
@@ -4654,11 +4671,13 @@ index 0000000..e987a8d
 +	struct { uint32_t kind, size, at; } own[OWN_BUFFERS];           /* what the firmware works in */
 +	struct { uint32_t at, size; bool with_it; } in[INPUTS];
 +	/* a picture in `filled` is for the program; one that is `held` the firmware goes back to: both may be */
-+	struct { uint32_t at, size; bool with_it, filled, held; uint32_t flags, offset, order; uint64_t time; } out[OUTPUTS];
++	struct { uint32_t at, size; bool with_it, filled, held; uint32_t flags, offset, order, bytes; uint64_t time; } out[OUTPUTS];
 +	uint32_t ins, outs, inputs_back, pictures, flushes, strays;
 +	uint32_t width, height;
 +	uint32_t change;                        /* the event about the H.264's size that waits for us: how it fits */
 +	bool open, ended;
++	bool encodes;                           /* pictures go in and H.264 comes out: both in the pictures' memory */
++	uint32_t given;                         /* output buffers it has been told of, to be forgotten at the end */
 +} session;
 +
 +/* ---- the queues ---- */
@@ -4801,6 +4820,35 @@ index 0000000..e987a8d
 +/* The first few of a session are logged. */
 +#define PICTURES_SAID   4u
 +
++/* An encoder's: the words are in other places. */
++static void
++session_coded(uint32_t count)
++{
++	uint32_t tag = count > 15 ? packet[14] : 0;
++
++	if (tag == 0 || tag > session.outs || !session.out[tag - 1].with_it) {
++		if (session.strays++ < 8) {
++			printf("SWEET VIDEO: [V6] H.264 in a buffer that is not ours to get back: %#x\n", tag);
++			say_packet(count);
++		}
++		return;
++	}
++	__typeof__(session.out[0]) *o = &session.out[tag - 1];
++	o->with_it = false;
++	o->flags = packet[6];
++	o->offset = packet[10];
++	o->bytes = packet[12];
++	o->time = (uint64_t)packet[3] << 32 | packet[4];
++	/* (what comes back empty and without a picture's number is only given back; a picture left out has its number) */
++	o->filled = packet[5] == 0 && (o->bytes != 0 || (packet[13] != 0 && !session.failed));
++	o->order = session.pictures;
++	session.pictures += o->filled;
++	if ((o->filled && session.pictures <= PICTURES_SAID) || packet[5] != 0) {
++		printf("SWEET VIDEO: [V6] buffer %u is back: error %#x, flags %#x, %u bytes at %u, from input %u, kind %#x, time %llu\n", tag,
++		    packet[5], o->flags, o->bytes, o->offset, packet[13], packet[15], o->time);
++	}
++}
++
 +static void
 +session_filled(uint32_t count)
 +{
@@ -4864,7 +4912,7 @@ index 0000000..e987a8d
 +	}
 +	if (packet[1] == ANSWER_EVENT && count >= 6) {
 +		printf("SWEET VIDEO: [V2] event %#x: %#x %#x\n", packet[3], packet[4], packet[5]);
-+		if (packet[3] == EVENT_SIZE_KNOWN) {
++		if (packet[3] == EVENT_SIZE_KNOWN && !session.encodes) {
 +			session.change = packet[4];
 +			if (count > 9 && packet[6] == PROPERTY_FRAME_SIZE && packet[8] - 16 < 4096 && packet[9] - 16 < 4096) {
 +				session.width = packet[8];
@@ -4893,7 +4941,11 @@ index 0000000..e987a8d
 +		return true;
 +	}
 +	if (packet[1] == ANSWER_FILLED) {
-+		session_filled(count);
++		if (session.encodes) {
++			session_coded(count);
++		} else {
++			session_filled(count);
++		}
 +		return true;
 +	}
 +	for (uint32_t i = 0; i < ANSWERS; i++) {
@@ -5337,12 +5389,26 @@ index 0000000..e987a8d
 +	return true;
 +}
 +
++/* An encoder's output buffers are told of before the start, one by one. */
++static void
++coded_buffer(uint32_t i)
++{
++	COMMAND(COMMAND_BUFFERS, BUFFER_OUTPUT, session.out[i].size, 0, session.out[i].size, 1, video.pictures.pa + session.out[i].at, 0);
++}
++
 +static void
 +session_close(bool started)
 +{
 +	if (!session_ask(started ? COMMAND_STOP : COMMAND_UNLOAD, started ? STOPPED : UNLOADED) ||
 +	    (started && !session_ask(COMMAND_UNLOAD, UNLOADED))) {
 +		return;                         /* the firmware is shut down next, whatever it still holds */
++	}
++	for (uint32_t i = 0; i < session.given; i++) {
++		session.answered[FORGOTTEN] = false;
++		COMMAND(COMMAND_FORGET_BUFFERS, BUFFER_OUTPUT, session.out[i].size, 0, 1, 1, video.pictures.pa + session.out[i].at, 0);
++		if (!session_wait(FORGOTTEN, 1000)) {
++			return;
++		}
 +	}
 +	for (uint32_t i = 0; i < OWN_BUFFERS; i++) {
 +		if (session.own[i].size != 0) {
@@ -5356,15 +5422,107 @@ index 0000000..e987a8d
 +	(void)session_ask(COMMAND_CLOSE, CLOSED);
 +}
 +
-+/* Until it takes H.264 for pictures of this size. If it does not, the chip is to be shut down. */
++/* The lowest level of H.264 for so many macroblocks a picture and a second, as the bit the firmware has for it. */
++static uint32_t
++level_of(uint32_t width, uint32_t height, uint32_t rate, uint32_t bits)
++{
++	/* (Table A-1; the bits a second are those of Main, in thousands) */
++	static const struct { uint32_t bit, picture, second, kbits; } levels[] = {
++		{ 0x20, 396, 11880, 2000 }, { 0x100, 1620, 40500, 10000 }, { 0x200, 3600, 108000, 14000 }, { 0x400, 5120, 216000, 20000 },
++		{ 0x800, 8192, 245760, 20000 }, { 0x1000, 8192, 245760, 50000 }, { 0x2000, 8704, 522240, 50000 },
++		{ 0x4000, 22080, 589824, 135000 },
++	};
++	const uint32_t last = sizeof(levels) / sizeof(levels[0]) - 1, blocks = ((width + 15) / 16) * ((height + 15) / 16);
++	uint32_t i = 0;
++
++	while (i < last && (blocks > levels[i].picture || (uint64_t)blocks * rate > (uint64_t)levels[i].second << 16 ||
++	    bits / 1000 > levels[i].kbits)) {
++		i++;
++	}
++	return levels[i].bit;
++}
++
++static void
++pace_set(uint32_t bits, uint32_t rate)
++{
++	if (rate != 0) {
++		PROPERTY(PROPERTY_RATE, BUFFER_OUTPUT, rate);
++	}
++	if (bits != 0) {
++		PROPERTY(PROPERTY_BITS, bits, 0);
++	}
++}
++
++/* What it is to make, and its buffers: pictures of ours for it to read, and room for the H.264. */
 +static bool
-+session_open(uint32_t codec, uint32_t width, uint32_t height)
++coder_make(const struct poplar_video_encode *e)
++{
++	static const uint32_t profiles[] = { 0x20, 2, 4 };      /* constrained baseline, main, high */
++	const uint32_t row = ROW_OF(e->width), rows = ROWS_OF(e->height);
++
++	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_INPUT, e->width, e->height);
++	PROPERTY(PROPERTY_PLANES, BUFFER_INPUT, 2, row, rows, row, rows / 2);
++	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_OUTPUT, e->width, e->height);
++	PROPERTY(PROPERTY_FORMAT, BUFFER_INPUT, FORMAT_NV12);
++	PROPERTY(PROPERTY_RATE, BUFFER_OUTPUT, e->rate);
++	PROPERTY(PROPERTY_PROFILE, profiles[e->profile], level_of(e->width, e->height, e->rate, e->bits));
++	PROPERTY(PROPERTY_ENTROPY, e->cavlc != 0 || e->profile == POPLAR_VIDEO_BASELINE ? ENTROPY_CAVLC : ENTROPY_CABAC, 1);
++	PROPERTY(PROPERTY_IDR, 1);
++	PROPERTY(PROPERTY_INTRA, e->key_every - 1, 0);
++	PROPERTY(PROPERTY_CONTROL, e->constant != 0 ? CONTROL_CONSTANT : CONTROL_VARIABLE);
++	PROPERTY(PROPERTY_BITS, e->bits, 0);
++	PROPERTY(PROPERTY_HEADERS, 1);
++	if (!needs_ask()) {
++		return false;
++	}
++	const struct need *in = need_of(BUFFER_INPUT), *out = need_of(BUFFER_OUTPUT);
++	const uint32_t picture = MAX(in->size, picture_bytes(e->width, e->height));
++	const uint32_t coded = (MAX(MAX(out->size, e->width * e->height * 3 / 4), 0x10000u) + 4095u) & ~4095u;
++
++	session.ins = MIN(MAX(MAX(in->least, in->count), 4), INPUTS);
++	session.outs = MIN(MAX(MAX(out->least, out->count), 4), 16);
++	if (session.ins < in->least || session.outs < out->least) {
++		printf("SWEET VIDEO: [V6] it wants %u pictures and %u buffers: too many\n", in->least, out->least);
++		return false;
++	}
++	PROPERTY(PROPERTY_COUNT, BUFFER_INPUT, session.ins);
++	PROPERTY(PROPERTY_COUNT, BUFFER_OUTPUT, session.outs);
++	for (uint32_t i = 0; i < session.ins + session.outs; i++) {
++		const bool goes_in = i < session.ins;
++		const uint32_t size = goes_in ? picture : coded, at = pool_take(&video.pictures, size);
++
++		if (at == ~0u) {
++			return false;
++		}
++		if (goes_in) {
++			session.in[i].at = at;
++			session.in[i].size = size;
++		} else {
++			session.out[i - session.ins].at = at;
++			session.out[i - session.ins].size = size;
++		}
++	}
++	sweet_dcache_flush(video.pictures.at, video.pictures.used);
++	printf("SWEET VIDEO: [V6] %u pictures of %u bytes go in, %u buffers of %u for the H.264\n", session.ins, picture, session.outs, coded);
++	if (!needs_ask() || !own_buffers_make(false)) {
++		return false;
++	}
++	for (; session.given < session.outs; session.given++) {
++		coded_buffer(session.given);
++	}
++	return true;
++}
++
++/* Until it takes H.264 for pictures of this size, or (with `coder') pictures. If it does not, the chip is to be shut down. */
++static bool
++session_open(uint32_t codec, uint32_t width, uint32_t height, const struct poplar_video_encode *coder)
 +{
 +	memset(&session, 0, sizeof(session));
 +	session.width = width;
 +	session.height = height;
++	session.encodes = coder != NULL;
 +	video.work.used = video.pictures.used = 0;
-+	if (!video.dynamic) {
++	if (!video.dynamic && coder == NULL) {
 +		printf("SWEET VIDEO: [V3] this firmware wants to know its output buffers before the start: not written\n");
 +		return false;
 +	}
@@ -5375,9 +5533,16 @@ index 0000000..e987a8d
 +		write_said(VIDEO_ENCODER_POWER, 0, "the encoder's core may work");
 +	}
 +	announce("a session is opened");
-+	COMMAND(COMMAND_OPEN, DECODER, codec);
++	COMMAND(COMMAND_OPEN, coder != NULL ? ENCODER : DECODER, codec);
 +	if (!session_wait(OPENED, 3000)) {
 +		return false;
++	}
++	if (coder != NULL) {
++		if (!coder_make(coder)) {
++			(void)session_ask(COMMAND_CLOSE, CLOSED);
++			return false;
++		}
++		goto load;
 +	}
 +	/* (the size is told of the input only: the output has the H.264's, and the firmware refuses it there) */
 +	PROPERTY(PROPERTY_FRAME_SIZE, BUFFER_INPUT, width, height);
@@ -5387,6 +5552,7 @@ index 0000000..e987a8d
 +		(void)session_ask(COMMAND_CLOSE, CLOSED);
 +		return false;
 +	}
++load:
 +	announce("the session is loaded");
 +	if (!session_ask(COMMAND_LOAD, LOADED)) {
 +		return false;
@@ -5522,21 +5688,15 @@ index 0000000..e987a8d
 + * already, the phone went down in one, and the chip is left alone for this boot; the next one tries again.
 + */
 +static int
-+video_open(const struct poplar_video_open *wanted)
++video_start(bool hevc, uint32_t width, uint32_t height, const struct poplar_video_encode *coder)
 +{
-+	const bool hevc = wanted->codec == POPLAR_VIDEO_HEVC;
-+
-+	if ((!hevc && wanted->codec != POPLAR_VIDEO_H264) || wanted->width < 64 || wanted->height < 64 || wanted->width > 4096 ||
-+	    wanted->height > 2304 || ((wanted->width | wanted->height) & 1) != 0) {
-+		return EINVAL;
-+	}
 +	if (video.lost) {
 +		return EIO;
 +	}
 +	if (session.open) {
 +		return EBUSY;
 +	}
-+	bool guard = video.starts < STARTS_GUARDED;
++	bool guard = video.starts < STARTS_GUARDED || (coder != NULL && !video.coder_tried);
 +	if (guard && !poplar_once(GUARD)) {
 +		printf("SWEET VIDEO: [V3] the phone went down while the chip was started, or that cannot be noted: NOT IN THIS BOOT\n");
 +		(void)poplar_forget(GUARD);
@@ -5545,8 +5705,15 @@ index 0000000..e987a8d
 +	}
 +	uint64_t before = now_us();
 +	video.starts++;
-+	printf("SWEET VIDEO: [V3] [10C.61] start %u, for %s, %ux%u\n", video.starts, hevc ? "HEVC" : "H.264", wanted->width, wanted->height);
-+	bool good = chip_start() && session_open(hevc ? HEVC : H264, wanted->width, wanted->height);
++	video.coder_tried |= coder != NULL;
++	printf("SWEET VIDEO: [V3] [10C.62] start %u, for %s, %ux%u\n", video.starts, coder != NULL ? "MAKING H.264" : hevc ? "HEVC" : "H.264",
++	    width, height);
++	if (coder != NULL) {
++		printf("SWEET VIDEO: [V6] %u bits and %u/65536 pictures a second, one that needs no other every %u, profile %u%s%s\n",
++		    coder->bits, coder->rate, coder->key_every, coder->profile, coder->cavlc != 0 ? ", CAVLC" : "",
++		    coder->constant != 0 ? ", an even rate" : "");
++	}
++	bool good = chip_start() && session_open(hevc ? HEVC : H264, width, height, coder);
 +	printf("SWEET VIDEO: [V3] %s after %u ms\n", good ? "READY" : "NOT ready", (uint32_t)((now_us() - before) / 1000));
 +	if (!good) {
 +		session.failed = true;
@@ -5561,6 +5728,31 @@ index 0000000..e987a8d
 +	return good ? 0 : EIO;
 +}
 +
++static int
++video_open(const struct poplar_video_open *wanted)
++{
++	const bool hevc = wanted->codec == POPLAR_VIDEO_HEVC;
++
++	if ((!hevc && wanted->codec != POPLAR_VIDEO_H264) || wanted->width < 64 || wanted->height < 64 || wanted->width > 4096 ||
++	    wanted->height > 2304 || ((wanted->width | wanted->height) & 1) != 0) {
++		return EINVAL;
++	}
++	return video_start(hevc, wanted->width, wanted->height, NULL);
++}
++
++/* (1920x1088 and somewhat more, lying or standing: the screen is 1125x2001) */
++static int
++video_encode_open(const struct poplar_video_encode *wanted)
++{
++	if (wanted->width < 96 || wanted->height < 96 || wanted->width > 2304 || wanted->height > 2304 ||
++	    ((wanted->width | wanted->height) & 1) != 0 || wanted->width * wanted->height > 2400000 || wanted->bits < 16000 ||
++	    wanted->bits > 100000000 || wanted->rate < 65536 || wanted->rate > 240 * 65536 || wanted->key_every == 0 ||
++	    wanted->key_every > 100000 || wanted->profile > POPLAR_VIDEO_HIGH) {
++		return EINVAL;
++	}
++	return video_start(false, wanted->width, wanted->height, wanted);
++}
++
 +/* A picture's H.264, with start codes; without a byte, the end. */
 +static int
 +video_decode(const struct poplar_video_data *data)
@@ -5568,7 +5760,7 @@ index 0000000..e987a8d
 +	uint32_t i = 0;
 +	int error = 0;
 +
-+	if (!session.open) {
++	if (!session.open || session.encodes) {
 +		return ENXIO;
 +	}
 +	if (session.ended && !session.failed && !session_flush()) {     /* (it was told of an end, and that was not it) */
@@ -5607,7 +5799,7 @@ index 0000000..e987a8d
 +	__typeof__(session.out[0]) *o = NULL;
 +
 +	*error = 0;
-+	if (!session.open) {
++	if (!session.open || session.encodes) {
 +		*error = ENXIO;
 +		return true;
 +	}
@@ -5649,6 +5841,123 @@ index 0000000..e987a8d
 +	o->filled = false;
 +	outputs_give();
 +	return true;
++}
++
++/* ---- pictures in, H.264 out (step 6) ---- */
++
++static int
++rows_fetch(uint64_t from, uint32_t from_row, vm_offset_t to, uint32_t to_row, uint32_t width, uint32_t rows)
++{
++	if (from_row == to_row) {
++		return copyin((user_addr_t)from, (void *)to, from_row * (rows - 1) + width);
++	}
++	for (uint32_t y = 0; y < rows; y++) {
++		int error = copyin((user_addr_t)(from + (uint64_t)y * from_row), (void *)(to + y * to_row), width);
++		if (error != 0) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static int
++video_encode(const struct poplar_video_source *data)
++{
++	const uint32_t width = session.width, height = session.height, row = ROW_OF(width), luma = row * ROWS_OF(height);
++	uint32_t i = 0;
++
++	if (!session.open || !session.encodes) {
++		return ENXIO;
++	}
++	if (data->luma == 0 || data->chroma == 0 || data->luma_row < width || data->chroma_row < width || data->luma_row > 65536 ||
++	    data->chroma_row > 65536) {
++		return EINVAL;
++	}
++	service();
++	if (session.failed) {
++		return EIO;
++	}
++	while (i < session.ins && session.in[i].with_it) {
++		i++;
++	}
++	if (i == session.ins) {
++		return EAGAIN;
++	}
++	__typeof__(session.in[0]) *in = &session.in[i];
++	const vm_offset_t to = video.pictures.at + in->at;
++	const uint32_t bytes = luma + row * ((height / 2 + 15u) & ~15u);
++	int error = rows_fetch(data->luma, data->luma_row, to, row, width, height);
++	if (error == 0) {
++		error = rows_fetch(data->chroma, data->chroma_row, to + luma, row, width, height / 2);
++	}
++	sweet_dcache_flush(to, bytes);
++	if (error == 0) {
++		if (data->key != 0) {
++			COMMAND(COMMAND_PROPERTY, 1, PROPERTY_KEY_NOW);
++		}
++		in->with_it = true;
++		COMMAND(COMMAND_EMPTY, 0, (uint32_t)(data->time >> 32), (uint32_t)data->time, 0, 0, 0, in->size, bytes, 0, i + 1,
++		    video.pictures.pa + in->at, 0, 0);
++	}
++	return error;
++}
++
++/* The H.264 of the oldest picture there is any of. False: there is none yet. */
++static bool
++coded_take(struct poplar_video_coded *to, int *error)
++{
++	__typeof__(session.out[0]) *o = NULL;
++	const uint64_t before = now_us();
++
++	*error = 0;
++	if (!session.open || !session.encodes) {
++		*error = ENXIO;
++		return true;
++	}
++	service();
++	for (uint32_t i = 0; i < session.outs; i++) {
++		if (session.out[i].filled && (o == NULL || session.out[i].order < o->order)) {
++			o = &session.out[i];
++		}
++	}
++	if (o == NULL) {
++		*error = session.failed ? EIO : 0;
++		return session.failed;
++	}
++	if (o->offset > o->size || o->size - o->offset < o->bytes) {
++		printf("SWEET VIDEO: [V6] %u bytes at %#x do not fit\n", o->bytes, o->offset);
++		*error = EIO;
++	} else if (o->bytes > to->room) {
++		to->size = o->bytes;
++		*error = EMSGSIZE;
++		return true;                    /* (it stays) */
++	} else if (o->bytes != 0) {
++		const vm_offset_t from = video.pictures.at + o->at;
++
++		sweet_dcache_flush(from, (o->offset + o->bytes + 4095u) & ~4095u);
++		*error = copyout((void *)(from + o->offset), (user_addr_t)to->at, o->bytes);
++	}
++	to->state = POPLAR_VIDEO_PICTURE;
++	to->size = o->bytes;
++	to->flags = o->flags;
++	to->time = o->time;
++	to->copy_us = (uint32_t)(now_us() - before);
++	o->filled = false;
++	outputs_give();
++	return true;
++}
++
++static int
++video_pace(const struct poplar_video_pace *to)
++{
++	if (!session.open || !session.encodes) {
++		return ENXIO;
++	}
++	if ((to->bits != 0 && (to->bits < 16000 || to->bits > 100000000)) || (to->rate != 0 && (to->rate < 65536 || to->rate > 240 * 65536))) {
++		return EINVAL;
++	}
++	pace_set(to->bits, to->rate);
++	return session.failed ? EIO : 0;
 +}
 +
 +/* ---- /dev/poplar-video ---- */
@@ -5707,6 +6016,30 @@ index 0000000..e987a8d
 +}
 +
 +static int
++device_coded(struct poplar_video_coded *to)
++{
++	uint32_t wait = MIN(to->wait, 1000);
++	int error;
++
++	for (;; wait--) {
++		lck_mtx_lock(&video_lock);
++		bool done = coded_take(to, &error);
++		if (done && error == 0) {
++			guard_lift();
++		}
++		lck_mtx_unlock(&video_lock);
++		if (done) {
++			return error;
++		}
++		if (wait == 0) {
++			to->state = POPLAR_VIDEO_NONE;
++			return 0;
++		}
++		sleep_ms(1);
++	}
++}
++
++static int
 +device_ioctl(__unused dev_t device, u_long request, caddr_t data, __unused int flags, __unused struct proc *p)
 +{
 +	int error = ENOTTY;
@@ -5714,13 +6047,22 @@ index 0000000..e987a8d
 +	if (request == POPLAR_VIDEO_TAKE) {
 +		return device_picture((struct poplar_video_picture *)(void *)data);
 +	}
++	if (request == POPLAR_VIDEO_TAKE_CODED) {
++		return device_coded((struct poplar_video_coded *)(void *)data);
++	}
 +	lck_mtx_lock(&video_lock);
-+	if (request == POPLAR_VIDEO_OPEN) {
++	if (request == POPLAR_VIDEO_ENCODE_OPEN) {
++		error = video_encode_open((const struct poplar_video_encode *)(const void *)data);
++	} else if (request == POPLAR_VIDEO_ENCODE) {
++		error = video_encode((const struct poplar_video_source *)(const void *)data);
++	} else if (request == POPLAR_VIDEO_PACE) {
++		error = video_pace((const struct poplar_video_pace *)(const void *)data);
++	} else if (request == POPLAR_VIDEO_OPEN) {
 +		error = video_open((const struct poplar_video_open *)(const void *)data);
 +	} else if (request == POPLAR_VIDEO_DECODE) {
 +		error = video_decode((const struct poplar_video_data *)(const void *)data);
 +	} else if (request == POPLAR_VIDEO_FLUSH) {
-+		error = !session.open ? ENXIO : session.failed || !session_flush() ? EIO : 0;
++		error = !session.open || session.encodes ? ENXIO : session.failed || !session_flush() ? EIO : 0;
 +	}
 +	lck_mtx_unlock(&video_lock);
 +	return error;
@@ -5757,15 +6099,19 @@ index 0000000..e987a8d
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.h b/bsd/dev/sweet_poplar_video.h
 new file mode 100644
-index 0000000..4f3be3d
+index 0000000..4d7d74e
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,78 @@
 +/*
 + * /dev/poplar-video: H.264 and HEVC decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
 + * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the bytes of one
 + * picture after another, with start codes (DECODE: EAGAIN while the chip has enough; no bytes are the end), and takes the
 + * pictures in the order in which they were decoded (TAKE), as NV12 to its own memory. After a jump: FLUSH.
++ *
++ * The other way round, H.264 made of pictures: ENCODE_OPEN instead of OPEN, each picture handed in as NV12 (ENCODE: EAGAIN while
++ * the chip has enough), and its H.264 taken with start codes (TAKE_CODED), in the same order. SPS and PPS are before each
++ * picture that needs no other.
 + */
 +#ifndef _SWEET_POPLAR_VIDEO_H_
 +#define _SWEET_POPLAR_VIDEO_H_
@@ -5798,9 +6144,40 @@ index 0000000..4f3be3d
 +	uint64_t time;
 +};
 +
++enum { POPLAR_VIDEO_BASELINE, POPLAR_VIDEO_MAIN, POPLAR_VIDEO_HIGH };
++
++struct poplar_video_encode {
++	uint32_t width, height;
++	uint32_t bits;                  /* a second */
++	uint32_t rate;                  /* pictures a second, times 65536 */
++	uint32_t key_every;             /* one that needs no other every so many pictures; 1: all are such */
++	uint32_t profile, cavlc, constant;      /* constant: the rate is kept to closely, for sending it at once */
++};
++
++struct poplar_video_source {
++	uint64_t luma, chroma;
++	uint64_t time;                  /* in microseconds, more than the one before had: its H.264 has it too */
++	uint32_t luma_row, chroma_row;
++	uint32_t key, reserved;         /* key: this one is to need no other */
++};
++
++struct poplar_video_coded {
++	uint64_t at;
++	uint32_t room, wait;
++	/* the answer; no bytes: the chip left that picture out */
++	uint32_t state, size, flags, copy_us;
++	uint64_t time;
++};
++
++struct poplar_video_pace { uint32_t bits, rate; };      /* as above; 0: as it is */
++
 +#define POPLAR_VIDEO_OPEN       _IOW('v', 1, struct poplar_video_open)
 +#define POPLAR_VIDEO_DECODE     _IOW('v', 2, struct poplar_video_data)
 +#define POPLAR_VIDEO_TAKE       _IOWR('v', 3, struct poplar_video_picture)
 +#define POPLAR_VIDEO_FLUSH      _IO('v', 4)
++#define POPLAR_VIDEO_ENCODE_OPEN        _IOW('v', 5, struct poplar_video_encode)
++#define POPLAR_VIDEO_ENCODE     _IOW('v', 6, struct poplar_video_source)
++#define POPLAR_VIDEO_TAKE_CODED _IOWR('v', 7, struct poplar_video_coded)
++#define POPLAR_VIDEO_PACE       _IOW('v', 8, struct poplar_video_pace)
 +
 +#endif /* _SWEET_POPLAR_VIDEO_H_ */

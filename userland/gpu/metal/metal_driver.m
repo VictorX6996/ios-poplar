@@ -94,6 +94,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -1673,7 +1674,8 @@ rw_bisect_within(void)
 	 * and, in a pass's first draw, the attachments the pass does not keep */
 	uint64_t pass;
 	unsigned colorBound, unkeptMask;
-	BOOL inPlace;                   /* rw_plan_passes: its pass is drawn without tiles, and reads itself */
+	/* rw_plan_passes: its pass reads itself. 1: drawn without tiles, 2: in a run of layers with tiles */
+	unsigned inPlace;
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -5995,9 +5997,140 @@ static unsigned rw_draws_made, rw_draws_failed;
  * of the pass needs. The parts are those the GPU has anyway: a framebuffer fetch is a copy, and a copy ends a render.
  * Stage 10C.69: not where the fetch reads the attachment itself (rw_reads_in_place()): there a pass is one render, without
  * tiles, and what it binds is the same for all of it.
+ * Stage 10C.70: unless many layers lie over each other in it. In memory each costs over 1 ms at the screen's size, with
+ * tiles a quarter of that, but there the picture is loaded first and stored after, 0.5 ms each. So a run of draws that do
+ * not read the picture is drawn with tiles where what it covers is worth it.
+ */
+#define RW_RUN_LAYERS_NEW       1.5f    /* whole layers, when the pass begins with the run and nothing is loaded */
+#define RW_RUN_LAYERS           3.0f
+#define RW_RUN_PIXELS           2.5e6f  /* and at least so much: a render of its own is not free */
+
+/*
+ * How many pixels a draw of CoreAnimation covers, about: its triangles' areas, but not more than there is. Its corners are
+ * 16 bytes each in buffer 1, the position first, in pixels. 0 if that cannot be read.
+ */
+static float
+rw_draw_covers(HakiosMetalWork *work, float most)
+{
+	enum { LOOKED_AT = 48 };
+	id buffer = work->vertexBufferCount > 1 ? work->vertexBuffers[1] : nil;
+	const uint8_t *bytes = buffer != nil && [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
+	const size_t length = bytes != NULL ? [buffer length] : 0, offset = work->vertexBufferOffsets[1];
+	const uint8_t *indices = work->indexBuffer != nil && [work->indexBuffer respondsToSelector:@selector(contents)] ?
+	    [work->indexBuffer contents] : NULL;
+	const size_t indexLength = indices != NULL ? [work->indexBuffer length] : 0, indexSize = work->indexType ? 4 : 2;
+	const BOOL strip = work->primitive == 4 /* MTLPrimitiveTypeTriangleStrip */;
+	const unsigned looked = MIN(work->vertexCount, (unsigned)LOOKED_AT);
+	float at[3][2] = { { 0 } }, area = 0;
+
+	if (bytes == NULL || (work->primitive != 3 && !strip)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < looked; i++) {
+		uint64_t v = (uint64_t)work->vertexStart + i;
+
+		if (work->indexBuffer != nil) {
+			size_t from = work->indexBufferOffset + i * indexSize;
+			uint32_t wide = 0;
+			uint16_t narrow = 0;
+
+			if (indices == NULL || from + indexSize > indexLength) {
+				return 0;
+			}
+			memcpy(indexSize == 4 ? (void *)&wide : (void *)&narrow, indices + from, indexSize);
+			v = (uint64_t)((int64_t)(indexSize == 4 ? wide : narrow) + work->baseVertex);
+		}
+		if (v > length || offset + 16 * v + 16 > length) {
+			return 0;
+		}
+		memcpy(at[i % 3], bytes + offset + 16 * v, sizeof(at[0]));
+		if (strip ? i >= 2 : i % 3 == 2) {
+			area += fabsf((at[1][0] - at[0][0]) * (at[2][1] - at[0][1]) -
+			    (at[2][0] - at[0][0]) * (at[1][1] - at[0][1])) / 2;
+		}
+	}
+	if (looked != 0) {
+		area *= (float)work->vertexCount / looked * MAX(work->instanceCount, 1u);
+	}
+	if (work->hasScissor) {
+		most = MIN(most, (float)work->scissor[2] * work->scissor[3]);
+	}
+	return isfinite(area) ? MIN(area, most) : 0;
+}
+
+/*
+ * Marks the runs of a self-reading pass, works[from..to), that are drawn with tiles. `bare`: it does not start from what is
+ * there. Says how a pass is divided, once for each kind of pass.
  */
 static void
-rw_plan_passes(NSArray *works, BOOL inPlace)
+rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
+{
+	enum { KINDS = 48 };
+	static uint32_t kinds[KINDS];
+	static unsigned known;
+	HakiosMetalWork *first = works[from];
+	const unsigned w = (unsigned)MAX([first->color[0] width] >> first->colorLevel[0], 1ul);
+	const unsigned h = (unsigned)MAX([first->color[0] height] >> first->colorLevel[0], 1ul);
+	const float whole = (float)w * h;
+	unsigned reads = 0, tiled = 0;
+	float all = 0;
+	char text[240] = "";
+	size_t used = 0;
+
+	for (NSUInteger part = from, end; part < to; part = end) {
+		const BOOL self = mesa.render_touches([((HakiosMetalWork *)works[part])->render render]) >> 8 != 0;
+		unsigned touched = 0;
+		float covers = 0;
+
+		for (end = part; end < to; end++) {
+			HakiosMetalWork *work = works[end];
+			unsigned touches = mesa.render_touches([work->render render]);
+
+			if ((touches >> 8 != 0) != self) {
+				break;
+			}
+			touched |= touches & 0xff;
+			covers += rw_draw_covers(work, whole);
+		}
+		/* (every attachment that is drawn into is loaded and stored) */
+		const float bound = touched > 1 ? 32 - __builtin_clz(touched) : 1;
+		const BOOL tiles = !self && covers >= RW_RUN_PIXELS &&
+		    covers >= whole * bound * (bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS);
+
+		for (NSUInteger i = part; i < end && tiles; i++) {
+			((HakiosMetalWork *)works[i])->inPlace = 2;
+		}
+		reads += self ? (unsigned)(end - part) : 0;
+		tiled += tiles;
+		all += covers / whole;
+		if (used < sizeof(text) - 1) {
+			int n = snprintf(text + used, sizeof(text) - used, " %s%lu:%.1f", self ? "r" : tiles ? "TILES" : "m",
+			    (unsigned long)(end - part), covers / whole);
+
+			used += n > 0 ? (size_t)n : 0;
+		}
+	}
+	if (all < 2 && tiled == 0) {
+		return;
+	}
+	const uint32_t kind = (uint32_t)(w / 64) << 24 ^ (uint32_t)(h / 64) << 18 ^ (uint32_t)((to - from) / 4) << 10 ^ reads / 2 << 3 ^
+	    MIN(tiled, 7u);
+
+	for (unsigned i = 0; i < known; i++) {
+		if (kinds[i] == kind) {
+			return;
+		}
+	}
+	if (known < KINDS) {
+		kinds[known++] = kind;
+		rw_print("Stage 10C.70 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
+		    bare ? ", new" : "", (unsigned long)(to - from), all, reads, tiled, text);
+	}
+}
+
+/* `inPlace`: rw_reads_in_place()'s */
+static void
+rw_plan_passes(NSArray *works, unsigned inPlace)
 {
 	NSUInteger n = [works count];
 
@@ -6018,9 +6151,20 @@ rw_plan_passes(NSArray *works, BOOL inPlace)
 			all |= touches | touches >> 8;
 			reads |= touches >> 8;
 		}
-		BOOL here = inPlace && reads != 0 && first->depth == nil && [first->color[0] sampleCount] <= 1;
+		BOOL here = inPlace != 0 && reads != 0 && first->depth == nil && [first->color[0] sampleCount] <= 1;
 		/* a clear nobody sees is not made */
 		first->clearMask &= all | ~first->unkeptMask;
+		for (NSUInteger i = from; i < to; i++) {
+			((HakiosMetalWork *)works[i])->inPlace = here;
+		}
+		if (here && inPlace > 1) {
+			BOOL bare = (first->clearMask & 1) != 0;
+
+			for (NSUInteger i = from; i > 0 && !bare && ((HakiosMetalWork *)works[i - 1])->blit == RW_BLIT_DISCARD; i--) {
+				bare = ((HakiosMetalWork *)works[i - 1])->blitTo == first->color[0];
+			}
+			rw_plan_runs(works, from, to, bare);
+		}
 		for (NSUInteger part = from, end; part < to; part = end) {
 			unsigned needs = 0;
 
@@ -6028,7 +6172,8 @@ rw_plan_passes(NSArray *works, BOOL inPlace)
 				HakiosMetalWork *w = works[end];
 				unsigned touches = mesa.render_touches([w->render render]);
 
-				if (end != part && touches >> 8 != 0 && !here) {
+				if (end != part && (here ? w->inPlace != ((HakiosMetalWork *)works[part])->inPlace :
+				    touches >> 8 != 0)) {
 					break;
 				}
 				needs |= (touches & 0xff) | w->clearMask;
@@ -6037,7 +6182,6 @@ rw_plan_passes(NSArray *works, BOOL inPlace)
 
 			for (NSUInteger i = part; i < end; i++) {
 				((HakiosMetalWork *)works[i])->colorBound = bound;
-				((HakiosMetalWork *)works[i])->inPlace = here;
 			}
 			if (first->colorCount > 1) {
 				RW_AGAIN("Stage 10C.53 a pass's %lu draws bind %u of its %u colour attachments (touched in it 0x%x, not kept 0x%x)\n",
@@ -6050,8 +6194,9 @@ rw_plan_passes(NSArray *works, BOOL inPlace)
 /*
  * Stage 10C.69: whether passes that read themselves are drawn in memory, instead of a copy before each such draw. In
  * backboardd, once the GPU has shown on pictures of its own that it reads what it has just drawn. metal_copies=1: not.
+ * 2 (Stage 10C.70): and with tiles where many layers do not read it (rw_plan_passes()). metal_mix=0: not.
  */
-static BOOL
+static unsigned
 rw_reads_in_place(struct rwa_device *device)
 {
 	static int here = -1;
@@ -6062,23 +6207,24 @@ rw_reads_in_place(struct rwa_device *device)
 
 		here = 0;
 		if (mesa.in_place_test == NULL || device == NULL || strcmp(getprogname(), "backboardd") != 0) {
-			return NO;
+			return 0;
 		}
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_copies=1") != NULL) {
 			rw_print("Stage 10C.69 what a shader reads of its own picture is copied (metal_copies=1)\n");
-			return NO;
+			return 0;
 		}
 		uint64_t from = mach_absolute_time();
-		unsigned barrier = MESA(in_place_test, device, out, sizeof(out));
+		unsigned found = MESA(in_place_test, device, out, sizeof(out)), barrier = found & 0xff;
 		mach_timebase_info_data_t tb = { 1, 1 };
 
 		mach_timebase_info(&tb);
-		here = barrier != 0;
-		rw_print("Stage 10C.69 self-test: a picture is %s, barrier %u, %llu ms. %.300s\n",
-		    here ? "READ WHERE IT IS DRAWN" : "COPIED FOR EACH DRAW THAT READS IT, as before", barrier,
+		here = barrier == 0 ? 0 : (found & 0x100) != 0 && strstr(args, "metal_mix=0") == NULL ? 2 : 1;
+		rw_print("Stage 10C.70 self-test: a picture is %s, barrier %u, %llu ms. %.300s\n",
+		    here == 2 ? "READ WHERE IT IS DRAWN, and its layers are drawn WITH TILES" :
+		    here == 1 ? "READ WHERE IT IS DRAWN, all of it without tiles" : "COPIED FOR EACH DRAW THAT READS IT", barrier,
 		    (mach_absolute_time() - from) * tb.numer / tb.denom / 1000000, out[0] != 0 ? out : "No wrong pixel.");
 	}
-	return here != 0;
+	return (unsigned)here;
 }
 
 /* What Maps' 4x frame holds once it is resolved, at five points: the map drawn black, or a black
@@ -6223,7 +6369,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
-	rw_plan_passes(_work, draws != 0 && rw_reads_in_place([[_queue device] mesaDevice]));
+	rw_plan_passes(_work, draws != 0 ? rw_reads_in_place([[_queue device] mesaDevice]) : 0);
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {

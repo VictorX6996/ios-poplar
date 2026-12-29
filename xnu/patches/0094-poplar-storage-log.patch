@@ -1,7 +1,7 @@
 UFS, the log kept in userdata, the log of what each program uses.
 
 diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
-index b40eccd..190f909 100644
+index b40eccd..dce3bc4 100644
 --- a/bsd/dev/sweet_sample.c
 +++ b/bsd/dev/sweet_sample.c
 @@ -3,26 +3,40 @@
@@ -57,7 +57,7 @@ index b40eccd..190f909 100644
  			return true;
  		}
  		if (!end) {
-@@ -65,16 +80,416 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -65,16 +80,531 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  {
  	static int chan;
  	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
@@ -85,14 +85,27 @@ index b40eccd..190f909 100644
 + *
 + * Stage 10C.69: CollectionsPoster, which makes the wallpaper, was not among them: the kernel keeps 16 letters of a name, and
 + * "CollectionsPoste" has no "Poster" in it. Those that can be the wallpaper come first now, their background threads too
-+ * (sweet_task_lift()); the other posters, which only make pictures to choose from, are as they were made. And two that
-+ * took most of a core meanwhile stay in the background as long.
++ * (sweet_task_lift()).
++ *
++ * Stage 10C.70: so do the other posters again, which only make pictures to choose from. Without that they started 2 to 4 s
++ * later, and PosterBoard, it seems, asks every one of them before it starts the one that is wanted. Instead, what else
++ * starts at that time and has nothing to do with the screen, the sound or the network stays in the background as long.
 + */
 +#define POSTER_SECONDS  25
-+#define POSTERS         24
-+#define POSTER_THREADS  32
-+static const char *const poster_first[] = { "PosterBoard", "CollectionsPoste", "PhotosPosterProv" };
-+static const char *const poster_later[] = { "coreduetd", "ReportCrash" };
++#define POSTERS         112
++#define POSTER_THREADS  24
++static const char *const poster_later[] = {     /* as the kernel keeps them: 16 letters */
++	"coreduetd", "ReportCrash", "chronod", "healthd", "duetexpertd", "nsurlsessiond", "mobileassetd", "nanoregistryd",
++	"nanotimekitcompa", "homed", "gamed", "triald", "suggestd", "searchpartyd", "CallHistorySyncH", "mediasetupd",
++	"photoanalysisd", "mediaanalysisd", "backupd", "ospredictiond", "siriactionsd", "siriknowledged", "siriinferenced",
++	"corespeechd", "amsengagementd", "familycircled", "fitcored", "findmydeviced", "fmfd", "fmflocatord",
++	"transparencyd", "contactsdonation", "itunesstored", "appleaccountd", "akd", "cloudd", "ckdiscretionaryd",
++	"syncdefaultsd", "SafariBookmarksS", "StatusKitAgent", "sociallayerd", "avatarsd", "voiced", "destinationd",
++	"countryd", "nearbyd", "promotedcontentd", "medialibraryd", "swcd", "searchd", "contextstored", "PerfPowerService",
++	"awdd", "analyticsd", "CAReportingServi", "remotepairingdev", "coreidvd", "seserviced", "mapspushd", "announced",
++	"biomed", "wifianalyticsd", "misagent", "mobilerepaird", "followupd", "IMDPersistenceAg", "CloudKeychainPro",
++	"ProtectedCloudKe", "pasted", "sosd",
++};
 +static struct poster {
 +	uint64_t id, from, ran;
 +	int      pid, role, type, low, high;
@@ -134,7 +147,7 @@ index b40eccd..190f909 100644
 +	int role = 0, type = 0, background = 0, priority = 0, doing;
 +	const bool later = poster_is(p, poster_later, sizeof(poster_later) / sizeof(poster_later[0]));
 +
-+	if (task == TASK_NULL || (!later && strnstr(p->p_comm, "Poste", sizeof(p->p_comm)) == NULL)) {
++	if (task == TASK_NULL || (later && poster_raise == 0) || (!later && strnstr(p->p_comm, "Poste", sizeof(p->p_comm)) == NULL)) {
 +		return PROC_RETURNED;
 +	}
 +	for (uint32_t i = 0; i < poster_count && o == NULL; i++) {
@@ -161,8 +174,12 @@ index b40eccd..190f909 100644
 +		o->from = poster_now();
 +		o->pid = proc_pid(p);
 +		strlcpy(o->name, p->p_comm, sizeof(o->name));
-+		o->first = poster_raise != 0 && poster_is(p, poster_first, sizeof(poster_first) / sizeof(poster_first[0]));
++		o->first = poster_raise != 0 && !later;
 +		o->quiet = poster_raise != 0 && later && sweet_task_quiet(task, true);
++	}
++	if (later) {
++		o->ran = sweet_task_time(task);
++		return PROC_RETURNED;
 +	}
 +	doing = sweet_task_doing(task, o->first, &role, &type, &background, &priority);
 +	if (o->looks == 0 || role != 1 /* TASK_FOREGROUND_APPLICATION */) {
@@ -184,28 +201,126 @@ index b40eccd..190f909 100644
 +	return PROC_RETURNED;
 +}
 +
++/*
++ * Whom PosterBoard and CollectionsPoster wait for. Each of their threads that sends a message and wants an answer: to whom,
++ * and how long until the same thread sends the next. The longest are said at the end. sweet_poster_sends() is called with
++ * the port locked, so nothing here waits: a message that finds another being noted is not noted.
++ */
++#define ASKS            48
++#define ASKERS          64
++#define ASK_LEAST_MS    150
++static struct ask {
++	uint64_t thread, at;
++	uint32_t ms;
++	bool     collections;
++	char     to[17];
++} poster_asks[ASKS], poster_askers[ASKERS];
++static uint32_t poster_noting, poster_not_noted;
++uint32_t sweet_poster_listens;
++
++void
++sweet_poster_sends(task_t to, bool asks)
++{
++	const proc_t p = current_proc();
++	const bool collections = strncmp(p->p_comm, "CollectionsPoste", MAXCOMLEN) == 0;
++	const uint64_t thread = thread_tid(current_thread()), now = poster_now();
++	struct ask *a = NULL, *least = &poster_asks[0];
++
++	if (!collections && strncmp(p->p_comm, "PosterBoard", MAXCOMLEN) != 0) {
++		return;
++	}
++	if (__atomic_exchange_n(&poster_noting, 1, __ATOMIC_ACQUIRE) != 0) {
++		__atomic_fetch_add(&poster_not_noted, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	for (uint32_t i = 0; i < ASKERS && a == NULL; i++) {
++		a = poster_askers[i].thread == thread ? &poster_askers[i] : NULL;
++	}
++	if (a != NULL && now - a->at >= ASK_LEAST_MS) {
++		for (uint32_t i = 1; i < ASKS; i++) {
++			least = poster_asks[i].ms < least->ms ? &poster_asks[i] : least;
++		}
++		a->ms = (uint32_t)(now - a->at);
++		if (a->ms > least->ms) {
++			*least = *a;
++		}
++	}
++	if (asks) {
++		for (uint32_t i = 0; i < ASKERS && a == NULL; i++) {
++			a = poster_askers[i].thread == 0 ? &poster_askers[i] : NULL;
++		}
++		if (a != NULL) {
++			const proc_t whom = to != TASK_NULL ? get_bsdtask_info(to) : NULL;
++
++			*a = (struct ask){ .thread = thread, .at = now, .collections = collections };
++			strlcpy(a->to, whom != NULL ? whom->p_comm : "?", sizeof(a->to));
++		}
++	} else if (a != NULL) {
++		a->thread = 0;
++	}
++	__atomic_store_n(&poster_noting, 0, __ATOMIC_RELEASE);
++}
++
++static void
++poster_say_asks(uint64_t begun)
++{
++	/* in the order they were asked: the earliest of what is left, each time */
++	for (uint32_t n = 0; n < ASKS; n++) {
++		struct ask *a = NULL;
++
++		for (uint32_t i = 0; i < ASKS; i++) {
++			if (poster_asks[i].ms != 0 && (a == NULL || poster_asks[i].at < a->at)) {
++				a = &poster_asks[i];
++			}
++		}
++		if (a == NULL) {
++			break;
++		}
++		printf("SWEET: [10C.70] %s asked %s %llu ms after PosterBoard's start, and that thread asked again after %u ms (%llu)\n",
++		    a->collections ? "CollectionsPoster" : "PosterBoard", a->to, a->at - begun, a->ms, a->thread);
++		a->ms = 0;
++	}
++	printf("SWEET: [10C.70] %u messages not noted\n", poster_not_noted);
++}
++
 +static void
 +poster_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	static int chan, ends;
 +	const uint64_t begun = poster_now();
++	uint64_t held = 0, most = 0;
++	uint32_t holds = 0;
++	const char *who = "";
 +
++	__atomic_store_n(&sweet_poster_listens, 1, __ATOMIC_RELAXED);
 +	(void)PE_parse_boot_argn("poster", &poster_raise, sizeof(poster_raise));
 +	while (poster_now() - begun < POSTER_SECONDS * 1000) {
 +		proc_iterate(PROC_ALLPROCLIST, poster_look, NULL, NULL, NULL);
 +		(void)tsleep(&chan, PZERO, "sweetpos", hz / 10);
 +	}
++	__atomic_store_n(&sweet_poster_listens, 0, __ATOMIC_RELAXED);
 +	proc_iterate(PROC_ALLPROCLIST, poster_look, &ends, NULL, NULL);
++	(void)tsleep(&chan, PZERO, "sweetpos", hz / 10);        /* (whoever is still in sweet_poster_sends()) */
 +	for (uint32_t i = 0; i < poster_count; i++) {
 +		const struct poster *o = &posters[i];
 +		uint64_t ran = 0;
 +
 +		absolutetime_to_nanoseconds(o->ran, &ran);
++		if (o->looks == 0) {
++			holds += o->quiet;
++			held += ran;
++			who = ran > most ? o->name : who;
++			most = MAX(most, ran);
++			continue;
++		}
 +		printf("SWEET: [10C.62] wallpaper: %s[%d] from %llu ms, %u looks: ran %u, READY WITHOUT A CORE %u, disk %u, waited %u; %llu ms of "
-+		    "processor time, priority %d to %d, in the background %u; type %d, role %d, raised %u times, %u threads%s\n", o->name, o->pid, o->from,
++		    "processor time, priority %d to %d, in the background %u; type %d, role %d, raised %u times, %u threads\n", o->name, o->pid, o->from,
 +		    o->looks, o->did[0], o->did[1], o->did[2], o->did[3], ran / NSEC_PER_MSEC, o->low, o->high, o->background, o->type, o->role,
-+		    o->raised, o->lifts, o->quiet ? ", MADE TO WAIT" : "");
++		    o->raised, o->lifts);
 +	}
++	printf("SWEET: [10C.70] wallpaper: %u services MADE TO WAIT for %u s, they ran %llu ms in all, %s the most, %llu ms\n", holds,
++	    POSTER_SECONDS, held / NSEC_PER_MSEC, who, most / NSEC_PER_MSEC);
++	poster_say_asks(begun);
 +}
 +
 +/* PosterBoard is being started: once a boot. */
@@ -477,7 +592,7 @@ index b40eccd..190f909 100644
  	}
  }
  
-@@ -82,6 +497,12 @@ void
+@@ -82,6 +612,12 @@ void
  sweet_sample_start(void)
  {
  	thread_t thread;

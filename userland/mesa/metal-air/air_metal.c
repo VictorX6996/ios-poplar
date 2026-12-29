@@ -1885,6 +1885,7 @@ static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on th
 /* freedreno_draw.c, Stage 10C.69: a picture read by the shaders that draw into it */
 extern unsigned fd_in_place_barrier;
 bool fd_in_place_begin(struct pipe_context *pctx);
+void fd_in_place_end(struct pipe_context *pctx);
 void fd_in_place_draw(struct pipe_context *pctx, bool next);
 
 void
@@ -9791,17 +9792,31 @@ in_place_test_fragment(const nir_shader_compiler_options *options)
    return b.shader;
 }
 
+/* and one that reads nothing: a little is added to what is there, by the blender */
+static nir_shader *
+in_place_test_layer(const nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "in_place_layer");
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   color->data.location = FRAG_RESULT_DATA0;
+   b.shader->num_outputs = 1;
+   nir_store_var(&b, color, nir_imm_vec4(&b, 1 / 255.0, 1 / 255.0, 1 / 255.0, 0.0), 0xf);
+   return b.shader;
+}
+
 /*
  * Stage 10C.69, once, before the first pass that would do so: whether this GPU reads what it has just drawn
  * from memory, inside one render without tiles. Two attachments are cleared to colours of their own and the
  * first is drawn over 30 times, each time from itself, in whole and in halves: as the phone's pictures are
  * laid out, as wide colour is, and linear. The lighter barrier first, then the heavier. The barrier that
  * gave no wrong pixel (it is used from then on), or 0: the copies stay. What was found is in `out`.
+ * Stage 10C.70: then each once more with 8 layers after the 10th and the 20th draw that do not read it, with tiles.
+ * 0x100 as well if that was right: a pass may be drawn partly so and partly so.
  */
 unsigned
 rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
 {
-   enum { SIZE = 256, DRAWS = 30, ROUNDS = 3 };
+   enum { SIZE = 256, DRAWS = 30, ROUNDS = 3, LAYERS = 8 };
    static const struct { enum pipe_format format; unsigned bind; } kinds[] = {
       { PIPE_FORMAT_B8G8R8A8_UNORM, 0 }, { PIPE_FORMAT_R16G16B16A16_FLOAT, 0 },
       { PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_BIND_LINEAR },
@@ -9819,6 +9834,7 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
 
    nir_shader *vs = quad_vertex_shader(device->nir_options, 0);
    nir_shader *fs = in_place_test_fragment(screen->nir_options[MESA_SHADER_FRAGMENT]);
+   nir_shader *ls = in_place_test_layer(screen->nir_options[MESA_SHADER_FRAGMENT]);
    if (vs)
       finalize_for_gallium(vs, screen);
    finalize_for_gallium(fs, screen);
@@ -9826,7 +9842,15 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
    struct pipe_shader_state ft = { .type = PIPE_SHADER_IR_NIR, .ir.nir = fs };
    struct pipe_blend_state bs = { .independent_blend_enable = 1, .max_rt = 1 };
    bs.rt[0].colormask = PIPE_MASK_RGBA;
+   finalize_for_gallium(ls, screen);
+   struct pipe_shader_state lt = { .type = PIPE_SHADER_IR_NIR, .ir.nir = ls };
+   struct pipe_blend_state adds = bs;
+   adds.rt[0].blend_enable = 1;
+   adds.rt[0].rgb_func = adds.rt[0].alpha_func = PIPE_BLEND_ADD;
+   adds.rt[0].rgb_src_factor = adds.rt[0].alpha_src_factor = PIPE_BLENDFACTOR_ONE;
+   adds.rt[0].rgb_dst_factor = adds.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
    void *vcso = vs ? pipe->create_vs_state(pipe, &vt) : NULL, *fcso = pipe->create_fs_state(pipe, &ft);
+   void *lcso = pipe->create_fs_state(pipe, &lt), *add = pipe->create_blend_state(pipe, &adds);
    void *blend = pipe->create_blend_state(pipe, &bs);
    void *dsa = pipe->create_depth_stencil_alpha_state(pipe, &(struct pipe_depth_stencil_alpha_state){ 0 });
    void *rast = pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
@@ -9837,17 +9861,21 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
       .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
    struct pipe_resource *vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT,
                                                    sizeof(rwa_quad_verts));
-   if (!vcso || !fcso || !blend || !dsa || !rast || !velem || !vbuf) {
+   if (!vcso || !fcso || !lcso || !add || !blend || !dsa || !rast || !velem || !vbuf) {
       snprintf(out, out_size, "not made: vs %d fs %d", vcso != NULL, fcso != NULL);
       goto done;
    }
    pipe_buffer_write(pipe, vbuf, 0, sizeof(rwa_quad_verts), rwa_quad_verts);
 
-   for (unsigned barrier = 1; barrier <= 2 && !good; barrier++) {
+   for (unsigned turn = 1; turn <= 3; turn++) {
+      const bool mixed = good != 0;
+      const unsigned barrier = mixed ? good : turn;
       unsigned bad = 0, missing = 0;
 
+      if (barrier > 2)
+         break;
       fd_in_place_barrier = barrier;
-      for (unsigned run = 0; run < ARRAY_SIZE(kinds) * ROUNDS; run++) {
+      for (unsigned run = 0; run < ARRAY_SIZE(kinds) * (mixed ? 1 : ROUNDS); run++) {
          const enum pipe_format format = kinds[run % ARRAY_SIZE(kinds)].format;
          const unsigned bind = kinds[run % ARRAY_SIZE(kinds)].bind | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
          struct pipe_resource *res[2] = { probe_make(screen, format, SIZE, SIZE, 0, bind),
@@ -9903,6 +9931,22 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
                   pipe->draw_vbo(pipe, &info, 0, NULL, &count, 1);
                   fd_in_place_draw(pipe, false);
                }
+               if (mixed && (n == 9 || n == 19)) {
+                  const struct pipe_draw_info info = {
+                     .mode = MESA_PRIM_TRIANGLE_STRIP, .index_bounds_valid = true, .max_index = 3, .instance_count = 1,
+                  };
+                  const struct pipe_draw_start_count_bias count = { .count = 4 };
+                  fd_in_place_end(pipe);
+                  pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){ .maxx = SIZE, .maxy = SIZE });
+                  pipe->bind_fs_state(pipe, lcso);
+                  pipe->bind_blend_state(pipe, add);
+                  for (unsigned layer = 0; layer < LAYERS; layer++)
+                     pipe->draw_vbo(pipe, &info, 0, NULL, &count, 1);
+                  pipe->bind_fs_state(pipe, fcso);
+                  pipe->bind_blend_state(pipe, blend);
+                  if (!fd_in_place_begin(pipe))
+                     missing++;
+               }
             }
             pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
             pipe_sampler_view_reference(&view, NULL);
@@ -9920,7 +9964,7 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
                util_format_unpack_rgba(format, px, map + y * (size_t)xfer->stride, SIZE);
                for (unsigned x = 0; x < SIZE; x++)
                   for (unsigned c = 0; c < 3; c++)
-                     if (!(fabsf(px[x][c] - first[i][c] - (i == 0 ? DRAWS / 3 * 5 / 255.0f : 0.0f)) < 1.6f / 255)) {
+                     if (!(fabsf(px[x][c] - first[i][c] - (i == 0 ? (DRAWS / 3 * 5 + (mixed ? 2 * LAYERS : 0)) / 255.0f : 0.0f)) < 1.6f / 255)) {
                         wrong[i]++;
                         break;
                      }
@@ -9932,7 +9976,7 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
          }
          bad += wrong[0] + wrong[1];
          if ((wrong[0] || wrong[1]) && used < out_size - 1) {
-            int n = snprintf(out + used, out_size - used, "[barrier %u %s%s: wrong %u drawn, %u cleared of %u] ", barrier,
+            int n = snprintf(out + used, out_size - used, "[barrier %u%s %s%s: wrong %u drawn, %u cleared of %u] ", barrier, mixed ? ", partly with tiles," : "",
                              util_format_short_name(format), bind & PIPE_BIND_LINEAR ? " linear" : "", wrong[0],
                              wrong[1], SIZE * SIZE);
             used = MIN2(used + (size_t)MAX2(n, 0), out_size - 1);
@@ -9941,9 +9985,11 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
          pipe_resource_reference(&res[0], NULL);
          pipe_resource_reference(&res[1], NULL);
       }
-      if (!bad && !missing)
+      if (!bad && !missing && mixed) {
+         good |= 0x100;
+      } else if (!bad && !missing) {
          good = barrier;
-      else if (missing && used < out_size - 1) {
+      } else if (missing && used < out_size - 1) {
          int n = snprintf(out + used, out_size - used, "[barrier %u: %u not run] ", barrier, missing);
          used = MIN2(used + (size_t)MAX2(n, 0), out_size - 1);
       }
@@ -9955,11 +10001,15 @@ done:
       pipe->delete_vs_state(pipe, vcso);
    if (fcso)
       pipe->delete_fs_state(pipe, fcso);
+   if (lcso)
+      pipe->delete_fs_state(pipe, lcso);
    pipe->bind_blend_state(pipe, NULL);
    pipe->bind_depth_stencil_alpha_state(pipe, NULL);
    pipe->bind_rasterizer_state(pipe, NULL);
    if (blend)
       pipe->delete_blend_state(pipe, blend);
+   if (add)
+      pipe->delete_blend_state(pipe, add);
    if (dsa)
       pipe->delete_depth_stencil_alpha_state(pipe, dsa);
    if (rast)
@@ -10520,9 +10570,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    int rc = -1;
    /* 10C.69: the pass is drawn without tiles, and its shaders read the attachments themselves. Its
     * clears come first, and as rectangles: what the shaders read of a cleared attachment is the clear. */
-   const bool in_place = draw->in_place && !device->software && fd_in_place_begin(pipe);
+   const bool in_place = draw->in_place == 1 && !device->software && fd_in_place_begin(pipe);
    if (in_place)
       draw_clears(pipe, draw, bound);
+   else if (draw->in_place == 2 && !device->software)
+      fd_in_place_end(pipe);   /* (10C.70) a part of such a pass that does not read it, with tiles */
    fetch_resolved_drop(device, clears);
    for (unsigned i = 0; i < 8 && i < draw->color_count; i++)
       if ((clears & (1u << i)) && draw->color[i])

@@ -119,11 +119,21 @@ jobs:
           key: ath10k-tarballs-v1-${{ hashFiles('tools/mk-ath10k.py') }}
 
       - name: Install KDK 13.5
+        timeout-minutes: 15
         run: |
           KDK_DMG="/tmp/KDK.dmg"
           KDK_URL="https://github.com/dortania/KdkSupportPkg/releases/download/22G74/Kernel_Debug_Kit_13.5_build_22G74.dmg"
           echo "Downloading KDK 13.5 from $KDK_URL..."
-          curl --retry 3 --connect-timeout 60 -L -o "$KDK_DMG" "$KDK_URL"
+          # normally 40 s; a connection below 4 MB/s is dropped and the next goes on from there, the last two at any speed
+          got=
+          for try in 1 2 3 4 5 6 7 8; do
+            floor=4000000; [ "$try" -gt 6 ] && floor=1000
+            if curl -fsSL -C - --connect-timeout 30 --speed-limit "$floor" --speed-time 15 \
+              -w 'try '"$try"': %{size_download} bytes, %{speed_download} a second\n' -o "$KDK_DMG" "$KDK_URL"; then got=1; break; fi
+            sleep 2
+          done
+          test -n "$got"
+          date
           hdiutil attach "$KDK_DMG" -nobrowse -mountpoint /Volumes/KDK
           sudo installer -pkg /Volumes/KDK/*.pkg -target /
           hdiutil detach /Volumes/KDK

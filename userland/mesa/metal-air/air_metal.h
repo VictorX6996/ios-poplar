@@ -639,7 +639,7 @@ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_l
 /* Stage 10C.2: what a texture write does with each type of value, a line for each case in `out` */
 int rwa_half_test(struct rwa_device *device, char *out, size_t out_size);
 /* Stage 10C.69: whether the GPU reads what it has just drawn from memory within a pass (rwa_draw's in_place). The
- * barrier it takes, or 0: no. `out`: what was wrong */
+ * barrier it takes, or 0: no. 0x100 as well (10C.70): also in a pass that is partly drawn with tiles. `out`: what was wrong */
 unsigned rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size);
 /* a pass keeps nothing of its depth/stencil texture: not written back to memory. 0: it had to be kept */
 int rwa_texture_discard(struct rwa_texture *texture);
@@ -1502,7 +1502,8 @@ struct rwa_draw {
 	 * read in nor written out (rwa_render_touches). 0: all of them. */
 	unsigned color_bound;
 	/* The pass is drawn without tiles, and a framebuffer fetch reads the attachment itself instead of a copy of
-	 * it. The same for every draw of a pass; only where rwa_in_place_test said it works. */
+	 * it. Only where rwa_in_place_test said it works. 2 (10C.70): a draw of such a pass that reads nothing of it, in
+	 * a run of them that is drawn with tiles; the pass is stored and loaded where the two meet. */
 	unsigned in_place;
 };
 

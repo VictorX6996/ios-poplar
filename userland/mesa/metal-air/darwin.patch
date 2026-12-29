@@ -383,7 +383,7 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/driver
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
-@@ -136,6 +136,12 @@
+@@ -136,6 +136,14 @@
     /* Driver specific barrier/flush flags: */
     unsigned barrier;
  
@@ -392,6 +392,8 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drive
 +
 +   /* (poplar) Drawn without tiles, as its shaders read what it draws into: fd_in_place_begin() */
 +   bool in_place;
++   /* (poplar) A part of such a pass that is drawn with tiles: fd_in_place_end() */
++   bool in_tiles;
 +
     /* A calculated "draw cost" value for the batch, which tries to
      * estimate the bandwidth-per-sample of all the draws according
@@ -1230,13 +1232,14 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/dri
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/drivers/freedreno/freedreno_draw.h
 --- a/src/gallium/drivers/freedreno/freedreno_draw.h
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.h
-@@ -21,6 +21,12 @@ struct fd_ringbuffer;
+@@ -21,6 +21,13 @@ struct fd_ringbuffer;
  
  void fd_draw_init(struct pipe_context *pctx);
  
 +/* (poplar) A picture that is read by the shaders that draw into it: freedreno_draw.c */
 +extern unsigned fd_in_place_barrier;
 +bool fd_in_place_begin(struct pipe_context *pctx);
++void fd_in_place_end(struct pipe_context *pctx);
 +void fd_in_place_draw(struct pipe_context *pctx, bool next);
 +void fd5_in_place_barrier(struct fd_batch *batch);
 +
@@ -1259,7 +1262,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
     batch->num_draws++;
     batch->subpass->num_draws++;
  
-@@ -631,6 +637,45 @@ fd_launch_grid(struct pipe_context *pctx,
+@@ -631,6 +637,64 @@ fd_launch_grid(struct pipe_context *pctx,
     fd_batch_reference(&batch, NULL);
  }
  
@@ -1285,7 +1288,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 +   struct fd_batch *batch = fd_context_batch_draw(ctx);
 +
 +   /* what it cleared so far was for the tiles (fd5_clear()): that is a render of its own */
-+   if (batch->cleared && !batch->in_place) {
++   if ((batch->cleared || batch->in_tiles) && !batch->in_place) {
 +      fd_batch_flush(batch);
 +      fd_batch_reference(&batch, NULL);
 +      batch = fd_context_batch_draw(ctx);
@@ -1293,6 +1296,25 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 +   batch->in_place = true;
 +   fd_batch_reference(&batch, NULL);
 +   return true;
++}
++
++/*
++ * 10C.70: and from here on with tiles, however few the draws are: many layers over each other, and none of them reads the
++ * picture. A render of its own: what is there is loaded, unless there is nothing.
++ */
++void
++fd_in_place_end(struct pipe_context *pctx) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++   struct fd_batch *batch = fd_context_batch_draw(ctx);
++
++   if (batch->in_place) {
++      fd_batch_flush(batch);
++      fd_batch_reference(&batch, NULL);
++      batch = fd_context_batch_draw(ctx);
++   }
++   batch->in_tiles = true;
++   fd_batch_reference(&batch, NULL);
 +}
 +
 +/* The next draw reads what was drawn before it, or does not after all. */
@@ -1308,13 +1330,15 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -139,6 +139,10 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -139,6 +139,12 @@ fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
  
 +   /* (poplar) its shaders read it in memory: fd_in_place_begin() */
 +   if (batch->in_place)
 +      return true;
++   if (batch->in_tiles)
++      return false;
 +
     /* Fallback logic if we have no historical data about the rendertarget: */
     if (batch->cleared || batch->gmem_reason ||

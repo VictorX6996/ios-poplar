@@ -2644,6 +2644,37 @@ index 163fce1..08d79ab 100644
  		}
  		sweet_iolog_parsed = 1;
  	}
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index b4d1276..d4ae1f8 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2850,6 +2850,11 @@ ipc_kmsg_option_check(
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern uint32_t sweet_poster_listens;
++extern void sweet_poster_sends(task_t to, bool asks);
++#endif
++
+ /*
+  *	Routine:	ipc_kmsg_send
+  *	Purpose:
+@@ -3015,6 +3020,14 @@ retry:
+ 		 * We have a valid message and a valid reference on the port.
+ 		 * call mqueue_send() on its message queue.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/* Stage 10C.70: whom the wallpaper's programs ask, while it is made (bsd/dev/sweet_sample.c) */
++		if (__improbable(sweet_poster_listens != 0) && !kernel_reply) {
++			ipc_space_t space = ip_get_receiver(port);
++
++			sweet_poster_sends(space != IS_NULL ? space->is_task : TASK_NULL, IP_VALID(hdr->msgh_local_port));
++		}
++#endif
+ 		ipc_special_reply_port_msg_sent(port);
+ 
+ 		error = ipc_mqueue_send_locked(&port->ip_messages, kmsg,
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index a20a764..ba9d3eb 100644
 --- a/osfmk/kern/exception.c

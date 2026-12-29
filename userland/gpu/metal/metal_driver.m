@@ -786,7 +786,6 @@ static struct {
 	void (*render_times)(const struct rwa_render *, double *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
 	void (*draw_times)(uint64_t *, unsigned);
-	void (*draw_way)(unsigned);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
 							  char *, size_t);
@@ -872,7 +871,6 @@ mesa_available(void)
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	*(void **)&mesa.draw_times = dlsym(mesa.handle, "rwa_draw_times");
-	*(void **)&mesa.draw_way = dlsym(mesa.handle, "rwa_draw_way");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
 	 * rather than the driver refusing to load. */
@@ -6208,10 +6206,14 @@ static unsigned rw_draws_made, rw_draws_failed;
  * layers, the dearest there is: 7 ms) in memory. What it costs is one more load and store.
  * Stage 10C.74: while an app opens that run covers 1.0 layers and just less, and stayed in memory: 12 to 16 ms for the pass
  * instead of 5, and 5 for the run. The draws into two attachments are the dear ones, so their limit is the lower one.
+ * Stage 10C.77: all those layers were counted too low, the corners being misread until 10C.76: that run covers 5 to 7. By
+ * the kernel's times it takes 5.4 ms with tiles and 7.1 in memory, and of the 5.4 about 2 are the loads and stores (1.5 with
+ * one attachment). So tiles are worth it from about 3 layers on with two attachments and from 1.3 with one; a little less
+ * here, as a dear run left in memory costs more than a cheap one in tiles.
  */
-#define RW_RUN_LAYERS_NEW       0.6f    /* whole layers, when the pass begins with the run and nothing is loaded */
-#define RW_RUN_LAYERS           0.8f
-#define RW_RUN_LAYERS_TWO       0.5f    /* with a second attachment */
+#define RW_RUN_LAYERS_NEW       0.8f    /* whole layers, when the pass begins with the run and nothing is loaded */
+#define RW_RUN_LAYERS           1.2f
+#define RW_RUN_LAYERS_TWO       2.5f    /* with a second attachment */
 #define RW_RUN_PIXELS           1.2e6f  /* and at least so much: a render of its own is not free */
 
 /*
@@ -6523,34 +6525,6 @@ rw_regroup(NSMutableArray *works, NSUInteger from, NSUInteger to)
 	    unknown[1], unknown[2], unknown[3]);
 }
 
-/*
- * Boot-arg icons=1, a test: since Stage 10C.73 a draw is not sent what is bound already, and YouTube's icons flicker. Which
- * part is it? The way draws are sent goes by the clock's minute, so that who looks at the screen can tell: its last digit
- * 0 or 5: as always, 1 or 6: everything for each draw, 2 or 7: the program, 3 or 8: all but the program, 4 or 9: the HLSQ's
- * word alone.
- */
-static void
-rw_draw_way(void)
-{
-	static int wanted = -1;
-	static time_t minute;
-
-	if (wanted < 0) {
-		char args[1024] = { 0 };
-		size_t size = sizeof(args) - 1;
-
-		wanted = mesa.draw_way != NULL && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-		    strstr(args, " icons=1") != NULL;
-	}
-	const time_t now = wanted ? time(NULL) / 60 : 0;
-
-	if (now != minute) {
-		minute = now;
-		mesa.draw_way((unsigned)(now % 5));
-		rw_print("ICONS TEST: minute ..%u, way %u\n", (unsigned)(now % 10), (unsigned)(now % 5));
-	}
-}
-
 /* `inPlace`: rw_reads_in_place()'s */
 static void
 rw_plan_passes(NSMutableArray *works, unsigned inPlace)
@@ -6860,7 +6834,6 @@ rw_spent_say(uint64_t now)
 	}
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
-	rw_draw_way();
 	rw_plan_passes(_work, draws != 0 ? rw_reads_in_place([[_queue device] mesaDevice]) : 0);
 	const uint64_t planned = mach_absolute_time();
 	uint64_t drawing = 0;

@@ -1903,7 +1903,6 @@ static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on th
 
 /* freedreno_draw.c, Stage 10C.69: a picture read by the shaders that draw into it */
 extern unsigned fd_in_place_barrier;
-extern unsigned fd_draw_way;
 bool fd_in_place_begin(struct pipe_context *pctx);
 void fd_in_place_end(struct pipe_context *pctx);
 void fd_in_place_draw(struct pipe_context *pctx, unsigned next);
@@ -10147,14 +10146,6 @@ rwa_draw_times(uint64_t *out, unsigned count)
    memset(draw_spent, 0, sizeof(draw_spent));
 }
 
-/* Boot argument icons=1, a test: how draws are sent from now on. 0 as always; 1 the framebuffer is let go after each, so
- * that everything is sent for the next, as before Stage 10C.73; 2 to 4 are the driver's (fd_draw_way). */
-void
-rwa_draw_way(unsigned way)
-{
-   fd_draw_way = way;
-}
-
 static uint64_t
 draw_time(unsigned part, uint64_t since)
 {
@@ -10834,8 +10825,6 @@ unbind:
       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
    /* The framebuffer stays for the next draw (picture_release). The context holds a reference to each of its
     * attachments, so one that is destroyed in between is not freed under it. */
-   if (fd_draw_way == 1)
-      picture_release(device);
    draw_time(5, time);
    return rc;
 }

@@ -1232,13 +1232,12 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/dri
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/drivers/freedreno/freedreno_draw.h
 --- a/src/gallium/drivers/freedreno/freedreno_draw.h
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.h
-@@ -21,6 +21,14 @@ struct fd_ringbuffer;
+@@ -21,6 +21,13 @@ struct fd_ringbuffer;
  
  void fd_draw_init(struct pipe_context *pctx);
  
 +/* (poplar) A picture that is read by the shaders that draw into it: freedreno_draw.c */
 +extern unsigned fd_in_place_barrier;
-+extern unsigned fd_draw_way;
 +bool fd_in_place_begin(struct pipe_context *pctx);
 +void fd_in_place_end(struct pipe_context *pctx);
 +void fd_in_place_draw(struct pipe_context *pctx, unsigned next);
@@ -1265,7 +1264,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
     batch->num_draws++;
     batch->subpass->num_draws++;
  
-@@ -631,6 +639,68 @@ fd_launch_grid(struct pipe_context *pctx,
+@@ -631,6 +639,64 @@ fd_launch_grid(struct pipe_context *pctx,
     fd_batch_reference(&batch, NULL);
  }
  
@@ -1278,10 +1277,6 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 + * 1: the colour cache is emptied and the caches of what is read are dropped; 2: every cache is emptied as well.
 + */
 +unsigned fd_in_place_barrier = 1;
-+
-+/* (poplar) What a draw sends again although it is there already, to find what kept state lacks (rwa_draw_way()): 2 the
-+ * program and what goes with one, 3 all the other state, 4 the word alone that tells the HLSQ of new state. */
-+unsigned fd_draw_way = 0;
 +
 +/* From here on the framebuffer that is set is drawn without tiles. False if it cannot be: 4x, with depth, another GPU. */
 +bool
@@ -1353,27 +1348,10 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/dr
 diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
-@@ -11,6 +11,7 @@
- #include "util/u_prim.h"
- #include "util/u_string.h"
- 
-+#include "freedreno_draw.h"
- #include "freedreno_resource.h"
- #include "freedreno_state.h"
- 
-@@ -79,6 +80,23 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+@@ -79,6 +79,14 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
  
     ir3_fixup_shader_state(&ctx->base, &emit.key.key);
  
-+   if (unlikely(fd_draw_way == 2)) {
-+      fd_context_dirty_shader(ctx, MESA_SHADER_VERTEX, FD_DIRTY_SHADER_PROG);
-+      fd_context_dirty_shader(ctx, MESA_SHADER_FRAGMENT, FD_DIRTY_SHADER_PROG);
-+   } else if (unlikely(fd_draw_way == 3)) {
-+      ctx->dirty |= (enum fd_dirty_3d_state)(~0 & ~FD_DIRTY_PROG);
-+      ctx->dirty_shader[MESA_SHADER_VERTEX] |= (enum fd_dirty_shader_state)(~0 & ~FD_DIRTY_SHADER_PROG);
-+      ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= (enum fd_dirty_shader_state)(~0 & ~FD_DIRTY_SHADER_PROG);
-+   }
-+
 +   /* (poplar, 10C.75) A program is sent whole, and with it where each stage's constants are: the fragment stage's lie
 +    * behind the vertex stage's. When one of the two changes, the constants the other keeps are not where they were, and
 +    * were not sent again. Whatever either stage uses is sent with a program. */
@@ -1385,7 +1363,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers
     unsigned dirty = ctx->dirty;
  
     emit.prog = fd5_program_state(
-@@ -229,6 +247,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+@@ -229,6 +237,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
         is_z32(pfb->zsbuf.format))
        return false;
  
@@ -1396,7 +1374,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers
     fd5_emit_render_cntl(ctx, true, false);
  
     if (buffers & FD_BUFFER_COLOR) {
-@@ -329,6 +351,24 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+@@ -329,6 +341,24 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
     return true;
  }
  
@@ -1556,15 +1534,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.h b/src/gallium/driv
 diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
-@@ -14,6 +14,7 @@
- #include "util/u_viewport.h"
- 
- #include "freedreno_query_hw.h"
-+#include "freedreno_draw.h"
- #include "freedreno_resource.h"
- 
- #include "fd5_blend.h"
-@@ -614,11 +615,13 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -614,11 +614,13 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
           MAX2(ctx->batch->max_scissor.maxy, scissor->maxy);
     }
  
@@ -1580,21 +1550,23 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers
        OUT_PKT4(ring, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
        OUT_RING(ring, A5XX_GRAS_CL_VPORT_XOFFSET_0(vp->translate[0]));
        OUT_RING(ring, A5XX_GRAS_CL_VPORT_XSCALE_0(vp->scale[0]));
-@@ -628,8 +631,12 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -628,8 +630,14 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
        OUT_RING(ring, A5XX_GRAS_CL_VPORT_ZSCALE_0(vp->scale[2]));
     }
  
 -   if (dirty & FD_DIRTY_PROG)
++   /* (poplar, 10C.77) A draw that keeps its program needs this word as well, or the GPU now and then draws it with state of
++    * a draw before: YouTube's icons flickered. Shown on the phone, by a test that sent nothing but this again. */
 +   if (dirty & FD_DIRTY_PROG) {
        fd5_program_emit(ctx, ring, emit);
-+   } else if (unlikely(fd_draw_way == 4)) {
++   } else {
 +      OUT_PKT4(ring, REG_A5XX_HLSQ_UPDATE_CNTL, 1);
 +      OUT_RING(ring, 0x020fffff); /* (as fd5_program_emit()) */
 +   }
  
     if (dirty & FD_DIRTY_RASTERIZER) {
        struct fd5_rasterizer_stateobj *rasterizer =
-@@ -667,7 +674,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -667,7 +675,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
     if (emit->info && ctx->rasterizer) {
        struct fd5_rasterizer_stateobj *rasterizer =
           fd5_rasterizer_stateobj(ctx->rasterizer);

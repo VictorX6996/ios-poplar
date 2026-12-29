@@ -614,6 +614,76 @@ posterboard_fixes(const char *args)
 #define LIBEDR_DYLIB            "/System/Library/PrivateFrameworks/libEDR.framework/libEDR"
 #define COREBRIGHTNESS_DYLIB    "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness"
 
+/*
+ * Stage 10C.74: no extended brightness (EDR). For an HDR video (Facebook's Reels) iOS draws the whole screen in half
+ * floats, three times the work, and wants a brighter backlight than there is: it asked for 0 nits, and the light went out;
+ * later the picture was only darker. iOS has a switch for it on each display, and CoreBrightness says how much brighter
+ * the panel can get than white: once, that is not at all. An HDR video is then shown as any other. sweetedr=1: as before.
+ */
+static void (*orig_edr_allow)(id, SEL, signed char);
+static id (*orig_edr_init)(id, SEL, unsigned long, float, float);
+
+static void
+edr_allow_hook(id self, SEL sel, signed char allow)
+{
+	static unsigned said;
+
+	if (allow && __atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 4u) {
+		fprintf(stderr, "poplar-inject: [10C.74] EDR is asked for on a display: no\n");
+	}
+	orig_edr_allow(self, sel, 0);
+}
+
+static id
+edr_init_hook(id self, SEL sel, unsigned long policy, float potential, float reference)
+{
+	fprintf(stderr, "poplar-inject: [10C.74] EDR: a panel said to be %.2f times as bright as white (%.2f): 1\n",
+	    (double)potential, (double)reference);
+	return orig_edr_init(self, sel, policy, 1.0f, 1.0f);
+}
+
+static void
+edr_displays_off(void *tries)
+{
+	Class class = objc_getClass("CAWindowServer");
+	id server = class != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)class, sel_registerName("serverIfRunning")) : nil;
+	id all = server != nil ? ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays")) : nil;
+	const unsigned long count = all != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(all, sel_registerName("count")) : 0;
+
+	for (unsigned long i = 0; i < count && i < 6; i++) {
+		id display = ((id (*)(id, SEL, unsigned long))objc_msgSend)(all, sel_registerName("objectAtIndex:"), i);
+		SEL get = sel_registerName("allowsExtendedDynamicRange"), set = sel_registerName("setAllowsExtendedDynamicRange:");
+		const int was = ((signed char (*)(id, SEL))objc_msgSend)(display, get) != 0;
+
+		((void (*)(id, SEL, signed char))objc_msgSend)(display, set, 0);
+		fprintf(stderr, "poplar-inject: [10C.74] EDR of display %lu: was %s, is %s\n", i + 1, was ? "ON" : "off",
+		    ((signed char (*)(id, SEL))objc_msgSend)(display, get) ? "STILL ON" : "off");
+	}
+	if (count == 0 && (uintptr_t)tries < 60) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+		    (void *)((uintptr_t)tries + 1), edr_displays_off);
+	}
+}
+
+static void
+edr_guard(void)
+{
+	if (objc_getClass("CBEDR") == Nil) {
+		(void)dlopen(COREBRIGHTNESS_DYLIB, RTLD_LAZY | RTLD_GLOBAL);
+	}
+	Method init = objc_method_of("CoreBrightness", "CBEDR", false, "initWithRampPolicy:potentialHeadroom:andReferenceHeadroom:", "@@:Qff");
+	Method allow = objc_method_of("QuartzCore", "CAWindowServerDisplay", false, "setAllowsExtendedDynamicRange:", "v@:B");
+
+	if (init != NULL) {
+		orig_edr_init = (id (*)(id, SEL, unsigned long, float, float))method_setImplementation(init, (IMP)edr_init_hook);
+	}
+	if (allow != NULL) {
+		orig_edr_allow = (void (*)(id, SEL, signed char))method_setImplementation(allow, (IMP)edr_allow_hook);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+		    NULL, edr_displays_off);
+	}
+}
+
 struct bl_retry_ctx {
 	id bl;
 	unsigned tries;
@@ -1033,6 +1103,9 @@ backboardd_brightness_fixes(const char *args)
 	Ivar q_ivar;
 
 	start_libedr_service();
+	if (!bootarg_has(args, "sweetedr=1")) {
+		edr_guard();
+	}
 	if (bootarg_has(args, "sweetbl=0")) {
 		fprintf(stderr, "poplar-inject: [d14g14] sweetbl=0, leaving BLControl alone\n");
 		return;

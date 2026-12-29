@@ -2296,26 +2296,93 @@ rw_metal_wanted_here(void)
 	    !strcmp(me, "com.apple.MapKit.SnapshotService") || !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
 }
 
-/* Stage 10C.73: Facebook and TikTok seem to decode their videos themselves. What iOS answers them about the chip. (Asked
- * from elsewhere, once they have started: VideoToolbox is theirs, not loaded for this.) */
-static void
-rw_video_asked(void)
+/*
+ * Stage 10C.74: an app that asks iOS whether the chip decodes H.264 or HEVC was told no, and Facebook then decodes with
+ * the processor. VideoToolbox looks for a decoder in the app itself, and the chip's is in mediaserverd, which does the
+ * decoding for apps. "Not available now" is a yes to that question (VTIsHardwareDecodeSupported), and a decoder that
+ * answers so is passed over for the next one everywhere else (VTSelectAndCreateVideoDecoderInstance).
+ */
+static int
+rw_video_elsewhere(uint32_t codec, CFAllocatorRef allocator, void **to)
 {
-	static int once;
-	const char *me = getprogname();
+	(void)allocator;
+	if (to != NULL) {
+		*to = NULL;
+	}
+	RW_AGAIN("Stage 10C.74 video: %s asks for a decoder of %s in itself\n", getprogname(), codec == 'avc1' ? "H.264" : "HEVC");
+	return -12913;          /* kVTVideoDecoderNotAvailableNowErr */
+}
 
-	if (me == NULL || (strcmp(me, "Facebook") && strcmp(me, "TikTok")) || __atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) {
+/* YES once there is nothing left to do */
+static BOOL
+rw_video_tell_now(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static BOOL done;
+	int (*enlist)(uint32_t, CFDictionaryRef, int (*)(uint32_t, CFAllocatorRef, void **)) =
+	    (int (*)(uint32_t, CFDictionaryRef, int (*)(uint32_t, CFAllocatorRef, void **)))dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
+	unsigned char (*asks)(uint32_t) = (unsigned char (*)(uint32_t))dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+
+	if (enlist == NULL || asks == NULL) {
+		return NO;
+	}
+	pthread_mutex_lock(&lock);
+	if (!done) {
+		int rating = 1000;
+		CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &rating);
+		const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("VTIsHardwareAccelerated"), CFSTR("VTRating") };
+		const void *values[] = { CFSTR("com.apple.videotoolbox.videodecoder.poplar"), kCFBooleanTrue, number };
+		CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		int avc = enlist('avc1', info, rw_video_elsewhere), hevc = enlist('hvc1', info, rw_video_elsewhere);
+
+		done = YES;
+		CFRelease(info);
+		CFRelease(number);
+		rw_print("Stage 10C.74 video in %s, by the chip: H.264 %s (%d), HEVC %s (%d)\n", getprogname(),
+		    asks('avc1') ? "yes" : "NO", avc, asks('hvc1') ? "yes" : "NO", hevc);
+	}
+	pthread_mutex_unlock(&lock);
+	return YES;
+}
+
+/* (dyld holds its locks here, as in rw_ci_image_added()) */
+static void
+rw_video_image_added(const struct mach_header *header, intptr_t slide)
+{
+	static int asked, done;
+
+	(void)header;
+	(void)slide;
+	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)) {
 		return;
 	}
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-		unsigned char (*asks)(uint32_t) = (unsigned char (*)(uint32_t))dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+		__atomic_store_n(&asked, 0, __ATOMIC_RELEASE);
+		if (rw_video_tell_now()) {
+			__atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+		}
+	});
+}
 
-		if (asks == NULL) {
-			rw_print("Stage 10C.73 video in %s: VideoToolbox is not loaded\n", getprogname());
+/* The two that were seen to need it; YouTube plays without. metal_video=0: not. */
+static void
+rw_video_tell(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t length = sizeof(args) - 1;
+		const char *me = getprogname();
+
+		(void)sysctlbyname("kern.bootargs", args, &length, NULL, 0);
+		if (me == NULL || (strcmp(me, "Facebook") && strcmp(me, "TikTok")) || strstr(args, "metal_video=0") != NULL) {
 			return;
 		}
-		rw_print("Stage 10C.73 video in %s, by the chip: H.264 %s, HEVC %s, VP9 %s, AV1 %s\n", getprogname(),
-		    asks('avc1') ? "yes" : "NO", asks('hvc1') ? "yes" : "NO", asks('vp09') ? "yes" : "NO", asks('av01') ? "yes" : "NO");
+		if (!rw_video_tell_now()) {
+			_dyld_register_func_for_add_image(rw_video_image_added);
+		}
 	});
 }
 
@@ -2326,7 +2393,7 @@ rw_video_asked(void)
 	if (!rw_metal_wanted_here()) {
 		RW_ONCE("outside Poplar allowlist: no Metal device here\n");
 		rw_ci_guard();
-		rw_video_asked();
+		rw_video_tell();
 		/* not released: -[_MTLDevice dealloc] of a device its -init never ran on
 		 * dispatch_release()s a NULL queue */
 		return nil;
@@ -6122,10 +6189,12 @@ static unsigned rw_draws_made, rw_draws_failed;
  * and then 0.9. In slow pictures such a pass takes 11 to 15 ms in memory.
  * Stage 10C.72: a second attachment doubled the limit, which kept the first run of every screen (13 draws, 1.1 to 1.5
  * layers, the dearest there is: 7 ms) in memory. What it costs is one more load and store.
+ * Stage 10C.74: while an app opens that run covers 1.0 layers and just less, and stayed in memory: 12 to 16 ms for the pass
+ * instead of 5, and 5 for the run. The draws into two attachments are the dear ones, so their limit is the lower one.
  */
 #define RW_RUN_LAYERS_NEW       0.6f    /* whole layers, when the pass begins with the run and nothing is loaded */
 #define RW_RUN_LAYERS           0.8f
-#define RW_RUN_LAYERS_MORE      0.2f    /* for each attachment after the first */
+#define RW_RUN_LAYERS_TWO       0.5f    /* with a second attachment */
 #define RW_RUN_PIXELS           1.2e6f  /* and at least so much: a render of its own is not free */
 
 /*
@@ -6218,7 +6287,7 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		/* (every attachment that is drawn into is loaded and stored) */
 		const float bound = touched > 1 ? 32 - __builtin_clz(touched) : 1;
 		const BOOL tiles = !self && covers >= RW_RUN_PIXELS &&
-		    covers >= whole * ((bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS) + RW_RUN_LAYERS_MORE * (bound - 1));
+		    covers >= whole * (bound > 1 ? RW_RUN_LAYERS_TWO : bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS);
 
 		for (NSUInteger i = part; i < end && tiles; i++) {
 			((HakiosMetalWork *)works[i])->inPlace = 2;

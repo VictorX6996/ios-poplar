@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..793cc5a 100644
+index a62416c..114798d 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -18,19 +18,21 @@ index a62416c..793cc5a 100644
   * enabled it, through the port they registered (IOConnectSetNotificationPort).
   *
   * The panel memory itself is published as an IOSurface and returned as the
-@@ -36,7 +37,11 @@
+@@ -36,7 +37,13 @@
   */
  #include "SweetSurface.h"
  
 +extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 +extern "C" void sweet_cpufreq_frame_boost(void);        /* bsd/dev/sweet_cpufreq.c */
++extern "C" uint32_t sweet_cpufreq_set_mhz(void);
++extern "C" uint64_t sweet_task_time(task_t);
 +bool poplar_surface_drawn(SweetSurface *surface, uint32_t fence, uint64_t milliseconds);
 +int poplar_gpu_sender(uint32_t fence, char name[20]);
  
  #if defined(SWEET)
  #include <IOKit/IOService.h>
-@@ -49,8 +54,25 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+@@ -49,8 +56,25 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <kern/clock.h>
@@ -56,7 +58,7 @@ index a62416c..793cc5a 100644
  enum {
  	kSweetFBGetLayerDefaultSurface  = 3,
  	kSweetFBSwapBegin               = 4,
-@@ -62,10 +84,17 @@ enum {
+@@ -62,10 +86,17 @@ enum {
  	kSweetFBIsMainDisplay           = 18,
  	kSweetFBGetDotPitch             = 28,
  	kSweetFBNotifications           = 72,
@@ -74,7 +76,7 @@ index a62416c..793cc5a 100644
  #define SWEET_FB_NOTIFY_TYPES           8
  #define SWEET_FB_NOTIFY_VSYNC           5
  #define SWEET_FB_VSYNC_US               16667
-@@ -79,8 +108,160 @@ enum {
+@@ -79,8 +110,160 @@ enum {
   * Boot-arg sweetfb_native=1 presents the real panel size instead.
   */
  #define SWEET_FB_LOGICAL_W              1125
@@ -236,7 +238,7 @@ index a62416c..793cc5a 100644
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -96,36 +277,223 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -96,36 +279,223 @@ class AppleCLCD : public IOMobileFramebuffer {
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
  	uint64_t            fVsyncCount;
@@ -462,7 +464,7 @@ index a62416c..793cc5a 100644
  class IOMobileFramebufferUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
  
-@@ -149,6 +517,54 @@ public:
+@@ -149,6 +519,54 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -517,7 +519,7 @@ index a62416c..793cc5a 100644
  bool
  AppleCLCD::start(IOService *provider)
  {
-@@ -157,6 +573,10 @@ AppleCLCD::start(IOService *provider)
+@@ -157,6 +575,10 @@ AppleCLCD::start(IOService *provider)
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -528,7 +530,7 @@ index a62416c..793cc5a 100644
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
  	fWidth = (uint32_t)video.v_width;
-@@ -176,48 +596,405 @@ AppleCLCD::start(IOService *provider)
+@@ -176,48 +598,405 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -941,7 +943,7 @@ index a62416c..793cc5a 100644
  	IOLockLock(fb->fLock);
  	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
-@@ -225,38 +1002,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -225,38 +1004,65 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -1022,7 +1024,7 @@ index a62416c..793cc5a 100644
  }
  
  void
-@@ -275,7 +1079,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
+@@ -275,7 +1081,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
  	if (i != (unsigned int)-1) {
  		fClients->removeObject(i);
  	}
@@ -1038,7 +1040,7 @@ index a62416c..793cc5a 100644
  }
  
  static uint32_t
-@@ -286,119 +1098,1998 @@ get32(const uint8_t *p, uint32_t off)
+@@ -286,119 +1100,2061 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -1054,8 +1056,39 @@ index a62416c..793cc5a 100644
 +	return shown;
 +}
 +
++/*
++ * Stage 10C.71: how even the pictures come, every five seconds in which there were some. How many refreshes of the panel
++ * passed from one picture to the next; what the program that draws them used of the processor for each, in all its
++ * threads; how long its GPU work went on after the swap. More than 6 refreshes is a pause, not a slow picture.
++ */
++#define PACE_PAUSE      6u
++static struct {
++	uint64_t since, ran, cpu, gpu, gpuMost, tick;
++	uint32_t shown[PACE_PAUSE + 1u], pauses, swaps, waits, mhzLeast;
++	uint64_t mhzAll, lastSwap;
++	task_t   task;
++} sweet_pace;
++
++/* A picture is given to the panel, `tick' refreshes after the display began (fLock held). */
++static void
++sweet_pace_shown(uint64_t tick, uint64_t waited)
++{
++	const uint64_t passed = tick - sweet_pace.tick;
++
++	if (sweet_pace.tick == 0u || passed > PACE_PAUSE) {
++		sweet_pace.pauses++;
++	} else {
++		sweet_pace.shown[passed]++;
++	}
++	sweet_pace.tick = tick;
++	sweet_pace.waits++;
++	sweet_pace.gpu += waited;
++	sweet_pace.gpuMost = waited > sweet_pace.gpuMost ? waited : sweet_pace.gpuMost;
++}
++
  static uint32_t sweet_fb_swaps_logged;
  static uint64_t sweet_fb_swap_count;
++static uint64_t sweet_frame_us(uint64_t ticks);
  
 -/* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
@@ -1096,9 +1129,30 @@ index a62416c..793cc5a 100644
 +		sweet_cpufreq_frame_boost();
 +	}
 +	uint32_t reqID = get32(given, 0x50);
++	const uint64_t used = sweet_task_time(current_task());
 +	memcpy(rec, given, SWEET_FB_SWAP_REC_SIZE);
  	IOLockLock(fLock);
 -	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	decltype(sweet_pace) pace = {};
++	if (sweet_pace.task == current_task() && used >= sweet_pace.ran && now - sweet_pace.lastSwap < PACE_PAUSE * fVsyncPeriod) {
++		sweet_pace.cpu += used - sweet_pace.ran;
++		sweet_pace.swaps++;
++		const uint32_t mhz = sweet_cpufreq_set_mhz();
++		sweet_pace.mhzAll += mhz;
++		sweet_pace.mhzLeast = sweet_pace.mhzLeast == 0u || mhz < sweet_pace.mhzLeast ? mhz : sweet_pace.mhzLeast;
++	}
++	sweet_pace.task = current_task();
++	sweet_pace.ran = used;
++	sweet_pace.lastSwap = now;
++	if (now - sweet_pace.since >= 300u * fVsyncPeriod) {
++		pace = sweet_pace;
++		bzero(&sweet_pace, sizeof(sweet_pace));
++		sweet_pace.task = pace.task;
++		sweet_pace.ran = pace.ran;
++		sweet_pace.lastSwap = pace.lastSwap;
++		sweet_pace.tick = pace.tick;
++		sweet_pace.since = now;
++	}
 +	mask = (set | cleared | get32(fPending, 0x104)) & ((1u << SWEET_FB_LAYERS) - 1u);
 +	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
 +		for (uint32_t p = 0; p < sizeof(parts) / sizeof(parts[0]); p++) {
@@ -1160,6 +1214,14 @@ index a62416c..793cc5a 100644
 +	sweet_hold_release(dropped);
 +	sweet_hold_release(replaced);
 +
++	if (pace.since != 0u && pace.swaps >= 20u && pace.waits != 0u) {
++		IOLog("SWEET FB: [10C.71] pace: after 1 refresh %u pictures, 2 %u, 3 %u, 4 %u, 5 %u, 6 %u, the same %u, pauses %u; "
++		    "processor %llu us a picture at %llu MHz (least %u), GPU still busy %llu us (most %llu)\n",
++		    pace.shown[1], pace.shown[2], pace.shown[3], pace.shown[4], pace.shown[5], pace.shown[6], pace.shown[0], pace.pauses,
++		    sweet_frame_us(pace.cpu / pace.swaps), pace.mhzAll / pace.swaps, pace.mhzLeast, sweet_frame_us(pace.gpu / pace.waits),
++		    sweet_frame_us(pace.gpuMost));
++	}
++
 +	static uint32_t alone;
 +	if (several && (set & 1u) == 0u && (++alone <= 12u || alone % 120u == 0u)) {
 +		IOLog("SWEET FB: [10C.1] swap=%u gave mask=%x cleared=%x, layer 0 stays id=%u count=%u\n",
@@ -1211,7 +1273,7 @@ index a62416c..793cc5a 100644
 +	uint32_t wrote = s->wrote, read = s->read;
 +	bool written = fence != 0u && (int32_t)(wrote - fence) > 0;
 +	char name[20];
-+
+ 
 +	c.copies++;
 +	c.reads += fence != 0u && (int32_t)(read - fence) > 0;
 +	if (written && (++c.writes <= 24u || c.writes % 120u == 0u)) {
@@ -1225,6 +1287,13 @@ index a62416c..793cc5a 100644
 +	}
 +}
  
+-	if (!fConsolePaused) {
+-		int quiet = 0;
+-		fConsolePaused = true;
+-		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+-			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+-			 * writes the read-only-late cons_ops_index and panics. */
+-			sweet_console_muted = 1;
 +/*
 + * The mean colour of 9 points across a picture's top and bottom, where Maps has its menus. One that
 + * changes and is as before in the next picture is a flicker: said for the menu's own buffer and for
@@ -1236,14 +1305,7 @@ index a62416c..793cc5a 100644
 +{
 +	static struct { uint8_t c[2][2][3]; uint32_t looks, count; } was[2];
 +	auto &w = was[screen];
- 
--	if (!fConsolePaused) {
--		int quiet = 0;
--		fConsolePaused = true;
--		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
--			/* Not PE_initialize_console(kPEDisableScreen): its console switch
--			 * writes the read-only-late cons_ops_index and panics. */
--			sweet_console_muted = 1;
++
 +	w.looks++;
 +	for (uint32_t end = 0; end < 2u; end++) {
 +		const uint8_t *row = pixels + (uint64_t)(height * (end ? 93u : 4u) / 100u) * rowBytes;
@@ -1277,8 +1339,6 @@ index a62416c..793cc5a 100644
 -		const uint8_t *a = rec + 0x64 + 16 * layer;
 -		const uint8_t *b = rec + 0xc4 + 16 * layer;
 -		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
--		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
--		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
 +/*
 + * Stage 10C.27: the scroll bar of a light page, a dark line 3 to 6 points from the right edge, which now and
 + * then turns into a bigger black one. Over every 16th row of the finished picture whose edge is light: how wide
@@ -1293,8 +1353,7 @@ index a62416c..793cc5a 100644
 +	static uint32_t looks, said, seen, widest;
 +	uint32_t rows = 0, wide = 0, dark = 255, from = 0, to = 0, light = 0, looked = 0;
 +	const uint32_t edge = width - 2u, reach = 120u;
- 
--		if (!(mask & (1u << layer)) || id == 0) {
++
 +	for (uint32_t y = height / 16u; y < height - height / 16u; y += 16u) {
 +		const uint8_t *row = pixels + (uint64_t)y * rowBytes;
 +		uint32_t back, x, run = 0;
@@ -1303,13 +1362,8 @@ index a62416c..793cc5a 100644
 +		sweet_dcache_flush((vm_offset_t)(row + edge * 4u), 4u);
 +		back = row[edge * 4u + 1u];
 +		if (back < 200u) {
- 			continue;
- 		}
--		SweetSurface *s = sweet_surface_copy(id);
--		if (sweet_fb_swaps_logged < 16) {
--			sweet_fb_swaps_logged++;
--			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
--			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			continue;
++		}
 +		light++;
 +		sweet_dcache_flush((vm_offset_t)(row + (edge - reach) * 4u), reach * 4u);
 +		for (x = edge - 1u; x > edge - 24u && row[x * 4u + 1u] + 40u > back; x--) {
@@ -1406,9 +1460,10 @@ index a62416c..793cc5a 100644
 +		const uint8_t *a = rec + 0x64 + 16 * layer;
 +		const uint8_t *b = rec + 0xc4 + 16 * layer;
 +		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
-+		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
-+		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
-+
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+ 
+-		if (!(mask & (1u << layer)) || id == 0) {
 +		/* Sample the entire record, including missing and disabled slots. */
 +		static uint32_t prevMask, changes, multi;
 +		static bool traceSwap;
@@ -1433,11 +1488,9 @@ index a62416c..793cc5a 100644
 +			sweet_fb_swaps_logged++;
 +			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
 +			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
- 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
- 			    get32(a, 12), dx, dy, w, h);
- 		}
--		if (s == NULL || s == fSurface) {
--			OSSafeReleaseNULL(s);
++			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
++			    get32(a, 12), dx, dy, w, h);
++		}
 +		if (s && __atomic_load_n(&poplar_video_seen, __ATOMIC_RELAXED)) {
 +			static unsigned counts[2];
 +			unsigned planar = s->planeCount > 1 || s->pixelFormat == 0x34323076u || s->pixelFormat == 0x34323066u;
@@ -2375,12 +2428,21 @@ index a62416c..793cc5a 100644
 +		volatile uint32_t *clock = &gClocks[kDisplayClocks[i] / 4];
 +
 +		if ((gClocksOff & 1u << i) == 0) {
-+			continue;
-+		}
+ 			continue;
+ 		}
+-		SweetSurface *s = sweet_surface_copy(id);
+-		if (sweet_fb_swaps_logged < 16) {
+-			sweet_fb_swaps_logged++;
+-			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
+-			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+-			    get32(a, 12), dx, dy, w, h);
 +		sweet_put(clock, *clock | 1u);
 +		for (int n = 0; n < 200 && (*clock >> 31) != 0; n++) {
 +			IODelay(5);
-+		}
+ 		}
+-		if (s == NULL || s == fSurface) {
+-			OSSafeReleaseNULL(s);
 +		if ((*clock >> 31) != 0) {
 +			good = false;
 +			IOLog("SWEET FB: [10C.36] the display's clock %#x does NOT run again: %#x\n", kDisplayClocks[i], *clock);
@@ -2887,6 +2949,9 @@ index a62416c..793cc5a 100644
 +
 +	IOLockLock(fLock);
 +	fPresenting = fOutstanding;
++	if (submitted != 0u) {
++		sweet_pace_shown(fVsyncCount, t.gpu);
++	}
 +	uint32_t queued = fQueuedSwapID, programmed = fFlipIdx;
 +	uint32_t currentBase = flip ? fVig0[0x14 / 4] : 0;
 +	if (flushed && (int32_t)(doneID - fPresentedSwapID) > 0) {
@@ -3106,7 +3171,7 @@ index a62416c..793cc5a 100644
  }
  
  bool
-@@ -519,6 +3210,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -519,6 +3275,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
@@ -3124,7 +3189,7 @@ index a62416c..793cc5a 100644
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
-@@ -535,17 +3237,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,17 +3302,93 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -3220,7 +3285,7 @@ index a62416c..793cc5a 100644
  	default:
  		break;
  	}
-@@ -568,4 +3346,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +3411,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

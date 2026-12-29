@@ -6000,10 +6000,12 @@ static unsigned rw_draws_made, rw_draws_failed;
  * Stage 10C.70: unless many layers lie over each other in it. In memory each costs over 1 ms at the screen's size, with
  * tiles a quarter of that, but there the picture is loaded first and stored after, 0.5 ms each. So a run of draws that do
  * not read the picture is drawn with tiles where what it covers is worth it.
+ * Stage 10C.71: the limits were 1.5 and 3 layers, and no run of the phone's own screens came to that: they cover 1.1 to 1.5
+ * and then 0.9. In slow pictures such a pass takes 11 to 15 ms in memory.
  */
-#define RW_RUN_LAYERS_NEW       1.5f    /* whole layers, when the pass begins with the run and nothing is loaded */
-#define RW_RUN_LAYERS           3.0f
-#define RW_RUN_PIXELS           2.5e6f  /* and at least so much: a render of its own is not free */
+#define RW_RUN_LAYERS_NEW       0.6f    /* whole layers, when the pass begins with the run and nothing is loaded */
+#define RW_RUN_LAYERS           0.8f
+#define RW_RUN_PIXELS           1.2e6f  /* and at least so much: a render of its own is not free */
 
 /*
  * How many pixels a draw of CoreAnimation covers, about: its triangles' areas, but not more than there is. Its corners are
@@ -6065,7 +6067,7 @@ rw_draw_covers(HakiosMetalWork *work, float most)
 static void
 rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 {
-	enum { KINDS = 48 };
+	enum { KINDS = 64 };
 	static uint32_t kinds[KINDS];
 	static unsigned known;
 	HakiosMetalWork *first = works[from];
@@ -6123,7 +6125,7 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 	}
 	if (known < KINDS) {
 		kinds[known++] = kind;
-		rw_print("Stage 10C.70 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
+		rw_print("Stage 10C.71 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
 		    bare ? ", new" : "", (unsigned long)(to - from), all, reads, tiled, text);
 	}
 }

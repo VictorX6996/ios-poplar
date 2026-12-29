@@ -2,10 +2,10 @@ SPMI and the PM8998/PMI8998, battery and charging, processor clocks (OSM) and th
 
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 new file mode 100644
-index 0000000..0a43874
+index 0000000..b0a0148
 --- /dev/null
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -0,0 +1,1071 @@
+@@ -0,0 +1,1092 @@
 +/*
 + * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.3 Android-matched
 + * Gold cluster (perfcl, 0x100..0x103) DVFS (300..2362 MHz TURBO_L1, 644..988 mV),
@@ -125,6 +125,12 @@ index 0000000..0a43874
 +#define CPUFREQ_TOUCH_BOOST_MS  500u
 +#define CPUFREQ_FRAME_BOOST_MS  80u
 +#define CPUFREQ_TOUCH_FLOOR_MHZ 1344u
++/*
++ * Stage 10C.71: while the GPU draws and for so long after a touch, not below the last clock without turbo, unless the
++ * phone is warm. The one thread that draws moves from core to core and rests while the GPU works, so none looks full,
++ * and yet each picture waits for it.
++ */
++#define CPUFREQ_MOVING_MS       2000u
 +#define CPUFREQ_NOM_JUMP_MHZ    1728u
 +#define CPUFREQ_TARGET_BUSY_PCT 78u
 +#define CPUFREQ_SAT_TURBO_PCT   92u
@@ -660,6 +666,14 @@ index 0000000..0a43874
 +void sweet_cpufreq_touch_boost(void);
 +void sweet_cpufreq_frame_boost(void);
 +uint32_t sweet_cpufreq_measured_mhz(void);
++uint32_t sweet_cpufreq_set_mhz(void);
++
++/* The clock as last set, for the log of the pictures (SweetFramebuffer.cpp). */
++uint32_t
++sweet_cpufreq_set_mhz(void)
++{
++	return poplar_cpu_mhz;
++}
 +
 +/* The clock of the CPU this runs on, timed now and not as last set. */
 +uint32_t
@@ -740,6 +754,7 @@ index 0000000..0a43874
 +	uint64_t idle_prev[CPUFREQ_NCPUS] = { 0 };
 +	uint64_t touch_span = 0ULL;
 +	uint64_t frame_span = 0ULL;
++	uint64_t moving_span = 0ULL;
 +	uint64_t log_span = 0ULL;
 +	uint64_t then, last_log;
 +	unsigned down_ticks = 0u;
@@ -754,6 +769,7 @@ index 0000000..0a43874
 +
 +	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_TOUCH_BOOST_MS * NSEC_PER_MSEC, &touch_span);
 +	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_FRAME_BOOST_MS * NSEC_PER_MSEC, &frame_span);
++	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_MOVING_MS * NSEC_PER_MSEC, &moving_span);
 +	nanoseconds_to_absolutetime((uint64_t)CPUFREQ_VERBOSE_SEC * NSEC_PER_SEC, &log_span);
 +
 +	/* Keep full boot performance while launchd/SpringBoard/Wi-Fi start up. */
@@ -820,6 +836,8 @@ index 0000000..0a43874
 +		uint64_t fhint = os_atomic_load(&cpufreq_frame_at, relaxed);
 +		bool touched = (hint != 0ULL && now >= hint && (now - hint) < touch_span);
 +		bool framed = (fhint != 0ULL && now >= fhint && (now - fhint) < frame_span);
++		bool moving = framed && hint != 0ULL && now >= hint && (now - hint) < moving_span &&
++		    !rest && turbo_blind == 0u && poplar_cpu_temp_deci_c < CPUFREQ_TURBO_COOL;
 +
 +		if (max_busy >= CPUFREQ_SAT_TURBO_PCT) {
 +			if (turbo_ticks < CPUFREQ_TURBO_HYST) {
@@ -847,6 +865,9 @@ index 0000000..0a43874
 +		unsigned sched_top = (eff_top <= cpufreq_mx_top_opp ||
 +		    cpufreq_wants_turbo(cpufreq_cur_opp, max_busy, turbo_ticks)) ? eff_top : cpufreq_mx_top_opp;
 +		unsigned want = cpufreq_choose_opp(cpufreq_cur_opp, sched_top, max_busy, touched || framed);
++		if (moving && want < cpufreq_mx_top_opp) {
++			want = cpufreq_mx_top_opp < eff_top ? cpufreq_mx_top_opp : eff_top;
++		}
 +		if (cpufreq_cur_opp > eff_top) {
 +			(void)cpufreq_apply_opp_locked(eff_top);
 +			down_ticks = 0u;

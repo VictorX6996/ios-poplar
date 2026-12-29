@@ -42,6 +42,7 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/os_time.h"
 #include "util/blend.h"
 #include "target-helpers/inline_sw_helper.h"
 #include "null/null_sw_winsys.h"
@@ -10099,12 +10100,33 @@ draw_clears(struct pipe_context *pipe, const struct rwa_draw *draw, unsigned bou
                   draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
 }
 
+/* Stage 10C.72: what the draws took, ns: their checks, the framebuffer, the state, what they read of their own picture and
+ * the clears, the bindings, the draw itself and what is undone after it. (Under the driver's lock on the context.) */
+static uint64_t draw_spent[6];
+
+void
+rwa_draw_times(uint64_t *out, unsigned count)
+{
+   memcpy(out, draw_spent, MIN2(count, ARRAY_SIZE(draw_spent)) * sizeof(*out));
+   memset(draw_spent, 0, sizeof(draw_spent));
+}
+
+static uint64_t
+draw_time(unsigned part, uint64_t since)
+{
+   uint64_t now = os_time_get_nano();
+
+   draw_spent[part] += now - since;
+   return now;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
+   uint64_t time = os_time_get_nano();
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
 
@@ -10405,6 +10427,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
    }
 
+   time = draw_time(0, time);
    /* The framebuffer, from the caller's own textures. Since Mesa 25.2 a surface is a plain
     * description held by value in the framebuffer state (no create_surface, no reference to
     * give back): the texture, its format, level 0 and layer 0.
@@ -10431,6 +10454,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf.format = draw->depth->res->format;
    }
    pipe->set_framebuffer_state(pipe, &fb);
+   time = draw_time(1, time);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10562,6 +10586,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    pipe->bind_vertex_elements_state(pipe, render->velem);
    pipe->set_vertex_buffers(pipe, nvb, vbs);
+   time = draw_time(2, time);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (framebuffer fetch, below) */
@@ -10670,6 +10695,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
 
+   time = draw_time(3, time);
    memcpy(device->fetch, fetch_views, sizeof(fetch_views));
    int bound_fragment = bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                                    render->frag_compare_sampler, render->frag_sw_pair,
@@ -10685,6 +10711,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   &vbound, why, why_size) != 0)
       goto unbind;
 
+   time = draw_time(4, time);
    if (!in_place)
       draw_clears(pipe, draw, bound);
    /* and what a framebuffer fetch reads of an attachment this draw cleared is the clear: its
@@ -10772,5 +10799,6 @@ unbind:
     * sampler state (rwa_sampler_destroy).
     */
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   draw_time(5, time);
    return rc;
 }

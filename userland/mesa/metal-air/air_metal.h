@@ -1231,6 +1231,8 @@ struct rwa_fetch_counts {
    uint64_t made, kept, pixels, in_place;
 };
 void rwa_fetch_counts(struct rwa_fetch_counts *out);
+/* ns the draws took since it was last asked, by part (Stage 10C.72) */
+void rwa_draw_times(uint64_t *out, unsigned count);
 /* The colour attachments a pipeline writes (bits 0 to 7) and those its fragment stage reads (bits 8 to 15). */
 unsigned rwa_render_touches(const struct rwa_render *render);
 #define RWA_RENDER_TIMES 5

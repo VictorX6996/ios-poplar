@@ -93,8 +93,10 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -782,6 +784,7 @@ static struct {
 	void (*stage_in_register)(const void *, size_t, const struct rw_stage_in *);
 	void (*render_times)(const struct rwa_render *, double *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+	void (*draw_times)(uint64_t *, unsigned);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
 							  char *, size_t);
@@ -866,6 +869,7 @@ mesa_available(void)
 	*(void **)&mesa.render_create = dlsym(mesa.handle, "rwa_render_create");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
+	*(void **)&mesa.draw_times = dlsym(mesa.handle, "rwa_draw_times");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
 	 * rather than the driver refusing to load. */
@@ -2172,6 +2176,95 @@ rw_maps_trace(void)
 	});
 }
 
+/*
+ * Stage 10C.72: Facebook and TikTok ended in CoreImage. A CIContext is drawn by Metal, or else by an EAGLContext, and
+ * CoreImage does not look whether it got one: it copies the functions of no context, all 0, and calls the first. An app
+ * has neither here (only the window server has our OpenGL ES), so a CIContext that would need OpenGL is not made: its
+ * makers answer nil, as they do for options they cannot serve.
+ */
+static id (*rw_ci_eagl_orig)(id, SEL, id, id);
+
+static id
+rw_ci_no_gl(id self, SEL selector, id options)
+{
+	(void)self;
+	(void)selector;
+	(void)options;
+	RW_AGAIN("Stage 10C.72 CoreImage asks for OpenGL, there is none in %s: no context\n", getprogname());
+	return nil;
+}
+
+static id
+rw_ci_eagl(id self, SEL selector, id context, id options)
+{
+	return context != nil ? rw_ci_eagl_orig(self, selector, context, options) : rw_ci_no_gl(self, selector, options);
+}
+
+/* YES once there is nothing left to do */
+static BOOL
+rw_ci_guard_now(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static BOOL done;
+	Class cls = objc_getClass("CIContext");
+
+	if (cls == Nil) {
+		return NO;
+	}
+	pthread_mutex_lock(&lock);
+	if (!done) {
+		const SEL gl = sel_getUid("internalGLContextWithOptions:");
+		const SEL eagl = sel_getUid("internalContextWithEAGLContext:options:");
+		Method makes = class_getClassMethod(cls, gl), takes = class_getClassMethod(cls, eagl);
+
+		done = YES;
+		if (takes != NULL) {
+			rw_ci_eagl_orig = (id (*)(id, SEL, id, id))method_getImplementation(takes);
+			class_replaceMethod(object_getClass(cls), eagl, (IMP)rw_ci_eagl, method_getTypeEncoding(takes));
+		}
+		if (makes != NULL) {
+			class_replaceMethod(object_getClass(cls), gl, (IMP)rw_ci_no_gl, method_getTypeEncoding(makes));
+		}
+		rw_print("Stage 10C.72 CoreImage without OpenGL: %s, %s\n", makes != NULL ? "guarded" : "NOT FOUND",
+		    takes != NULL ? "guarded" : "NOT FOUND");
+	}
+	pthread_mutex_unlock(&lock);
+	return YES;
+}
+
+/* (dyld holds its locks here: the runtime is asked from elsewhere) */
+static void
+rw_ci_image_added(const struct mach_header *header, intptr_t slide)
+{
+	static int asked, done;
+
+	(void)header;
+	(void)slide;
+	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+		__atomic_store_n(&asked, 0, __ATOMIC_RELEASE);
+		if (rw_ci_guard_now()) {
+			__atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+		}
+	});
+}
+
+/* A process without Metal. CoreImage itself is what asks for the device, as a rule; if it is not there yet, once it comes. */
+static void
+rw_ci_guard(void)
+{
+	static dispatch_once_t once;
+
+	if (!strcmp(getprogname(), "backboardd") || rw_ci_guard_now()) {
+		return;
+	}
+	dispatch_once(&once, ^{
+		_dyld_register_func_for_add_image(rw_ci_image_added);
+	});
+}
+
 @implementation PoplarMetalDevice
 
 + (void)load
@@ -2209,6 +2302,7 @@ rw_metal_wanted_here(void)
 
 	if (!rw_metal_wanted_here()) {
 		RW_ONCE("outside Poplar allowlist: no Metal device here\n");
+		rw_ci_guard();
 		/* not released: -[_MTLDevice dealloc] of a device its -init never ran on
 		 * dispatch_release()s a NULL queue */
 		return nil;
@@ -6002,9 +6096,12 @@ static unsigned rw_draws_made, rw_draws_failed;
  * not read the picture is drawn with tiles where what it covers is worth it.
  * Stage 10C.71: the limits were 1.5 and 3 layers, and no run of the phone's own screens came to that: they cover 1.1 to 1.5
  * and then 0.9. In slow pictures such a pass takes 11 to 15 ms in memory.
+ * Stage 10C.72: a second attachment doubled the limit, which kept the first run of every screen (13 draws, 1.1 to 1.5
+ * layers, the dearest there is: 7 ms) in memory. What it costs is one more load and store.
  */
 #define RW_RUN_LAYERS_NEW       0.6f    /* whole layers, when the pass begins with the run and nothing is loaded */
 #define RW_RUN_LAYERS           0.8f
+#define RW_RUN_LAYERS_MORE      0.2f    /* for each attachment after the first */
 #define RW_RUN_PIXELS           1.2e6f  /* and at least so much: a render of its own is not free */
 
 /*
@@ -6097,7 +6194,7 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		/* (every attachment that is drawn into is loaded and stored) */
 		const float bound = touched > 1 ? 32 - __builtin_clz(touched) : 1;
 		const BOOL tiles = !self && covers >= RW_RUN_PIXELS &&
-		    covers >= whole * bound * (bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS);
+		    covers >= whole * ((bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS) + RW_RUN_LAYERS_MORE * (bound - 1));
 
 		for (NSUInteger i = part; i < end && tiles; i++) {
 			((HakiosMetalWork *)works[i])->inPlace = 2;
@@ -6106,8 +6203,8 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		tiled += tiles;
 		all += covers / whole;
 		if (used < sizeof(text) - 1) {
-			int n = snprintf(text + used, sizeof(text) - used, " %s%lu:%.1f", self ? "r" : tiles ? "TILES" : "m",
-			    (unsigned long)(end - part), covers / whole);
+			int n = snprintf(text + used, sizeof(text) - used, " %s%lu:%.1f%s", self ? "r" : tiles ? "TILES" : "m",
+			    (unsigned long)(end - part), covers / whole, !self && bound > 1 ? "+" : "");
 
 			used += n > 0 ? (size_t)n : 0;
 		}
@@ -6125,7 +6222,7 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 	}
 	if (known < KINDS) {
 		kinds[known++] = kind;
-		rw_print("Stage 10C.71 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
+		rw_print("Stage 10C.72 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
 		    bare ? ", new" : "", (unsigned long)(to - from), all, reads, tiled, text);
 	}
 }
@@ -6334,6 +6431,69 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	return NO;
 }
 
+/*
+ * Stage 10C.72: what the window server's processor time goes into, every five seconds in which it drew. All of it under
+ * rw_pipe_lock. `cpu' is the committing thread's own time; `outside' what that thread used from one commit to the next,
+ * which is CoreAnimation's work and the recording of the draws.
+ */
+static struct {
+	uint64_t since, plan, draws, library, others, shrink, submit, all;      /* mach_absolute_time() */
+	uint64_t cpu, outside, ended;   /* ns */
+	pthread_t thread;
+	unsigned buffers, drawn, follows;
+} rw_spent;
+
+static BOOL
+rw_spent_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		wanted = !strcmp(getprogname(), "backboardd");
+	}
+	return wanted == 1;
+}
+
+static void
+rw_spent_say(uint64_t now)
+{
+	enum { PARTS = 6 };
+	static mach_timebase_info_data_t tb;
+	uint64_t part[PARTS] = { 0 };
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	if (rw_spent.since != 0 && (now - rw_spent.since) * tb.numer / tb.denom < 5000000000ull) {
+		return;
+	}
+	const pthread_t thread = rw_spent.thread;
+	const uint64_t ended = rw_spent.ended;
+
+	if (mesa.draw_times != NULL) {
+		mesa.draw_times(part, PARTS);
+	}
+	if (rw_spent.since != 0 && rw_spent.buffers >= 60) {
+		const unsigned n = rw_spent.buffers;
+#define EACH(ticks) ((unsigned long long)((ticks) * tb.numer / tb.denom / 1000 / n))
+		rw_print("Stage 10C.72 a commit of %u: %u draws, %llu us (processor %llu; between commits %llu): plan %llu, draws %llu, "
+		    "in Mesa %llu, blits %llu, shrink %llu, submit %llu\n", n, rw_spent.drawn / n, EACH(rw_spent.all),
+		    (unsigned long long)(rw_spent.cpu / 1000 / n),
+		    (unsigned long long)(rw_spent.outside / 1000 / MAX(rw_spent.follows, 1u)), EACH(rw_spent.plan),
+		    EACH(rw_spent.draws - MIN(rw_spent.library, rw_spent.draws)), EACH(rw_spent.library), EACH(rw_spent.others),
+		    EACH(rw_spent.shrink), EACH(rw_spent.submit));
+#undef EACH
+		rw_print("Stage 10C.72 a commit's draws in Mesa, us: checks %llu, picture %llu, state %llu, reads %llu, bindings %llu, "
+		    "draw %llu\n", (unsigned long long)(part[0] / 1000 / n), (unsigned long long)(part[1] / 1000 / n),
+		    (unsigned long long)(part[2] / 1000 / n), (unsigned long long)(part[3] / 1000 / n),
+		    (unsigned long long)(part[4] / 1000 / n), (unsigned long long)(part[5] / 1000 / n));
+	}
+	memset(&rw_spent, 0, sizeof(rw_spent));
+	rw_spent.since = now;
+	rw_spent.thread = thread;
+	rw_spent.ended = ended;
+}
+
 /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
 - (void)commit
 {
@@ -6356,6 +6516,8 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	/* the time from here on, and how long the lock kept this buffer waiting first (another
 	 * thread's draw: the context is one, rw_pipe_lock) */
 	uint64_t t0 = mach_absolute_time();
+	const BOOL timed = rw_spent_wanted();
+	const uint64_t cpu0 = timed ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
 	unsigned draws = 0, dispatches = 0, blits = 0;
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit == RW_BLIT_DISCARD) {
@@ -6372,6 +6534,9 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
 	rw_plan_passes(_work, draws != 0 ? rw_reads_in_place([[_queue device] mesaDevice]) : 0);
+	const uint64_t planned = mach_absolute_time();
+	uint64_t drawing = 0;
+
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -6404,7 +6569,10 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			continue;
 		}
 		if (work->render != nil) {
+			const uint64_t from = timed ? mach_absolute_time() : 0;
+
 			(void)[self runDraw:work why:why size:sizeof(why)];   /* (a draw that fails is said and skipped) */
+			drawing += timed ? mach_absolute_time() - from : 0;
 			continue;
 		}
 		if (work->indirectBuffer != nil && !rw_resolve_indirect_dispatch(work)) {
@@ -6474,6 +6642,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 	}
 	/* the screen's picture, once it is drawn, into the panel's buffer */
+	const uint64_t made = mach_absolute_time();
 	{
 		HakiosMetalTexture *screen = nil;
 
@@ -6490,6 +6659,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 		[screen shrinkForPanel];
 	}
+	const uint64_t shrunk = mach_absolute_time();
 	/* Textures that are copies of memory the GPU cannot take: written back by the processor, so the
 	 * work that drew them is waited for here. Any other work is given to the GPU and left to it. */
 	{
@@ -6529,6 +6699,28 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 				[destination writeBackToSurface];
 			}
 		}
+	}
+	if (timed) {
+		const uint64_t now = mach_absolute_time(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+
+		if (draws != 0) {
+			rw_spent.buffers++;
+			rw_spent.drawn += draws;
+			rw_spent.plan += planned - t0;
+			rw_spent.draws += drawing;
+			rw_spent.others += made - planned - drawing;
+			rw_spent.shrink += shrunk - made;
+			rw_spent.submit += now - shrunk;
+			rw_spent.all += now - t0;
+			rw_spent.cpu += cpu - cpu0;
+			if (rw_spent.thread == pthread_self() && cpu0 >= rw_spent.ended) {
+				rw_spent.outside += cpu0 - rw_spent.ended;
+				rw_spent.follows++;
+			}
+			rw_spent.thread = pthread_self();
+			rw_spent.ended = cpu;
+		}
+		rw_spent_say(now);
 	}
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
@@ -6908,7 +7100,11 @@ rw_bisect_skipped_group(void)
 	const unsigned clip = rw_clip_before(work, color, label);
 
 	rw_test_half(work, [[_queue device] mesaDevice]);
-	if (MESA(render_draw, [work->render render], &draw, why, size) != 0) {
+	const uint64_t asked = mach_absolute_time();
+	const int drawn = MESA(render_draw, [work->render render], &draw, why, size);
+
+	rw_spent.library += mach_absolute_time() - asked;
+	if (drawn != 0) {
 		rw_print("the draw failed: %s\n", why);
 		[self failWith:why];
 		return NO;

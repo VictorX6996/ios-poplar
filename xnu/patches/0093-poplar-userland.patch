@@ -2676,7 +2676,7 @@ index b4d1276..d4ae1f8 100644
  
  		error = ipc_mqueue_send_locked(&port->ip_messages, kmsg,
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index a20a764..ba9d3eb 100644
+index a20a764..b0d1e23 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -824,6 +824,52 @@ exception_triage(
@@ -2884,6 +2884,118 @@ index a20a764..ba9d3eb 100644
  		if (ss == NULL || !is_saved_state64(ss)) {
  			continue;
  		}
+@@ -1040,6 +1202,111 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	task_unlock(task);
+ }
+ 
++/*
++ * Stage 10C.73: Facebook and TikTok keep two to three cores busy, and the phone hot. What with: every few seconds those of
++ * their threads that ran the most since the last look, by name and by where they are (bsd/dev/sweet_sample.c). A thread
++ * that is on a core at that moment shows where it last entered the kernel. Called by one thread only.
++ */
++#define SWEET_BUSY_KEPT 384
++#define SWEET_BUSY_SAID 5
++extern void bsd_getthreadname(void *uth, char *buffer);         /* 64 letters */
++bool sweet_busy_task(const char *name, int pid, task_t task, uint64_t ticks);
++
++bool
++sweet_busy_task(const char *name, int pid, task_t task, uint64_t ticks)
++{
++	static struct { uint64_t id, ran; int pid; bool seen; } kept[SWEET_BUSY_KEPT];
++	struct { thread_t thread; uint64_t ran; } most[SWEET_BUSY_SAID] = { 0 };
++	vm_map_t map = get_task_map(task);
++	uint32_t threads = 0;
++	uint64_t slide = 0;
++	thread_t thread;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	for (uint32_t i = 0; i < SWEET_BUSY_KEPT; i++) {
++		kept[i].seen = false;
++	}
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		struct recount_times_mach times = recount_thread_times(thread);
++		uint64_t ran = times.rtm_user + times.rtm_system, more = 0;
++		uint32_t at = SWEET_BUSY_KEPT, room = SWEET_BUSY_KEPT;
++
++		threads++;
++		for (uint32_t i = 0; i < SWEET_BUSY_KEPT && at == SWEET_BUSY_KEPT; i++) {
++			if (kept[i].id == thread->thread_id) {
++				at = i;
++			} else if (room == SWEET_BUSY_KEPT && kept[i].id == 0) {
++				room = i;
++			}
++		}
++		if (at != SWEET_BUSY_KEPT) {
++			more = ran > kept[at].ran ? ran - kept[at].ran : 0;
++		} else if (room != SWEET_BUSY_KEPT) {
++			at = room;
++			kept[at].id = thread->thread_id;
++			kept[at].pid = pid;
++		} else {
++			continue;
++		}
++		kept[at].ran = ran;
++		kept[at].seen = true;
++		for (uint32_t i = 0; i < SWEET_BUSY_SAID; i++) {
++			if (more > most[i].ran) {
++				for (uint32_t j = SWEET_BUSY_SAID - 1; j > i; j--) {
++					most[j] = most[j - 1];
++				}
++				most[i].thread = thread;
++				most[i].ran = more;
++				break;
++			}
++		}
++	}
++	for (uint32_t k = 0; k < SWEET_BUSY_SAID && ticks != 0 && most[k].ran * 100 / ticks >= 4; k++) {
++		arm_saved_state_t *ss = find_user_regs(most[k].thread);
++		char called[64] = { 0 }, line[320];
++		int n = 0;
++
++		line[0] = 0;
++		if (k == 0) {
++			printf("SMP [10C.73] %s[%d] %u threads, slide 0x%llx mh 0x%llx\n", name, pid, threads, slide,
++			    task->mach_header_vm_address);
++		}
++		bsd_getthreadname(get_bsdthread_info(most[k].thread), called);
++		called[sizeof(called) - 1] = 0;
++		if (ss != NULL && is_saved_state64(ss)) {
++			uint64_t fp = get_saved_state_fp(ss);
++
++			n = snprintf(line, sizeof(line), " pc 0x%llx lr 0x%llx bt", get_saved_state_pc(ss), get_saved_state_lr(ss));
++			for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++				uint64_t frame[2];
++
++				if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++					break;
++				}
++				n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++				if (frame[0] <= fp) {
++					break;
++				}
++				fp = frame[0];
++			}
++		}
++		printf("SMP [10C.73] %s %llu%% of a core, \"%s\":%s\n", name, most[k].ran * 100 / ticks, called, line);
++	}
++	task_unlock(task);
++	for (uint32_t i = 0; i < SWEET_BUSY_KEPT; i++) {
++		if (kept[i].pid == pid && !kept[i].seen) {
++			kept[i].id = 0;
++			kept[i].pid = 0;
++		}
++	}
++	return ticks != 0 && most[0].ran * 100 / ticks >= 4;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ kern_return_t
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 index 67c5f79..716c09d 100644
 --- a/osfmk/kern/task.c

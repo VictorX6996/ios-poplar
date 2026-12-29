@@ -1382,3 +1382,159 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers
  void
  fd5_draw_init(struct pipe_context *pctx) disable_thread_safety_analysis
  {
+diff --git a/src/gallium/drivers/freedreno/freedreno_state.c b/src/gallium/drivers/freedreno/freedreno_state.c
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -59,6 +59,8 @@ fd_set_stencil_ref(struct pipe_context *pctx,
+                    const struct pipe_stencil_ref stencil_ref) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (!memcmp(&ctx->stencil_ref, &stencil_ref, sizeof(stencil_ref)))
++      return;
+    ctx->stencil_ref = stencil_ref;
+    fd_context_dirty(ctx, FD_DIRTY_STENCIL_REF);
+ }
+@@ -395,6 +397,9 @@ fd_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
+ {
+    struct fd_context *ctx = fd_context(pctx);
+ 
++   if (!memcmp(&ctx->viewport[start_slot], viewports, num_viewports * sizeof(*viewports)))
++      return;
++
+    for (unsigned i = 0; i < num_viewports; i++) {
+       unsigned idx = start_slot + i;
+       struct pipe_scissor_state *scissor = &ctx->viewport_scissor[idx];
+@@ -499,6 +504,11 @@ static void
+ fd_blend_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   /* (poplar, 10C.73) What is bound already is not sent to the GPU again: the Metal side binds all of a draw's state for
++    * each draw. Here and not there, as the blitter binds its own in between. A state that is deleted is unbound first:
++    * the next one can have its address. */
++   if (ctx->blend == hwcso)
++      return;
+    struct pipe_blend_state *cso = hwcso;
+    bool old_is_dual = ctx->blend ? ctx->blend->rt[0].blend_enable &&
+                                       util_blend_state_is_dual(ctx->blend, 0)
+@@ -521,6 +531,8 @@ fd_blend_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ static void
+ fd_blend_state_delete(struct pipe_context *pctx, void *hwcso) in_dt
+ {
++   if (fd_context(pctx)->blend == hwcso)
++      fd_blend_state_bind(pctx, NULL);
+    FREE(hwcso);
+ }
+ 
+@@ -528,6 +540,8 @@ static void
+ fd_rasterizer_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (ctx->rasterizer == hwcso)
++      return;
+    struct pipe_scissor_state *old_scissor = fd_context_get_scissor(ctx);
+    bool discard = get_safe(ctx->rasterizer, rasterizer_discard);
+    unsigned clip_plane_enable = get_safe(ctx->rasterizer, clip_plane_enable);
+@@ -559,6 +573,8 @@ fd_rasterizer_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ static void
+ fd_rasterizer_state_delete(struct pipe_context *pctx, void *hwcso) in_dt
+ {
++   if (fd_context(pctx)->rasterizer == hwcso)
++      fd_rasterizer_state_bind(pctx, NULL);
+    FREE(hwcso);
+ }
+ 
+@@ -566,6 +582,8 @@ static void
+ fd_zsa_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (ctx->zsa == hwcso)
++      return;
+    ctx->zsa = hwcso;
+    fd_context_dirty(ctx, FD_DIRTY_ZSA);
+    update_draw_cost(ctx);
+@@ -574,6 +592,8 @@ fd_zsa_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ static void
+ fd_zsa_state_delete(struct pipe_context *pctx, void *hwcso) in_dt
+ {
++   if (fd_context(pctx)->zsa == hwcso)
++      fd_zsa_state_bind(pctx, NULL);
+    FREE(hwcso);
+ }
+ 
+@@ -597,6 +617,8 @@ fd_vertex_state_create(struct pipe_context *pctx, unsigned num_elements,
+ static void
+ fd_vertex_state_delete(struct pipe_context *pctx, void *hwcso) in_dt
+ {
++   if (fd_context(pctx)->vtx.vtx == hwcso)
++      fd_context(pctx)->vtx.vtx = NULL;
+    FREE(hwcso);
+ }
+ 
+@@ -604,6 +626,8 @@ static void
+ fd_vertex_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (ctx->vtx.vtx == hwcso)
++      return;
+    ctx->vtx.vtx = hwcso;
+    fd_context_dirty(ctx, FD_DIRTY_VTXSTATE);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_program.c b/src/gallium/drivers/freedreno/freedreno_program.c
+--- a/src/gallium/drivers/freedreno/freedreno_program.c
++++ b/src/gallium/drivers/freedreno/freedreno_program.c
+@@ -71,6 +71,8 @@ static void
+ fd_vs_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (ctx->prog.vs == hwcso) /* (poplar) bound already: fd_blend_state_bind() */
++      return;
+    ctx->prog.vs = hwcso;
+    fd_context_dirty_shader(ctx, MESA_SHADER_VERTEX, FD_DIRTY_SHADER_PROG);
+    update_bound_stage(ctx, MESA_SHADER_VERTEX, !!hwcso);
+@@ -107,6 +109,8 @@ static void
+ fd_fs_state_bind(struct pipe_context *pctx, void *hwcso) in_dt
+ {
+    struct fd_context *ctx = fd_context(pctx);
++   if (ctx->prog.fs == hwcso) /* (poplar) bound already: fd_blend_state_bind() */
++      return;
+    ctx->prog.fs = hwcso;
+    fd_context_dirty_shader(ctx, MESA_SHADER_FRAGMENT, FD_DIRTY_SHADER_PROG);
+    update_bound_stage(ctx, MESA_SHADER_FRAGMENT, !!hwcso);
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.h b/src/gallium/drivers/freedreno/a5xx/fd5_context.h
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.h
+@@ -37,7 +37,9 @@ struct fd5_context {
+    struct ir3_shader_key last_key;
+ 
+    /* cached state about current emitted shader program (3d): */
+-   unsigned max_loc;
++   /* (poplar) one for the drawing and one for the binning, whose program has fewer outputs and is emitted last: a draw
++    * that keeps the program would get the binning's size otherwise */
++   unsigned max_loc[2];
+ };
+ 
+ static inline struct fd5_context *
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -667,7 +667,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    if (emit->info && ctx->rasterizer) {
+       struct fd5_rasterizer_stateobj *rasterizer =
+          fd5_rasterizer_stateobj(ctx->rasterizer);
+-      unsigned max_loc = fd5_context(ctx)->max_loc;
++      unsigned max_loc = fd5_context(ctx)->max_loc[emit->binning_pass];
+ 
+       OUT_PKT4(ring, REG_A5XX_PC_PRIMITIVE_CNTL, 1);
+       OUT_RING(ring,
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_program.c b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+@@ -516,7 +516,7 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
+                      COND(s[FS].v->total_in > 0, A5XX_VPC_CNTL_0_VARYING) |
+                      0x10000); // XXX
+ 
+-   fd5_context(ctx)->max_loc = l.max_loc;
++   fd5_context(ctx)->max_loc[emit->binning_pass] = l.max_loc;
+ 
+    if (emit->binning_pass) {
+       OUT_PKT4(ring, REG_A5XX_SP_FS_OBJ_START, 2);

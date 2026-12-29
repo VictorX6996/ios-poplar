@@ -2296,6 +2296,29 @@ rw_metal_wanted_here(void)
 	    !strcmp(me, "com.apple.MapKit.SnapshotService") || !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
 }
 
+/* Stage 10C.73: Facebook and TikTok seem to decode their videos themselves. What iOS answers them about the chip. (Asked
+ * from elsewhere, once they have started: VideoToolbox is theirs, not loaded for this.) */
+static void
+rw_video_asked(void)
+{
+	static int once;
+	const char *me = getprogname();
+
+	if (me == NULL || (strcmp(me, "Facebook") && strcmp(me, "TikTok")) || __atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		unsigned char (*asks)(uint32_t) = (unsigned char (*)(uint32_t))dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+
+		if (asks == NULL) {
+			rw_print("Stage 10C.73 video in %s: VideoToolbox is not loaded\n", getprogname());
+			return;
+		}
+		rw_print("Stage 10C.73 video in %s, by the chip: H.264 %s, HEVC %s, VP9 %s, AV1 %s\n", getprogname(),
+		    asks('avc1') ? "yes" : "NO", asks('hvc1') ? "yes" : "NO", asks('vp09') ? "yes" : "NO", asks('av01') ? "yes" : "NO");
+	});
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	ensure_spi([self class]);
@@ -2303,6 +2326,7 @@ rw_metal_wanted_here(void)
 	if (!rw_metal_wanted_here()) {
 		RW_ONCE("outside Poplar allowlist: no Metal device here\n");
 		rw_ci_guard();
+		rw_video_asked();
 		/* not released: -[_MTLDevice dealloc] of a device its -init never ran on
 		 * dispatch_release()s a NULL queue */
 		return nil;

@@ -71,6 +71,7 @@
 #endif
 #include "util/format/u_format.h"
 #include "util/half_float.h"
+#include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_sampler.h"
@@ -107,6 +108,9 @@ struct rwa_device {
     * framebuffer fetch (rwa_render_draw), which bind_stage binds at fbfetch_unit; NULL
     * outside it */
    struct pipe_sampler_view *fetch[8];
+
+   /* Stage 10C.73: the last draw's framebuffer is still set, for the next one (picture_release) */
+   bool picture_set;
 
    /* for a multisampled attachment, the one-sample copy such draws read, kept from draw to
     * draw of a pass (fetch_resolved) */
@@ -1881,6 +1885,20 @@ fail:
    return NULL;
 }
 
+/*
+ * Stage 10C.73: the framebuffer stays set from draw to draw. It was taken away after each and set again for the next, and
+ * freedreno sends its whole state again after either, twice. Whatever else than a draw uses the context lets go of it
+ * first, so that no attachment is held longer than to the end of the work.
+ */
+static void
+picture_release(struct rwa_device *device)
+{
+   if (device->picture_set) {
+      device->picture_set = false;
+      device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+   }
+}
+
 static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on the context) */
 
 /* freedreno_draw.c, Stage 10C.69: a picture read by the shaders that draw into it */
@@ -1927,6 +1945,7 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   picture_release(device);
    fetch_resolved_drop(device, 0xff);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
@@ -3042,6 +3061,7 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                   const unsigned origin[3], const unsigned size[3], const void *bytes,
                   size_t stride, char *why, size_t why_size)
 {
+   picture_release(texture->device);
    struct pipe_box box;
    size_t row;
 
@@ -3114,6 +3134,7 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                  const unsigned origin[3], const unsigned size[3], void *bytes,
                  size_t stride, char *why, size_t why_size)
 {
+   picture_release(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    struct pipe_box box;
    size_t row;
@@ -3197,6 +3218,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                const unsigned origin[3], const unsigned size[3], float *depth,
                uint8_t *stencil, char *why, size_t why_size)
 {
+   picture_release(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    enum pipe_format format = texture->res->format;
    struct pipe_box box;
@@ -5639,6 +5661,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       return -1;
    }
    struct pipe_context *pipe = any->device->pipe;
+   picture_release(any->device);
    fetch_resolved_drop(any->device, 0xff);
    /* the smallest attachment's size, as rwa_render_draw's pass is */
    unsigned w = ~0u, h = ~0u;
@@ -5714,6 +5737,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
                  struct rwa_texture *dst, unsigned dst_slice, unsigned dst_level,
                  const unsigned dst_origin[3], char *why, size_t why_size)
 {
+   picture_release(src->device);
    struct pipe_context *pipe = src->device->pipe;
    enum pipe_format sf = src->res->format, df = dst->res->format;
    struct pipe_box box;
@@ -5789,6 +5813,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
 int
 rwa_texture_shrink(struct rwa_texture *src, struct rwa_texture *dst, char *why, size_t why_size)
 {
+   picture_release(src->device);
    struct pipe_blit_info blit = { 0 };
 
    if (src->res->nr_samples > 1 || dst->res->nr_samples > 1) {
@@ -5813,6 +5838,7 @@ int
 rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
                 size_t dst_offset, size_t size, char *why, size_t why_size)
 {
+   picture_release(src->device);
    if (src_offset + size > src->size || dst_offset + size > dst->size) {
       say(why, why_size, "a copy of %zu bytes from offset %zu of %zu to offset %zu of %zu", size,
           src_offset, src->size, dst_offset, dst->size);
@@ -5830,6 +5856,7 @@ int
 rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t value, char *why,
                 size_t why_size)
 {
+   picture_release(dst->device);
    if (offset + size > dst->size) {
       say(why, why_size, "a fill of %zu bytes at offset %zu of %zu", size, offset, dst->size);
       return -1;
@@ -5849,6 +5876,7 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
                         unsigned level, const unsigned origin[3], const unsigned size[3],
                         int to_texture, char *why, size_t why_size)
 {
+   picture_release(buffer->device);
    struct pipe_context *pipe = buffer->device->pipe;
    struct pipe_box box;
    unsigned depth = MAX2(size[2], 1u);
@@ -5891,6 +5919,7 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
 int
 rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
 {
+   picture_release(texture->device);
    struct pipe_resource *res = texture->res;
 
    if (res->last_level == 0)
@@ -5945,6 +5974,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
                      const unsigned groups[3], const unsigned group_size[3],
                      char *why, size_t why_size)
 {
+   picture_release(compute->device);
    struct rwa_device *device = compute->device;
    struct pipe_context *pipe = device->pipe;
    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
@@ -6134,12 +6164,14 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
+   picture_release(device);
    return finish_or_say_why(device, false, "work", why, why_size);
 }
 
 void *
 rwa_submit(struct rwa_device *device)
 {
+   picture_release(device);
    struct pipe_fence_handle *fence = NULL;
 
    fetch_resolved_drop(device, 0xff);
@@ -6945,6 +6977,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
     * leaves the context pointing at freed memory until something else is bound over it
     * -- the same trap delete_compute_state is about.
     */
+   picture_release(state->device);
    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
    free(state);
@@ -9419,6 +9452,7 @@ rwa_render_destroy(struct rwa_render *render)
       return;
    struct pipe_context *pipe = render->device->pipe;
 
+   picture_release(render->device);
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
     * rwa_sampler_destroy give: a Gallium context holds a pointer to the state bound in
     * it, and softpipe's delete is a plain FREE, so a state deleted while bound leaves
@@ -10033,6 +10067,7 @@ rwa_texture_discard(struct rwa_texture *texture)
    /* (an IOSurface is seen through other textures of it) */
    if (!res || texture->surface || !pipe->invalidate_resource || res->last_level || res->array_size > 1 || res->depth0 > 1)
       return 0;
+   picture_release(texture->device);
    fetch_kept_drop(texture->device, res);
    pipe->invalidate_resource(pipe, res);
    return 1;
@@ -10434,15 +10469,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    const unsigned bound = draw->color_bound ? MIN2(draw->color_bound, draw->color_count)
                                             : draw->color_count;
-   /* pipe_framebuffer_state.samples is filled in although nothing here reads it: both
-    * drivers take the pass's sample count off the attachments instead
-    * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
-    * field left at zero that happens to mean "one sample" is a thing to be found out by
-    * the next driver rather than by this comment.
-    */
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
-                                        .nr_cbufs = bound,
-                                        .samples = samples };
+                                        .nr_cbufs = bound };
    for (unsigned i = 0; i < bound; i++) {
       fb.cbufs[i].texture = draw->color[i]->res;
       fb.cbufs[i].format = TEXFMT(draw->color[i]);
@@ -10453,7 +10481,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf.texture = draw->depth->res;
       fb.zsbuf.format = draw->depth->res->format;
    }
+   fb.samples = util_framebuffer_get_num_samples(&fb);   /* (as freedreno keeps it, to know the same one again) */
    pipe->set_framebuffer_state(pipe, &fb);
+   device->picture_set = true;
    time = draw_time(1, time);
 
    /* The viewport, and now its z as well. Gallium's window depth is
@@ -10793,12 +10823,8 @@ unbind:
       pipe_sampler_view_reference(&fetch_views[i], NULL);
    if (!render->generated_vertex)
       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
-   /* The framebuffer is released before the surfaces are destroyed, and both before the
-    * caller's next call, which may be rwa_texture_destroy on one of these attachments:
-    * a context still holding a surface of a freed resource is the same trap as a bound
-    * sampler state (rwa_sampler_destroy).
-    */
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   /* The framebuffer stays for the next draw (picture_release). The context holds a reference to each of its
+    * attachments, so one that is destroyed in between is not freed under it. */
    draw_time(5, time);
    return rc;
 }

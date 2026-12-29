@@ -1507,6 +1507,8 @@ struct rwa_draw {
 	 * it. Only where rwa_in_place_test said it works. 2 (10C.70): a draw of such a pass that reads nothing of it, in
 	 * a run of them that is drawn with tiles; the pass is stored and loaded where the two meet. */
 	unsigned in_place;
+	/* Stage 10C.75: with in_place 1: nothing was drawn where this draw reads since the last one that waited. */
+	unsigned reads_settled;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

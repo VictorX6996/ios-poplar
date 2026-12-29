@@ -1905,7 +1905,7 @@ static struct rwa_fetch_counts fetch_counts;   /* (under the driver's lock on th
 extern unsigned fd_in_place_barrier;
 bool fd_in_place_begin(struct pipe_context *pctx);
 void fd_in_place_end(struct pipe_context *pctx);
-void fd_in_place_draw(struct pipe_context *pctx, bool next);
+void fd_in_place_draw(struct pipe_context *pctx, unsigned next);
 
 void
 rwa_fetch_counts(struct rwa_fetch_counts *out)
@@ -9962,9 +9962,9 @@ rwa_in_place_test(struct rwa_device *device, char *out, size_t out_size)
                   const struct pipe_draw_start_count_bias count = { .count = 4 };
                   pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
                      .minx = part * SIZE / 2, .maxx = parts == 1 ? SIZE : (part + 1) * SIZE / 2, .maxy = SIZE });
-                  fd_in_place_draw(pipe, true);
+                  fd_in_place_draw(pipe, 1);
                   pipe->draw_vbo(pipe, &info, 0, NULL, &count, 1);
-                  fd_in_place_draw(pipe, false);
+                  fd_in_place_draw(pipe, 0);
                }
                if (mixed && (n == 9 || n == 19)) {
                   const struct pipe_draw_info info = {
@@ -10790,10 +10790,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
       if (in_place && render->fbfetch)
-         fd_in_place_draw(pipe, true);
+         fd_in_place_draw(pipe, draw->reads_settled ? 2 : 1);
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
       if (in_place)
-         fd_in_place_draw(pipe, false);
+         fd_in_place_draw(pipe, 0);
       /* softpipe keeps what a draw wrote in its render tile cache, and what a sampler read in its
        * texture tile cache, until a flush: a pass that samples a texture an earlier pass drew,
        * with no flush between, reads the texture as it was. Flushed after each draw, as the

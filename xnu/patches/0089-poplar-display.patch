@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..d5db065 100644
+index a62416c..325a114 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -3174,10 +3174,10 @@ index a62416c..d5db065 100644
 +		n = OSDynamicCast(OSNumber, d->getObject("BrightnessMilliNits"));
 +		fromMilliNits = (n != NULL);
 +	}
-+	/* Stage 10C.74: 0 nits beside a DisplayBrightness is no wish for a dark screen: iOS puts the light out by "brightness"
-+	 * 0. It came with an HDR video, and the light stayed out until the phone was locked and unlocked. */
-+	if (n != NULL && n == d->getObject("brightness-nits") && n->unsigned32BitValue() == 0u && d->getObject("DisplayBrightness") != NULL &&
-+	    fFB != NULL && fFB->keepsLight()) {
++	/* Stage 10C.74: "brightness-nits" 0 is no wish for a dark screen: iOS puts the light out by "brightness" 0. It came
++	 * with an HDR video, and the light stayed out until the phone was locked and unlocked. 10C.75: and as a finger takes
++	 * the slider; the DisplayBrightness it belongs to comes in a call of its own. */
++	if (n != NULL && n == d->getObject("brightness-nits") && n->unsigned32BitValue() == 0u && fFB != NULL && fFB->keepsLight()) {
 +		return kIOReturnSuccess;
 +	}
 +	if (n != NULL && fFB != NULL) {

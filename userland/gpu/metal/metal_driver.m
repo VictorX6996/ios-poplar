@@ -454,6 +454,7 @@ struct rwa_draw {
 	unsigned color_bound;
 	/* drawn without tiles, its shaders reading the attachments themselves (air_metal.h) */
 	unsigned in_place;
+	unsigned reads_settled;         /* 10C.75: with in_place 1: nothing drawn where it reads since the last that waited */
 };
 
 /*
@@ -1680,6 +1681,7 @@ rw_bisect_within(void)
 	unsigned colorBound, unkeptMask;
 	/* rw_plan_passes: its pass reads itself. 1: drawn without tiles, 2: in a run of layers with tiles */
 	unsigned inPlace;
+	BOOL settled;                   /* rw_regroup: it reads nothing that was drawn since the last draw that waited */
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -6320,9 +6322,159 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 	}
 }
 
+/*
+ * Stage 10C.75: in memory every draw that reads the picture waits until all before it is there. While an app opens that is
+ * about 20 times a picture, for small draws all over the screen that have nothing to do with each other. So they are put
+ * into groups: a draw goes behind whatever it lies over, one group further if it reads that, and each group waits once.
+ * Two draws that touch keep their order. What cannot be read for certain counts as touching everything.
+ */
+#define RW_GROUP_MOST   128
+
+/* metal_regroup=0: each draw waits, as before */
+static BOOL
+rw_regroup_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		wanted = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_regroup=0") != NULL);
+	}
+	return wanted != 0;
+}
+
+struct rw_box { float x0, y0, x1, y1; BOOL known; };
+
+/* Its corners are 16 bytes each in buffer 1. Only where they read as flat ones (x, y, z, 1), in pixels. */
+static struct rw_box
+rw_draw_box(HakiosMetalWork *work)
+{
+	struct rw_box box = { INFINITY, INFINITY, -INFINITY, -INFINITY, NO }, unknown = { 0, 0, 0, 0, NO };
+	id buffer = work->vertexBufferCount > 1 ? work->vertexBuffers[1] : nil;
+	const uint8_t *bytes = buffer != nil && [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
+	const size_t length = bytes != NULL ? [buffer length] : 0, offset = work->vertexBufferOffsets[1];
+	const uint8_t *indices = work->indexBuffer != nil && [work->indexBuffer respondsToSelector:@selector(contents)] ?
+	    [work->indexBuffer contents] : NULL;
+	const size_t indexLength = indices != NULL ? [work->indexBuffer length] : 0, indexSize = work->indexType ? 4 : 2;
+
+	if (bytes == NULL || (work->primitive != 3 && work->primitive != 4) || work->vertexCount == 0 || work->vertexCount > 96 ||
+	    work->instanceCount > 1 || work->indirectBuffer != nil || work->depth != nil) {
+		return unknown;
+	}
+	for (unsigned i = 0; i < work->textureCount; i++) {
+		for (unsigned c = 0; c < work->colorCount; c++) {
+			if (work->textures[i] != nil && work->textures[i] == work->color[c]) {
+				return unknown;
+			}
+		}
+	}
+	for (unsigned i = 0; i < work->vertexCount; i++) {
+		uint64_t v = (uint64_t)work->vertexStart + i;
+		float at[4];
+
+		if (work->indexBuffer != nil) {
+			size_t from = work->indexBufferOffset + i * indexSize;
+			uint32_t wide = 0;
+			uint16_t narrow = 0;
+
+			if (indices == NULL || from + indexSize > indexLength) {
+				return unknown;
+			}
+			memcpy(indexSize == 4 ? (void *)&wide : (void *)&narrow, indices + from, indexSize);
+			v = (uint64_t)((int64_t)(indexSize == 4 ? wide : narrow) + work->baseVertex);
+		}
+		if (v > length || offset + 16 * v + 16 > length) {
+			return unknown;
+		}
+		memcpy(at, bytes + offset + 16 * v, sizeof(at));
+		if (at[3] != 1 || !isfinite(at[0]) || !isfinite(at[1])) {
+			return unknown;
+		}
+		box.x0 = MIN(box.x0, at[0]);
+		box.y0 = MIN(box.y0, at[1]);
+		box.x1 = MAX(box.x1, at[0]);
+		box.y1 = MAX(box.y1, at[1]);
+	}
+	/* (two pixels to be sure) */
+	box.x0 -= 2;
+	box.y0 -= 2;
+	box.x1 += 2;
+	box.y1 += 2;
+	box.known = YES;
+	return box;
+}
+
+/* Whether two draws may touch the same pixel. Their corners are comparable if both are placed by the same numbers. */
+static BOOL
+rw_boxes_touch(HakiosMetalWork *a, const struct rw_box *p, HakiosMetalWork *b, const struct rw_box *q)
+{
+	if (!p->known || !q->known || a->vertexBuffers[0] != b->vertexBuffers[0] ||
+	    a->vertexBufferOffsets[0] != b->vertexBufferOffsets[0] || a->hasViewport != b->hasViewport ||
+	    (a->hasViewport && memcmp(a->viewport, b->viewport, sizeof(a->viewport)) != 0)) {
+		return YES;
+	}
+	return p->x0 < q->x1 && q->x0 < p->x1 && p->y0 < q->y1 && q->y0 < p->y1;
+}
+
+/* works[from..to): draws of one pass, all in memory, none with the pass's clears */
+static void
+rw_regroup(NSMutableArray *works, NSUInteger from, NSUInteger to)
+{
+	static struct rw_box box[RW_GROUP_MOST];        /* (commits are made one at a time) */
+	static uint8_t group[RW_GROUP_MOST];
+	static unsigned long before, after, unknown, all;
+	const unsigned n = (unsigned)(to - from);
+	unsigned last = 0, reading = 0, waits = 0;
+
+	if (n < 3 || n > RW_GROUP_MOST) {
+		return;
+	}
+	NSArray *old = [works subarrayWithRange:NSMakeRange(from, n)];
+
+	for (unsigned i = 0; i < n; i++) {
+		HakiosMetalWork *w = old[i];
+		const unsigned reads = mesa.render_touches([w->render render]) >> 8 != 0;
+
+		box[i] = rw_draw_box(w);
+		unknown += !box[i].known;
+		reading += reads;
+		group[i] = (uint8_t)reads;      /* (what was drawn before these is waited for once) */
+		for (unsigned j = 0; j < i; j++) {
+			if (group[j] + reads > group[i] && rw_boxes_touch(old[j], &box[j], w, &box[i])) {
+				group[i] = (uint8_t)(group[j] + reads);
+			}
+		}
+		last = MAX(last, group[i]);
+	}
+	for (unsigned g = 0, at = 0; g <= last; g++) {
+		BOOL waited = NO;
+
+		for (unsigned i = 0; i < n; i++) {
+			HakiosMetalWork *w = old[i];
+
+			if (group[i] != g) {
+				continue;
+			}
+			if (mesa.render_touches([w->render render]) >> 8 != 0) {
+				w->settled = waited;
+				waits += !waited;
+				waited = YES;
+			}
+			[works replaceObjectAtIndex:from + at++ withObject:w];
+		}
+	}
+	all += n;
+	before += reading;
+	after += waits;
+	RW_AGAIN("Stage 10C.75 %u draws in memory, %u read the picture, %u wait for it; so far %lu waits instead of %lu, "
+	    "%lu of %lu draws not readable\n", n, reading, waits, after, before, unknown, all);
+}
+
 /* `inPlace`: rw_reads_in_place()'s */
 static void
-rw_plan_passes(NSArray *works, unsigned inPlace)
+rw_plan_passes(NSMutableArray *works, unsigned inPlace)
 {
 	NSUInteger n = [works count];
 
@@ -6356,6 +6508,17 @@ rw_plan_passes(NSArray *works, unsigned inPlace)
 				bare = ((HakiosMetalWork *)works[i - 1])->blitTo == first->color[0];
 			}
 			rw_plan_runs(works, from, to, bare);
+			if (rw_regroup_wanted()) {
+				/* (the first draw brings the pass's clears) */
+				for (NSUInteger part = from + 1, end; part < to; part = end) {
+					for (end = part + 1; end < to && ((HakiosMetalWork *)works[end])->inPlace ==
+					    ((HakiosMetalWork *)works[part])->inPlace; end++) {
+					}
+					if (((HakiosMetalWork *)works[part])->inPlace == 1) {
+						rw_regroup(works, part, end);
+					}
+				}
+			}
 		}
 		for (NSUInteger part = from, end; part < to; part = end) {
 			unsigned needs = 0;
@@ -7087,6 +7250,7 @@ rw_bisect_skipped_group(void)
 		.color_layer = work->colorSlice,
 		.color_bound = work->colorBound,
 		.in_place = work->inPlace,
+		.reads_settled = work->settled,
 		.clear_colors = work->clearColor,
 		.clear_mask = work->clearMask,
 		/* The depth attachment, its two load actions, the state that was bound and

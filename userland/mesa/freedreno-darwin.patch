@@ -686,3 +686,18 @@
     fd5_cache_flush(batch, ring);
     fd5_set_render_mode(batch->ctx, ring, BYPASS);
  }
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -628,8 +628,11 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, A5XX_GRAS_CL_VPORT_ZSCALE_0(vp->scale[2]));
+    }
+ 
+-   if (dirty & FD_DIRTY_PROG)
++   /* (poplar) not under a draw that is still using the last one */
++   if (dirty & FD_DIRTY_PROG) {
++      fd_wfi(ctx->batch, ring);
+       fd5_program_emit(ctx, ring, emit);
++   }
+ 
+    if (dirty & FD_DIRTY_RASTERIZER) {
+       struct fd5_rasterizer_stateobj *rasterizer =

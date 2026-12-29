@@ -1534,7 +1534,23 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.h b/src/gallium/driv
 diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
-@@ -667,7 +667,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -614,11 +614,13 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+          MAX2(ctx->batch->max_scissor.maxy, scissor->maxy);
+    }
+ 
++   /* (poplar, 10C.76) The program that is sent next is not to change under a draw that is still using the last one. The
++    * viewport's wait did for that while it was sent for every draw (until 10C.73). The constants wait anyway, later. */
++   fd_wfi(ctx->batch, ring);
++
+    if (dirty & FD_DIRTY_VIEWPORT) {
+       struct pipe_viewport_state *vp = & ctx->viewport[0];
+ 
+-      fd_wfi(ctx->batch, ring);
+-
+       OUT_PKT4(ring, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+       OUT_RING(ring, A5XX_GRAS_CL_VPORT_XOFFSET_0(vp->translate[0]));
+       OUT_RING(ring, A5XX_GRAS_CL_VPORT_XSCALE_0(vp->scale[0]));
+@@ -667,7 +669,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
     if (emit->info && ctx->rasterizer) {
        struct fd5_rasterizer_stateobj *rasterizer =
           fd5_rasterizer_stateobj(ctx->rasterizer);

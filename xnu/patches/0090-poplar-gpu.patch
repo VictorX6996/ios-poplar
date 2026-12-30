@@ -3036,10 +3036,10 @@ index 0000000..0239e42
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..9fe3b49
+index 0000000..a4677e3
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1576 @@
+@@ -0,0 +1,1591 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -3217,7 +3217,9 @@ index 0000000..9fe3b49
 +#define GPU_RECOVERIES                  16u
 +#define GPU_PUSH_AGAIN_MS               4u
 +#define GPU_LOOK_AGAIN_MS               16u     /* a surface that is read, for writes nobody told of */
-+#define GPU_LEFT                        64u
++#define GPU_LEFT                        256u
++#define GPU_QUEUE_MAX                   64u
++#define GPU_QUEUE_PATIENCE_MS           25u
 +#define GPU_KEPT                        256u
 +#define GPU_KEPT_BYTES                  (64ull << 20)
 +#define GPU_KEPT_SECONDS                15ull
@@ -3274,46 +3276,9 @@ index 0000000..9fe3b49
 +	uint32_t submissions, commands, buffers, surfaces, waits, over;
 +	uint32_t made, given_again;
 +	uint32_t idle;          /* submissions that found the GPU with nothing to do */
++	uint64_t queueing;      /* in roomInQueue(), until there was room */
++	uint32_t queued, expired;
 +} gGPUStat;
-+
-+static TUNABLE(uint32_t, gQueueLimit, "gpu_queue_limit", 8);
-+
-+/* Called before resolving any handles. Drop the lock between samples so
-+ * other clients can retire work. Never discard an IB on budget expiry. */
-+static void
-+gpuPressure(void)
-+{
-+	static uint32_t waits, expired;
-+	uint32_t limit = gQueueLimit, first = 0, depth = 0, polls = 0;
-+	if (!limit || gGPUReported || !poplar_gpu_ready()) return;
-+	uint64_t begin = mach_absolute_time(), budget = 0;
-+	nanoseconds_to_absolutetime(25000000ULL, &budget);
-+	for (;;) {
-+		uint32_t last = poplar_gpu_last(), done = 0;
-+		if (!last || poplar_gpu_done(last, &done) || (int32_t)(last - done) <= 0) {
-+			depth = 0;
-+			break;
-+		}
-+		depth = last - done - (last < done ? 1u : 0u);
-+		if (depth < limit) break;
-+		if (!polls) first = depth;
-+		if (gGPUReported || mach_absolute_time() - begin >= budget) {
-+			expired++;
-+			break;
-+		}
-+		polls++;
-+		IOLockUnlock(gGPULock);
-+		delay_for_interval(200, NSEC_PER_USEC);
-+		IOLockLock(gGPULock);
-+	}
-+	if (!first) return;
-+	if (++waits <= 16 || waits % 120 == 0 || (depth >= limit && expired <= 12)) {
-+		uint64_t ns = 0;
-+		absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
-+		IOLog("SWEET GPU: [d14g14] pressure depth=%u->%u limit=%u polls=%u us=%u waits=%u expired=%u\n",
-+		    first, depth, limit, polls, (unsigned)(ns / 1000), waits, expired);
-+	}
-+}
 +
 +static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);
 +static TUNABLE(uint32_t, gGPURecover, "gpu_recover", 1);
@@ -3643,6 +3608,9 @@ index 0000000..9fe3b49
 +	uint32_t fStrangers;
 +	struct gpu_left fLeft[GPU_LEFT];
 +	uint32_t fLeftCount;
++	uint32_t fQueue[GPU_QUEUE_MAX];         /* the fences of what it submitted last */
++	uint32_t fQueueAt;
++	bool fDisplay;                          /* backboardd's, which draws the screen */
 +	struct gpu_kept fKept[GPU_KEPT];
 +	uint64_t fKeptBytes;
 +
@@ -3650,6 +3618,7 @@ index 0000000..9fe3b49
 +	struct gpu_buffer *newBuffer(IOMemoryDescriptor *memory, uint64_t from, uint64_t size,
 +	    uint32_t flags, uint32_t *handle);
 +	void freeBuffer(struct gpu_buffer *b);
++	void roomInQueue(void);
 +	bool keep(IOMemoryDescriptor *memory, uint8_t *kernel, uint64_t address, uint64_t size,
 +	    uint32_t flags);
 +	void dropKept(struct gpu_kept *k);
@@ -3698,6 +3667,7 @@ index 0000000..9fe3b49
 +		static uint32_t opens;
 +		char name[32];
 +		proc_selfname(name, sizeof(name));
++		fDisplay = strcmp(name, "backboardd") == 0;
 +		if (opens++ < 32u) {
 +			IOLog("SWEET GPU: [d14g14] client %s (open %u)\n", name, opens);
 +		}
@@ -3783,6 +3753,45 @@ index 0000000..9fe3b49
 +			left->surface->release();
 +		}
 +		*left = fLeft[--fLeftCount];
++	}
++}
++
++static TUNABLE(uint32_t, gQueueLimit, "gpu_queue_limit", 8);
++static TUNABLE(uint32_t, gQueueDisplay, "gpu_queue_display", 48);
++
++/*
++ * No program may have more than so many submissions unfinished; 0 is no limit. Each has its own count since Stage
++ * 10C.79: before, all shared 8. A folder's picture takes backboardd 25 to 45, so it stood here until the GPU had drawn
++ * most of the picture, and the two took turns. An application still cannot put much before the next picture.
++ * Before any handle is looked up, as the lock is let go in between. Out of patience it submits all the same.
++ */
++void
++PoplarGPUUserClient::roomInQueue(void)
++{
++	const uint32_t limit = min(fDisplay ? gQueueDisplay : gQueueLimit, GPU_QUEUE_MAX);
++	const uint64_t began = mach_absolute_time();
++	uint64_t patience = 0;
++	bool waited = false;
++
++	nanoseconds_to_absolutetime(GPU_QUEUE_PATIENCE_MS * NSEC_PER_MSEC, &patience);
++	while (limit != 0u && !gGPUReported && poplar_gpu_ready()) {
++		const uint32_t oldest = fQueue[(fQueueAt - limit) % GPU_QUEUE_MAX];
++
++		if (oldest == 0u || poplar_gpu_done(oldest)) {
++			break;
++		}
++		waited = true;
++		if (mach_absolute_time() - began >= patience) {
++			gGPUStat.expired++;
++			break;
++		}
++		IOLockUnlock(gGPULock);
++		delay_for_interval(200, NSEC_PER_USEC);
++		IOLockLock(gGPULock);
++	}
++	if (waited) {
++		gGPUStat.queued++;
++		gGPUStat.queueing += mach_absolute_time() - began;
 +	}
 +}
 +
@@ -4204,7 +4213,7 @@ index 0000000..9fe3b49
 +	}
 +
 +	IOLockLock(gGPULock);
-+	gpuPressure();
++	roomInQueue();
 +	began = mach_absolute_time();
 +	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
 +	nanoseconds_to_absolutetime(GPU_LOOK_AGAIN_MS * NSEC_PER_MSEC, &look);
@@ -4335,6 +4344,7 @@ index 0000000..9fe3b49
 +	}
 +	request->fence = poplar_gpu_submit(addresses, words, what, count, proc_selfpid());
 +	if (request->fence != 0u) {
++		fQueue[fQueueAt++ % GPU_QUEUE_MAX] = request->fence;
 +		gLastCtxKey = ctxKey;
 +		SubmitTrace &entry = gSubmitTrace[request->fence % 64u];
 +		entry.context = ctxKey;
@@ -4378,12 +4388,13 @@ index 0000000..9fe3b49
 +	}
 +	absolutetime_to_nanoseconds(mach_absolute_time() - gGPUStat.since, &nanos);
 +	if (nanos >= 5ull * NSEC_PER_SEC) {
-+		uint64_t flushing = 0, waiting = 0, taking = 0, making = 0;
++		uint64_t flushing = 0, waiting = 0, taking = 0, making = 0, queueing = 0;
 +
 +		absolutetime_to_nanoseconds(gGPUStat.flushing, &flushing);
 +		absolutetime_to_nanoseconds(gGPUStat.waiting, &waiting);
 +		absolutetime_to_nanoseconds(gGPUStat.taking, &taking);
 +		absolutetime_to_nanoseconds(gGPUStat.making, &making);
++		absolutetime_to_nanoseconds(gGPUStat.queueing, &queueing);
 +		IOLog("SWEET GPU: [d14g14] %u submits/%llu ms cmds=%u bos=%u flush=%lluKB(%lluus) waits=%u(%lluus) over=%u surf=%u(%lluus) made=%u(%lluus) reused=%u live=%u(%lluMB) kept=%lluMB\n",
 +		    gGPUStat.submissions, nanos / NSEC_PER_MSEC, gGPUStat.commands, gGPUStat.buffers,
 +		    (gGPUStat.flushed >> 10) / gGPUStat.submissions,
@@ -4393,6 +4404,10 @@ index 0000000..9fe3b49
 +		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0ull,
 +		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0ull,
 +		    gGPUStat.given_again, fBufferCount, fBufferBytes >> 20, fKeptBytes >> 20);
++		if (gGPUStat.queued != 0u) {
++			IOLog("SWEET GPU: [10C.79] %u submissions waited %llu ms in all for room in their queue, %u in vain\n",
++			    gGPUStat.queued, queueing / NSEC_PER_MSEC, gGPUStat.expired);
++		}
 +		static uint64_t busyBefore, allBefore;
 +		uint64_t busy = 0, all = 0;
 +

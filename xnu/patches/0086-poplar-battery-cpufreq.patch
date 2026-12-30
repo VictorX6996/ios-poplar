@@ -2,10 +2,10 @@ SPMI and the PM8998/PMI8998, battery and charging, processor clocks (OSM) and th
 
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 new file mode 100644
-index 0000000..4896ca1
+index 0000000..d3a4e87
 --- /dev/null
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -0,0 +1,1118 @@
+@@ -0,0 +1,1119 @@
 +/*
 + * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.3 Android-matched
 + * Gold cluster (perfcl, 0x100..0x103) DVFS (300..2362 MHz TURBO_L1, 644..988 mV),
@@ -134,6 +134,7 @@ index 0000000..4896ca1
 +/*
 + * Stage 10C.78: a folder's animation outlasts the touch, and the phone is warmer than that when in use. So the same clock
 + * is kept for so long after a picture that was late and dear for the processor (SweetFramebuffer.cpp), below TURBO_HOT.
++ * Stage 10C.79: without asking for `framed', which only sweetfb_boost=1 sets, so that this never held in 10C.78.
 + */
 +#define CPUFREQ_LATE_MS         1000u
 +#define CPUFREQ_NOM_JUMP_MHZ    1728u
@@ -862,7 +863,7 @@ index 0000000..4896ca1
 +		bool moving = framed && hint != 0ULL && now >= hint && (now - hint) < moving_span &&
 +		    !rest && turbo_blind == 0u && poplar_cpu_temp_deci_c < CPUFREQ_TURBO_COOL;
 +		uint64_t lhint = os_atomic_load(&cpufreq_late_at, relaxed);
-+		bool late = framed && lhint != 0ULL && now >= lhint && (now - lhint) < late_span &&
++		bool late = lhint != 0ULL && now >= lhint && (now - lhint) < late_span &&
 +		    !rest && turbo_blind == 0u && poplar_cpu_temp_deci_c < CPUFREQ_TURBO_HOT;
 +
 +		if (max_busy >= CPUFREQ_SAT_TURBO_PCT) {

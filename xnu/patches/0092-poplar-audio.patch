@@ -2,10 +2,10 @@ Sound: the audio DSP, SLIMbus, the codec and the two speaker amplifiers. Video: 
 
 diff --git a/bsd/dev/sweet_poplar_adsp.c b/bsd/dev/sweet_poplar_adsp.c
 new file mode 100644
-index 0000000..577fbb7
+index 0000000..ec9ca02
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_adsp.c
-@@ -0,0 +1,4034 @@
+@@ -0,0 +1,4067 @@
 +/*
 + * The audio DSP (LPASS, "adsp"), started and spoken to: steps 1 to 5 of the speaker. Only 4 and 5 make a sound.
 + *
@@ -2331,6 +2331,7 @@ index 0000000..577fbb7
 +	bool refused;                           /* the codec took no samples: from its reset on once more */
 +	uint32_t refusals;                      /* so many times; after PORT_REFUSALS it goes on without them */
 +	uint32_t starts, unclean;
++	uint32_t told_way;                      /* parts of music_way() said since the amplifiers went on */
 +	uint64_t looked, told;
 +} music;
 +
@@ -3757,6 +3758,34 @@ index 0000000..577fbb7
 +	return music.unclean < 3;
 +}
 +
++/*
++ * Stage 10C.79: once in a while a start plays to the end and nothing is heard (10C.30, 10C.78). So what the chips say of
++ * the way, for each of the first times the amplifiers are on: a part a second, as reading takes long. Only to be read
++ * next to a start that is heard: what cannot be read here is no fault.
++ */
++static void
++music_way(void)
++{
++	bool good = true;
++
++	if ((music.starts > 6 && music.starts % 20 != 0) || music.told_way >= 3) {
++		return;
++	}
++	switch (music.told_way++) {
++	case 0:
++		good = amps_say_status() && ports_say("while iOS plays");
++		break;
++	case 1:
++		good = path_say();
++		break;
++	default:
++		good = wires_say();
++		break;
++	}
++	printf("SWEET ADSP: [10C.79] the way while iOS plays, time %u, part %u: %s\n", music.starts, music.told_way,
++	    good ? "read" : "COULD NOT BE READ");
++}
++
 +static uint64_t started_at;             /* ms */
 +
 +extern bool poplar_video_playing(void);         /* sweet_poplar_video.c */
@@ -3796,6 +3825,7 @@ index 0000000..577fbb7
 +				queue.behind = true;
 +				queue.present = poplar_video_playing();
 +				music.looked = music.told = now_ms();
++				music.told_way = 0;
 +				music.open = true;
 +				if (++music.starts <= 20 || music.starts % 50 == 0) {
 +					printf("SWEET ADSP: [SPK5] sound: the amplifiers are on, for the %u. time, after %u ms; [10C.65] %u frames wait%s\n",
@@ -3809,6 +3839,9 @@ index 0000000..577fbb7
 +			music_say("silence, the amplifiers are off");
 +		} else if (amps_powered && now - music.looked >= 1000) {
 +			good = music_well();
++			if (good) {
++				music_way();
++			}
 +			if (good && now - heat.looked >= 4000) {
 +				heat.looked = now;
 +				music_heat();

@@ -2,10 +2,10 @@ SPMI and the PM8998/PMI8998, battery and charging, processor clocks (OSM) and th
 
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 new file mode 100644
-index 0000000..d3a4e87
+index 0000000..4035606
 --- /dev/null
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -0,0 +1,1119 @@
+@@ -0,0 +1,1130 @@
 +/*
 + * poplar (Sony Xperia XZ1, KDDI SOV36, MSM8998 v2.1): Stage 8C.3 Android-matched
 + * Gold cluster (perfcl, 0x100..0x103) DVFS (300..2362 MHz TURBO_L1, 644..988 mV),
@@ -671,6 +671,7 @@ index 0000000..d3a4e87
 +volatile uint32_t sweet_screen_off, sweet_screen_back;
 +
 +void sweet_cpufreq_touch_boost(void);
++bool sweet_cpufreq_touched(uint32_t ms);
 +void sweet_cpufreq_frame_boost(void);
 +void sweet_cpufreq_late_boost(void);
 +int sweet_cpufreq_temp(void);
@@ -695,6 +696,16 @@ index 0000000..d3a4e87
 +sweet_cpufreq_touch_boost(void)
 +{
 +	os_atomic_store(&cpufreq_touch_at, mach_absolute_time(), relaxed);
++}
++
++/* Was the screen touched within the last so many ms? (PoplarAdreno.cpp) */
++bool
++sweet_cpufreq_touched(uint32_t ms)
++{
++	uint64_t at = os_atomic_load(&cpufreq_touch_at, relaxed), now = mach_absolute_time(), span = 0;
++
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &span);
++	return at != 0ULL && now >= at && now - at < span;
 +}
 +
 +void

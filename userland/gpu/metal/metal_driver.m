@@ -1730,6 +1730,8 @@ rw_bisect_within(void)
 	unsigned colorBound, unkeptMask;
 	/* rw_plan_passes: its pass reads itself. 1: drawn without tiles, 2: in a run of layers with tiles */
 	unsigned inPlace;
+	/* rw_draw_box: what it found of this draw, once it has looked */
+	struct { float box[4], whole[4], area; unsigned why; BOOL looked, known, filled; } place;
 	BOOL settled;                   /* rw_regroup: it reads nothing that was drawn since the last draw that waited */
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
@@ -6283,6 +6285,10 @@ rw_draw_covers(HakiosMetalWork *work, float most)
 	const size_t stride = ((HakiosMetalRenderPipeline *)work->render)->_cornerStride ?: 16;
 	float at[3][2] = { { 0 } }, area = 0;
 
+	if (work->place.looked && work->place.known) {
+		area = work->primitive == 3 || strip ? work->place.area : 0;
+		goto counted;
+	}
 	if (bytes == NULL || (work->primitive != 3 && !strip)) {
 		return 0;
 	}
@@ -6309,6 +6315,7 @@ rw_draw_covers(HakiosMetalWork *work, float most)
 			    (at[2][0] - at[0][0]) * (at[1][1] - at[0][1])) / 2;
 		}
 	}
+counted:
 	if (looked != 0) {
 		area *= (float)work->vertexCount / looked * MAX(work->instanceCount, 1u);
 	}
@@ -6377,6 +6384,8 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 	float all = 0;
 	char text[240] = "";
 	size_t used = 0;
+	struct { unsigned draws; float layers; char what; BOOL more; } runs[24];
+	unsigned ran = 0;
 
 	for (NSUInteger part = from, end; part < to; part = end) {
 		const BOOL self = mesa.render_touches([((HakiosMetalWork *)works[part])->render render]) >> 8 != 0;
@@ -6404,11 +6413,11 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		reads += self ? (unsigned)(end - part) : 0;
 		tiled += tiles;
 		all += covers / whole;
-		if (used < sizeof(text) - 1) {
-			int n = snprintf(text + used, sizeof(text) - used, " %s%lu:%.1f%s", self ? "r" : tiles ? "TILES" : "m",
-			    (unsigned long)(end - part), covers / whole, !self && bound > 1 ? "+" : "");
-
-			used += n > 0 ? (size_t)n : 0;
+		if (ran < 24) {
+			runs[ran].draws = (unsigned)(end - part);
+			runs[ran].layers = covers / whole;
+			runs[ran].what = self ? 'r' : tiles ? 'T' : 'm';
+			runs[ran++].more = !self && bound > 1;
 		}
 	}
 	if (all < 2 && tiled == 0) {
@@ -6424,6 +6433,12 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 	}
 	if (known < KINDS) {
 		kinds[known++] = kind;
+		for (unsigned i = 0; i < ran && used < sizeof(text) - 1; i++) {
+			int n = snprintf(text + used, sizeof(text) - used, " %s%u:%.1f%s", runs[i].what == 'r' ? "r" :
+			    runs[i].what == 'T' ? "TILES" : "m", runs[i].draws, runs[i].layers, runs[i].more ? "+" : "");
+
+			used += n > 0 ? (size_t)n : 0;
+		}
 		rw_print("Stage 10C.72 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
 		    bare ? ", new" : "", (unsigned long)(to - from), all, reads, tiled, text);
 		for (NSUInteger i = from, end; i < to; i = end) {
@@ -6520,15 +6535,23 @@ rw_box_whole(struct rw_box *box, const float corner[6][2])
 	return (missing[0] ^ missing[1]) == 3;
 }
 
-/* Which pixels a draw can touch. `whole`: if not NULL, the rectangle it fills, .known if it is one. *why: what it is that cannot be told, 0 to 3. */
+/* rw_draw_box()'s look at the draw; *covers: how many pixels its triangles have, as rw_draw_covers() counts them */
 static struct rw_box
-rw_draw_box(HakiosMetalWork *work, unsigned *why, struct rw_box *whole)
+rw_draw_look(HakiosMetalWork *work, unsigned *why, struct rw_box *whole, float *covers)
 {
 	const struct rw_box unknown = { 0, 0, 0, 0, NO };
 	struct rw_box box = { INFINITY, INFINITY, -INFINITY, -INFINITY, NO };
 	HakiosMetalRenderPipeline *render = work->render;
 	const size_t stride = render->_cornerStride, floats = render->_cornerFloats;
 
+	/* Stage 10C.82: the buffers are memory the processor does not cache, where each read costs as much as hundreds of
+	 * instructions: the numbers are fetched at once, and a corner that comes again is not read again */
+	enum { AT_ONCE = 48, KEPT = 8 };
+	uint8_t near[AT_ONCE * 4];
+	uint64_t keptAt[KEPT];
+	float kept[KEPT][4], at[3][2] = { { 0 } };
+	unsigned keeps = 0;
+	size_t near0 = 0, near1 = 0;
 	float corner[6][2];
 	const BOOL strip = work->primitive == 4 && work->vertexCount == 4;
 	BOOL flat = whole != NULL && (strip || (work->primitive == 3 && work->vertexCount == 6)) && work->cullMode == 0 &&
@@ -6586,13 +6609,37 @@ rw_draw_box(HakiosMetalWork *work, unsigned *why, struct rw_box *whole)
 			if (from + indexSize > indexLength) {
 				return unknown;
 			}
-			memcpy(indexSize == 4 ? (void *)&wide : (void *)&narrow, indices + from, indexSize);
+			if (from + indexSize > near1) {
+				near0 = from;
+				near1 = from + MIN((size_t)(work->vertexCount - i), (size_t)AT_ONCE) * indexSize;
+				near1 = MIN(near1, indexLength);
+				memcpy(near, indices + near0, near1 - near0);
+			}
+			memcpy(indexSize == 4 ? (void *)&wide : (void *)&narrow, near + (from - near0), indexSize);
 			v = (uint64_t)((int64_t)(indexSize == 4 ? wide : narrow) + work->baseVertex);
 		}
 		if (v > length || offset + stride * v + stride > length) {
 			return unknown;
 		}
-		memcpy(p, bytes + offset + stride * v, floats * sizeof(float));
+		unsigned k = 0;
+
+		while (k < MIN(keeps, (unsigned)KEPT) && keptAt[k] != v) {
+			k++;
+		}
+		if (k < MIN(keeps, (unsigned)KEPT)) {
+			memcpy(p, kept[k], sizeof(p));
+		} else {
+			memcpy(p, bytes + offset + stride * v, floats * sizeof(float));
+			keptAt[keeps % KEPT] = v;
+			memcpy(kept[keeps++ % KEPT], p, sizeof(p));
+		}
+		if (i < 48) {
+			memcpy(at[i % 3], p, sizeof(at[0]));
+			if (work->primitive == 4 ? i >= 2 : i % 3 == 2) {
+				*covers += fabsf((at[1][0] - at[0][0]) * (at[2][1] - at[0][1]) -
+				    (at[2][0] - at[0][0]) * (at[1][1] - at[0][1])) / 2;
+			}
+		}
 		if (!rw_box_add(&box, m, p, view)) {
 			*why = 3;
 			return unknown;
@@ -6636,6 +6683,30 @@ rw_draw_box(HakiosMetalWork *work, unsigned *why, struct rw_box *whole)
 	}
 	box.known = YES;
 	return box;
+}
+
+/* Which pixels a draw can touch. `whole`: if not NULL, the rectangle it fills, .known if it is one. *why: what it is that
+ * cannot be told, 0 to 3. Looked at once: nothing of a draw changes after its commit began. */
+static struct rw_box
+rw_draw_box(HakiosMetalWork *work, unsigned *why, struct rw_box *whole)
+{
+	typeof(work->place) *place = &work->place;
+
+	if (!place->looked) {
+		struct rw_box fills = { 0, 0, 0, 0, NO };
+		struct rw_box box = rw_draw_look(work, &place->why, &fills, &place->area);
+
+		memcpy(place->box, (float[4]){ box.x0, box.y0, box.x1, box.y1 }, sizeof(place->box));
+		memcpy(place->whole, (float[4]){ fills.x0, fills.y0, fills.x1, fills.y1 }, sizeof(place->whole));
+		place->known = box.known;
+		place->filled = fills.known;
+		place->looked = YES;
+	}
+	*why = place->why;
+	if (whole != NULL) {
+		*whole = (struct rw_box){ place->whole[0], place->whole[1], place->whole[2], place->whole[3], place->filled };
+	}
+	return (struct rw_box){ place->box[0], place->box[1], place->box[2], place->box[3], place->known };
 }
 
 /* metal_hidden=0: every draw is made */

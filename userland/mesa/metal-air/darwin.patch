@@ -1232,7 +1232,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/dri
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/drivers/freedreno/freedreno_draw.h
 --- a/src/gallium/drivers/freedreno/freedreno_draw.h
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.h
-@@ -21,6 +21,13 @@ struct fd_ringbuffer;
+@@ -21,6 +21,14 @@ struct fd_ringbuffer;
  
  void fd_draw_init(struct pipe_context *pctx);
  
@@ -1240,6 +1240,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/driver
 +extern unsigned fd_in_place_barrier;
 +bool fd_in_place_begin(struct pipe_context *pctx);
 +void fd_in_place_end(struct pipe_context *pctx);
++bool fd_without_tiles(struct fd_batch *batch);
 +void fd_in_place_draw(struct pipe_context *pctx, unsigned next);
 +void fd5_in_place_barrier(struct fd_batch *batch);
 +
@@ -1249,7 +1250,15 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.h b/src/gallium/driver
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
 --- a/src/gallium/drivers/freedreno/freedreno_draw.c
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.c
-@@ -357,6 +357,14 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+@@ -12,6 +12,7 @@
+ #include "util/u_helpers.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
++#include "util/u_process.h"
+ #include "util/u_string.h"
+ 
+ #include "freedreno_blitter.h"
+@@ -357,6 +358,14 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        assert(ctx->batch == batch);
     }
  
@@ -1264,7 +1273,7 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
     batch->num_draws++;
     batch->subpass->num_draws++;
  
-@@ -631,6 +639,64 @@ fd_launch_grid(struct pipe_context *pctx,
+@@ -631,6 +640,87 @@ fd_launch_grid(struct pipe_context *pctx,
     fd_batch_reference(&batch, NULL);
  }
  
@@ -1277,6 +1286,29 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 + * 1: the colour cache is emptied and the caches of what is read are dropped; 2: every cache is emptied as well.
 + */
 +unsigned fd_in_place_barrier = 1;
++
++/*
++ * (poplar, 10C.82) Is it known from the start that a batch is drawn without tiles? One that reads itself is. And a small
++ * picture of the window server's: the GPU has hung in one of 36x23, drawn as a single tile, whenever its log said where it
++ * was. Tiles save a picture this small nothing. Small is the same for all of a batch: its clears are drawn as rectangles
++ * then, as those of the tiles need tiles, and no draw is written down for sorting into tiles.
++ */
++bool
++fd_without_tiles(struct fd_batch *batch)
++{
++   static int server = -1;
++   const struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++   if (batch->in_place)
++      return true;
++   if (server < 0) {
++      const char *name = util_get_process_name();
++      server = name && !strcmp(name, "backboardd");
++   }
++   return server && !batch->in_tiles && is_a5xx(batch->ctx->screen) && pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
++          !pfb->zsbuf.texture && pfb->samples <= 1 && pfb->cbufs[0].texture->nr_samples <= 1 && pfb->width <= 256 &&
++          pfb->height <= 256 && !util_format_is_pure_integer(pfb->cbufs[0].format);
++}
 +
 +/* From here on the framebuffer that is set is drawn without tiles. False if it cannot be: 4x, with depth, another GPU. */
 +bool
@@ -1332,12 +1364,20 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/driver
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -139,6 +139,12 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -5,6 +5,7 @@
+ 
+ #include "freedreno_autotune.h"
+ #include "freedreno_batch.h"
++#include "freedreno_draw.h"
+ #include "freedreno_util.h"
+ 
+ /**
+@@ -139,6 +140,12 @@ fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
  
 +   /* (poplar) its shaders read it in memory: fd_in_place_begin() */
-+   if (batch->in_place)
++   if (fd_without_tiles(batch))
 +      return true;
 +   if (batch->in_tiles)
 +      return false;
@@ -1396,18 +1436,39 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers
     unsigned dirty = ctx->dirty;
  
     emit.prog = fd5_program_state(
-@@ -229,6 +256,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+@@ -112,12 +139,14 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+ 
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+-   /* and now binning pass: */
+-   emit.binning_pass = true;
+-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+-   emit.vs = NULL; /* we changed key so need to refetch vp */
+-   emit.fs = NULL;
+-   draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   /* and now binning pass: (poplar, 10C.82: nobody runs it where there are no tiles) */
++   if (!fd_without_tiles(ctx->batch)) {
++      emit.binning_pass = true;
++      emit.dirty = dirty & ~(FD_DIRTY_BLEND);
++      emit.vs = NULL; /* we changed key so need to refetch vp */
++      emit.fs = NULL;
++      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   }
+ 
+    if (emit.streamout_mask) {
+       struct fd_ringbuffer *ring = ctx->batch->draw;
+@@ -229,6 +258,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
         is_z32(pfb->zsbuf.format))
        return false;
  
 +   /* (poplar) the clear below is for the tiles: without them a rectangle is drawn */
-+   if (ctx->batch->in_place)
++   if (fd_without_tiles(ctx->batch))
 +      return false;
 +
     fd5_emit_render_cntl(ctx, true, false);
  
     if (buffers & FD_BUFFER_COLOR) {
-@@ -329,6 +360,24 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+@@ -329,6 +362,24 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
     return true;
  }
  

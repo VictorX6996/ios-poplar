@@ -2,10 +2,10 @@ The GPU (Adreno 540): power, clocks, rings, memory, the DRM interface Mesa uses,
 
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
 new file mode 100644
-index 0000000..96127d3
+index 0000000..83beee0
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
-@@ -0,0 +1,3091 @@
+@@ -0,0 +1,3309 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) GPU bring-up driver.
 + *
@@ -70,6 +70,8 @@ index 0000000..96127d3
 +void poplar_clocks_look(const char *when);
 +bool sweet_pmap_share(vm_offset_t va, vm_size_t size, bool inner);
 +void sweet_cpufreq_frame_boost(void);
++bool sweet_cpufreq_touched(uint32_t ms);
++int sweet_cpufreq_temp(void);
 +uint32_t sweet_cpufreq_measured_mhz(void);
 +
 +void poplar_adreno_init(void);
@@ -2482,6 +2484,221 @@ index 0000000..96127d3
 +	g_resting = false;
 +}
 +
++/*
++ * Stage 10C.82: a faster clock for a moment after a touch, when an app or a folder opens and most pictures take the GPU
++ * longer than a refresh. Changed only while the core has nothing to do, its clock stopped as for a rest. The voltage goes
++ * up before the clock does and down after it. gpu_boost=0: never.
++ */
++#define GPU_BOOST_MHZ   710u
++#define GPU_BOOST_MS    1500u           /* so long after the last touch */
++#define GPU_BOOST_TEMP  650             /* tenths of a degree: not begun when warmer, */
++#define GPU_BOOST_HOT   690             /* and ended */
++static const struct gpu_opp *g_boost_from;      /* what it goes back to; NULL: it is not faster now */
++static uint16_t g_boost_from_mv;
++static thread_call_t g_boost_end;
++static uint32_t g_boosts, g_boost_busy;
++
++static uint32_t
++gpu_boost_wanted(void)
++{
++	static uint32_t wanted = ~0u;
++
++	if (wanted == ~0u) {
++		uint32_t on = 1u;
++		(void)PE_parse_boot_argn("gpu_boost", &on, sizeof(on));
++		wanted = on != 0u ? 1u : 0u;
++	}
++	return wanted;
++}
++
++static bool
++gpu_idle(void)
++{
++	return poplar_gpu_done(g_seqno) && gpu_rd(0x0806u) == g_wptr % RB_DWORDS && (gpu_rd(0x04f5u) & 0xfffffffeu) == 0u;
++}
++
++static bool
++gpu_volts(uint16_t mv)
++{
++	uint8_t st1 = 0;
++
++	if (sweet_spmi_set_pm8005_s1(mv, true) != 0) {
++		return false;
++	}
++	IODelay(200);
++	for (uint32_t i = 0; i < 100u; i++) {
++		if (sweet_spmi_read(PM8005_SID, PM8005_S1_BASE + 0x08u, &st1) == 0 && (st1 & 0x80u) != 0u) {
++			return true;
++		}
++		IODelay(10);
++	}
++	return false;
++}
++
++static bool
++gpu_clock_from(uint32_t cfg)
++{
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CFG_RCGR, cfg);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++	return mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500u);
++}
++
++/* The PLL at another frequency, nobody using it meanwhile (as step2_power_and_clocks() sets it up). */
++static bool
++gpu_pll(const struct gpu_opp *opp)
++{
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 1u, (1u << 23));
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 0u);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_L, opp->pll_l);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_CAL_L, opp->pll_l);
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_FRAC, opp->pll_frac);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0x0fffu, 0x0001u);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, (1u << 2));
++	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 1u);
++	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, (1u << 31), (1u << 31), 1000u)) {
++		return false;
++	}
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0, 0x7u);
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, 1u);
++	return true;
++}
++
++/* An idle core at another clock; the voltage is there already. g_hw_lock held, and it does not rest. */
++static bool
++gpu_clock_to(const struct gpu_opp *opp)
++{
++	bool on = gpu_clock_from(0u);           /* CXO, while the PLL is set */
++
++	static uint32_t said;
++
++	if (!on) {
++		if (said++ < 4u) {
++			IOLog("SWEET GPU: [10C.82] the core does not leave the PLL's clock\n");
++		}
++		return false;
++	}
++	IODelay(5);
++	if (gpu_pll(opp) && gpu_clock_from((1u << 8) | 1u)) {
++		g_active_mhz = opp->mhz;
++		IODelay(10);
++		return true;
++	}
++	(void)gpu_clock_from((5u << 8) | 3u);   /* GPLL0 / 2 */
++	g_active_mhz = 300u;
++	IODelay(10);
++	return false;
++}
++
++/* g_hw_lock held, the core idle and not at rest */
++static void
++gpu_slower(void)
++{
++	const struct gpu_opp *to = g_boost_from;
++
++	if (to == NULL) {
++		return;
++	}
++	if (!gpu_clock_to(to)) {
++		if (g_active_mhz > to->mhz) {
++			return;                 /* still fast: the voltage stays, and it is tried again */
++		}
++		IOLog("SWEET GPU: [10C.82] THE PLL DOES NOT COME BACK: %u MHz from now on\n", g_active_mhz);
++		g_boosts = ~0u;
++	}
++	g_boost_from = NULL;
++	if (sweet_spmi_set_pm8005_s1(g_boost_from_mv, true) == 0) {
++		g_active_mv = g_boost_from_mv;
++	}
++}
++
++static void
++gpu_boost_later(uint32_t ms)
++{
++	uint64_t at = 0;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &at);
++	(void)thread_call_enter_delayed(g_boost_end, at);
++}
++
++static void
++gpu_boost_over(__unused thread_call_param_t a, __unused thread_call_param_t b)
++{
++	IOLockLock(g_hw_lock);
++	if (g_boost_from != NULL && !g_resting) {
++		if (sweet_cpufreq_touched(GPU_BOOST_MS) && sweet_cpufreq_temp() < GPU_BOOST_HOT) {
++			gpu_boost_later(250u);
++		} else {
++			if (gpu_idle()) {
++				gpu_slower();
++			}
++			if (g_boost_from != NULL) {
++				gpu_boost_later(4u);
++			}
++		}
++	}
++	IOLockUnlock(g_hw_lock);
++}
++
++/* Before something is given to the core, g_hw_lock held: is it to be faster? */
++static void
++gpu_faster(void)
++{
++	if (g_boost_from != NULL || g_boosts == ~0u || g_active_mhz != 596u || gpu_boost_wanted() == 0u ||
++	    !sweet_cpufreq_touched(GPU_BOOST_MS) || sweet_cpufreq_temp() >= GPU_BOOST_TEMP) {
++		return;
++	}
++	if (!gpu_idle()) {
++		g_boost_busy++;
++		return;
++	}
++	const struct gpu_opp *from = NULL, *to = NULL;
++
++	for (uint32_t i = 0; i < sizeof(k_gpu_opps) / sizeof(k_gpu_opps[0]); i++) {
++		from = k_gpu_opps[i].mhz == g_active_mhz ? &k_gpu_opps[i] : from;
++		to = k_gpu_opps[i].mhz == GPU_BOOST_MHZ ? &k_gpu_opps[i] : to;
++	}
++	if (g_boost_end == NULL) {
++		g_boost_end = thread_call_allocate(gpu_boost_over, NULL);
++	}
++	if (from == NULL || to == NULL || g_boost_end == NULL) {
++		return;
++	}
++	uint64_t since = mach_absolute_time(), ns = 0;
++	const uint16_t mv = g_active_mv;
++
++	if (!gpu_volts(to->mv)) {
++		IOLog("SWEET GPU: [10C.82] no %u mV for %u MHz: it stays at %u\n", (unsigned)to->mv, to->mhz, g_active_mhz);
++		(void)sweet_spmi_set_pm8005_s1(mv, true);
++		g_boosts = ~0u;
++		return;
++	}
++	g_active_mv = to->mv;
++	g_boost_from = from;
++	g_boost_from_mv = mv;
++	bool fast = gpu_clock_to(to);
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	const uint32_t n = ++g_boosts;
++	if (fast && n <= 2u) {
++		const uint32_t measured = core_mhz();
++
++		IOLog("SWEET GPU: [10C.82] after a touch: %u MHz measured, %u MHz set\n", measured, g_active_mhz);
++		fast = measured > to->mhz * 7u / 8u && measured < to->mhz * 9u / 8u;
++	}
++	if (!fast) {
++		gpu_slower();
++		IOLog("SWEET GPU: [10C.82] the core does not get faster: %u MHz\n", g_active_mhz);
++		g_boosts = ~0u;
++		if (g_boost_from == NULL) {
++			return;
++		}
++	} else if ((n & (n - 1u)) == 0u) {
++		IOLog("SWEET GPU: [10C.82] faster after a touch for the %u. time, set in %llu us, %d C; %u times it had work\n", n,
++		    ns / 1000u, sweet_cpufreq_temp() / 10, g_boost_busy);
++	}
++	gpu_boost_later(GPU_BOOST_MS);
++}
++
 +/* Asked again and again while the screen is off: true if the GPU rests. It works again by itself when it is given something. */
 +bool
 +poplar_gpu_rest(void)
@@ -2490,8 +2707,8 @@ index 0000000..96127d3
 +		return false;
 +	}
 +	IOLockLock(g_hw_lock);
-+	if (!g_resting && poplar_gpu_done(g_seqno) && gpu_rd(0x0806u) == g_wptr % RB_DWORDS &&
-+	    (gpu_rd(0x04f5u) & 0xfffffffeu) == 0u) {
++	if (!g_resting && gpu_idle()) {
++		gpu_slower();
 +		mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_EN, 0);
 +		g_resting = true;
 +		if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_GFX3D_CBCR, CBCR_CLK_OFF, CBCR_CLK_OFF, 500u)) {
@@ -3007,6 +3224,7 @@ index 0000000..96127d3
 +	uint32_t need = per_ib * count + 5u + 5u + 7u + 1u;
 +	IOLockLock(g_hw_lock);
 +	gpu_awake();
++	gpu_faster();
 +	for (int spin = 0; ring_free_dwords() < need && spin < 20000; ++spin) {
 +		IODelay(100);
 +	}

@@ -4075,10 +4075,10 @@ index 0000000..ec9ca02
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..45b55eb
+index 0000000..bd4bdeb
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,2131 @@
+@@ -0,0 +1,2183 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded or made for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -4942,6 +4942,55 @@ index 0000000..45b55eb
 +	}
 +}
 +
++/*
++ * Stage 10C.84: how many pictures a second the chip decodes, in tenths, for the display (SweetFramebuffer.cpp). Counted
++ * over two seconds; 0 until two such counts agree, and when none has come for half a second.
++ */
++#define RATE_NS         (2ull * NSEC_PER_SEC)
++#define RATE_NEAR       40u             /* so far apart, in tenths, two counts may be */
++static uint64_t rate_since, rate_last;
++static uint32_t rate_count, rate_before, rate_now;
++
++static void
++rate_picture(void)
++{
++	uint64_t now = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	if (now - __atomic_load_n(&rate_last, __ATOMIC_RELAXED) > NSEC_PER_SEC / 2) {
++		rate_since = now;
++		rate_count = rate_before = 0;
++		__atomic_store_n(&rate_now, 0u, __ATOMIC_RELAXED);
++	} else {
++		rate_count++;
++		if (now - rate_since >= RATE_NS) {
++			const uint32_t rate = (uint32_t)((uint64_t)rate_count * 10u * NSEC_PER_SEC / (now - rate_since));
++			const uint32_t apart = rate > rate_before ? rate - rate_before : rate_before - rate;
++
++			__atomic_store_n(&rate_now, apart <= RATE_NEAR ? rate : 0u, __ATOMIC_RELAXED);
++			rate_before = rate;
++			rate_since = now;
++			rate_count = 0;
++		}
++	}
++	__atomic_store_n(&rate_last, now, __ATOMIC_RELAXED);
++}
++
++uint32_t poplar_video_rate(void);
++uint32_t
++poplar_video_rate(void)
++{
++	const uint32_t rate = __atomic_load_n(&rate_now, __ATOMIC_RELAXED);
++	const uint64_t last = __atomic_load_n(&rate_last, __ATOMIC_RELAXED);
++	uint64_t now = 0;
++
++	if (rate == 0) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	return now > last && now - last > NSEC_PER_SEC / 2 ? 0 : rate;
++}
++
 +static void
 +session_filled(uint32_t count)
 +{
@@ -4963,6 +5012,9 @@ index 0000000..45b55eb
 +	o->held = o->filled && (o->flags & FLAG_HELD) != 0;
 +	o->order = session.pictures;
 +	session.pictures += o->filled;
++	if (o->filled) {
++		rate_picture();
++	}
 +	session.ended |= (o->flags & FLAG_END) != 0;
 +	if (((packet[13] != 0 || (o->flags & FLAG_END) != 0) && session.pictures <= PICTURES_SAID) || packet[5] != 0) {
 +		printf("SWEET VIDEO: [V2] buffer %u is back: error %#x, flags %#x, %u bytes at %u, %ux%u, from input %u, time %llu\n", tag,

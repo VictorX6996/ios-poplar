@@ -2,10 +2,10 @@ The GPU (Adreno 540): power, clocks, rings, memory, the DRM interface Mesa uses,
 
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
 new file mode 100644
-index 0000000..bc25463
+index 0000000..90d8758
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
-@@ -0,0 +1,3342 @@
+@@ -0,0 +1,3347 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) GPU bring-up driver.
 + *
@@ -2552,11 +2552,16 @@ index 0000000..bc25463
 +{
 +	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 1u, (1u << 23));
 +	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 0u);
++	/* Stage 10C.84: into its reset, as it is at boot. Out of it only, it locked again at what it had before (596 MHz). */
++	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 1u << 2, 0);
++	(void)mmio_rd("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE);
++	IODelay(2);
 +	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_L, opp->pll_l);
 +	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_CAL_L, opp->pll_l);
 +	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_FRAC, opp->pll_frac);
 +	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_USER_CTL_LO, 0x0fffu, 0x0001u);
 +	mmio_rmw("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, 0, (1u << 2));
++	IODelay(5);
 +	mmio_wr("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_OPMODE, 1u);
 +	if (!mmio_poll("gpucc", GPUCC_PA, g_gpucc, GPUCC_PLL0_MODE, (1u << 31), (1u << 31), 1000u)) {
 +		return false;

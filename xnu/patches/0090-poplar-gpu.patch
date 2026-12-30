@@ -2,10 +2,10 @@ The GPU (Adreno 540): power, clocks, rings, memory, the DRM interface Mesa uses,
 
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
 new file mode 100644
-index 0000000..83beee0
+index 0000000..bc25463
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
-@@ -0,0 +1,3309 @@
+@@ -0,0 +1,3342 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) GPU bring-up driver.
 + *
@@ -1935,12 +1935,12 @@ index 0000000..83beee0
 +
 +/* What the core's clock really is, over a millisecond (RBBM's counter 1 counts every cycle). */
 +static uint32_t
-+core_mhz(void)
++core_mhz(uint32_t us = 1000u)
 +{
 +	uint32_t cycles = gpu_rd(0x3b2u);
 +	uint64_t since = mach_absolute_time(), ns = 0;
 +
-+	IODelay(1000);
++	IODelay(us);
 +	cycles = gpu_rd(0x3b2u) - cycles;
 +	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
 +	return ns != 0u ? (uint32_t)((uint64_t)cycles * 1000u / ns) : 0u;
@@ -2488,6 +2488,8 @@ index 0000000..83beee0
 + * Stage 10C.82: a faster clock for a moment after a touch, when an app or a folder opens and most pictures take the GPU
 + * longer than a refresh. Changed only while the core has nothing to do, its clock stopped as for a rest. The voltage goes
 + * up before the clock does and down after it. gpu_boost=0: never.
++ * Stage 10C.83: measured once it draws. The counter stands still while the core has nothing to do, so 10C.82 measured
++ * 0 MHz right after the change and gave the boost up for good.
 + */
 +#define GPU_BOOST_MHZ   710u
 +#define GPU_BOOST_MS    1500u           /* so long after the last touch */
@@ -2496,7 +2498,8 @@ index 0000000..83beee0
 +static const struct gpu_opp *g_boost_from;      /* what it goes back to; NULL: it is not faster now */
 +static uint16_t g_boost_from_mv;
 +static thread_call_t g_boost_end;
-+static uint32_t g_boosts, g_boost_busy;
++static uint32_t g_boosts, g_boost_busy, g_boost_looks, g_boost_best;
++static bool g_boost_seen;
 +
 +static uint32_t
 +gpu_boost_wanted(void)
@@ -2620,12 +2623,48 @@ index 0000000..83beee0
 +	(void)thread_call_enter_delayed(g_boost_end, at);
 +}
 +
++/* Is it faster? Counts only if one submission was being drawn from the beginning to the end (g_hw_lock held). */
++static void
++gpu_boost_look(void)
++{
++	const uint32_t seq = g_seqno;
++
++	if (poplar_gpu_done(seq)) {
++		return;
++	}
++	const uint32_t mhz = core_mhz(300u);
++
++	if (poplar_gpu_done(seq)) {
++		return;
++	}
++	g_boost_best = mhz > g_boost_best ? mhz : g_boost_best;
++	g_boost_looks++;
++	if (mhz > GPU_BOOST_MHZ * 9u / 8u) {
++		IOLog("SWEET GPU: [10C.83] TOO FAST after a touch: %u MHz measured, no more of it\n", mhz);
++		g_boosts = ~0u;
++	} else if (mhz > GPU_BOOST_MHZ * 15u / 16u) {
++		IOLog("SWEET GPU: [10C.83] after a touch: %u MHz measured while it draws, %u MHz set, look %u\n", mhz,
++		    g_active_mhz, g_boost_looks);
++		g_boost_seen = true;
++	} else if (g_boost_looks >= 24u) {
++		IOLog("SWEET GPU: [10C.83] not seen faster after a touch: at most %u MHz in %u looks, no more of it\n",
++		    g_boost_best, g_boost_looks);
++		g_boosts = ~0u;
++	}
++}
++
 +static void
 +gpu_boost_over(__unused thread_call_param_t a, __unused thread_call_param_t b)
 +{
 +	IOLockLock(g_hw_lock);
 +	if (g_boost_from != NULL && !g_resting) {
-+		if (sweet_cpufreq_touched(GPU_BOOST_MS) && sweet_cpufreq_temp() < GPU_BOOST_HOT) {
++		if (!g_boost_seen && g_boosts != ~0u) {
++			gpu_boost_look();
++		}
++		if (g_boosts != ~0u && !g_boost_seen && sweet_cpufreq_touched(GPU_BOOST_MS) &&
++		    sweet_cpufreq_temp() < GPU_BOOST_HOT) {
++			gpu_boost_later(3u);
++		} else if (g_boosts != ~0u && sweet_cpufreq_touched(GPU_BOOST_MS) && sweet_cpufreq_temp() < GPU_BOOST_HOT) {
 +			gpu_boost_later(250u);
 +		} else {
 +			if (gpu_idle()) {
@@ -2675,16 +2714,10 @@ index 0000000..83beee0
 +	g_active_mv = to->mv;
 +	g_boost_from = from;
 +	g_boost_from_mv = mv;
-+	bool fast = gpu_clock_to(to);
++	const bool fast = gpu_clock_to(to);
 +
 +	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
 +	const uint32_t n = ++g_boosts;
-+	if (fast && n <= 2u) {
-+		const uint32_t measured = core_mhz();
-+
-+		IOLog("SWEET GPU: [10C.82] after a touch: %u MHz measured, %u MHz set\n", measured, g_active_mhz);
-+		fast = measured > to->mhz * 7u / 8u && measured < to->mhz * 9u / 8u;
-+	}
 +	if (!fast) {
 +		gpu_slower();
 +		IOLog("SWEET GPU: [10C.82] the core does not get faster: %u MHz\n", g_active_mhz);
@@ -2696,7 +2729,7 @@ index 0000000..83beee0
 +		IOLog("SWEET GPU: [10C.82] faster after a touch for the %u. time, set in %llu us, %d C; %u times it had work\n", n,
 +		    ns / 1000u, sweet_cpufreq_temp() / 10, g_boost_busy);
 +	}
-+	gpu_boost_later(GPU_BOOST_MS);
++	gpu_boost_later(g_boost_seen ? GPU_BOOST_MS : 3u);
 +}
 +
 +/* Asked again and again while the screen is off: true if the GPU rests. It works again by itself when it is given something. */
@@ -3317,10 +3350,10 @@ index 0000000..83beee0
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..eb66eb2
+index 0000000..c23d1f3
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1744 @@
+@@ -0,0 +1,1749 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -3494,7 +3527,8 @@ index 0000000..eb66eb2
 +#define GPU_SUBMIT_BOS                  8192u
 +#define GPU_SUBMIT_RELOCS_MAX           4096u
 +#define GPU_PATIENCE_MS                 5000u
-+#define GPU_ASK_AGAIN_US                50u
++#define GPU_ASK_AGAIN_US                50u     /* Stage 10C.83: at first; then after a quarter of the time waited, */
++#define GPU_ASK_AGAIN_MOST_US           400u    /* at most this. Each look wakes a core, and a video had 4700 a second. */
 +#define GPU_HUNG_MS                     1200u   /* the slowest good submission seen took 0.9 s; programs wait 2 s */
 +#define GPU_RECOVERIES                  16u     /* with less than a minute between each and the next */
 +#define GPU_TRACED_CMDS                 12u
@@ -3741,8 +3775,12 @@ index 0000000..eb66eb2
 +		if (mach_absolute_time() - began >= patience || gGPUReported) {
 +			break;
 +		}
++		uint64_t soFar = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &soFar);
++		soFar /= 4u * NSEC_PER_USEC;
 +		IOLockUnlock(gGPULock);
-+		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
++		delay_for_interval(soFar < GPU_ASK_AGAIN_US ? GPU_ASK_AGAIN_US : soFar > GPU_ASK_AGAIN_MOST_US ?
++		    GPU_ASK_AGAIN_MOST_US : (uint32_t)soFar, NSEC_PER_USEC);
 +		IOLockLock(gGPULock);
 +	}
 +	if (milliseconds >= 1000u && !gGPUReported) {

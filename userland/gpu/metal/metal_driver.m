@@ -1814,10 +1814,13 @@ rw_bisect_within(void)
 	NSUInteger _copiedPlane;   /* which of the surface's planes, if it has any */
 	id _viewOf;                /* a view of such a copy: the copy, which is what is kept up to date */
 	IOSurfaceRef _screen;      /* backboardd: a surface of the screen's size that the GPU draws into itself (rw_panel_draw()) */
+	uint32_t _surfaceID;       /* of the surface it is made from, for the log (rw_changes_look()) */
 	unsigned _panel;           /* 1 or 2: the panel's buffer that its picture is shrunk into */
 }
 - (BOOL)copyFromSurface:(IOSurfaceRef)surface;
 - (void)setCopiedPlane:(NSUInteger)plane;
+- (void)setSurfaceID:(uint32_t)number;
+- (uint32_t)surfaceID;
 - (void)setScreen:(IOSurfaceRef)surface;
 - (BOOL)isScreen;
 - (void)shrinkForPanel;
@@ -3787,6 +3790,7 @@ static NSData *rw_function_air(id function);
 			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
 
 			[(HakiosMetalTexture *)copy setCopiedPlane:p];
+			[(HakiosMetalTexture *)copy setSurfaceID:IOSurfaceGetID((IOSurfaceRef)s)];
 			if (planes != 0) {
 				RW_AGAIN("Stage 10C.68 plane %lu of a surface of %zu planes ('%#x') is copied: %ux%u format %u\n", p, planes,
 				    (unsigned)IOSurfaceGetPixelFormat((IOSurfaceRef)s), shape.width, shape.height, shape.pixel_format);
@@ -3803,6 +3807,7 @@ static NSData *rw_function_air(id function);
 	}
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture shape:&shape];
 
+	[made setSurfaceID:IOSurfaceGetID((IOSurfaceRef)s)];
 	if (shape.width == RW_SCREEN_WIDTH && shape.height == RW_SCREEN_HEIGHT && rw_panels_here(_mesa)) {
 		[made setScreen:(IOSurfaceRef)s];
 	}
@@ -4453,6 +4458,8 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 }
 
 - (void)setCopiedPlane:(NSUInteger)plane { _copiedPlane = plane; }
+- (void)setSurfaceID:(uint32_t)number    { _surfaceID = number; }
+- (uint32_t)surfaceID                    { return _surfaceID; }
 - (BOOL)isScreen { return _screen != NULL; }
 
 - (void)setScreen:(IOSurfaceRef)surface
@@ -7079,6 +7086,8 @@ rw_spent_wanted(void)
 	return wanted == 1;
 }
 
+static int rw_changes_step;             /* rw_changes_look(): 1: the next commit is kept, 2: the one after it is compared */
+
 static void
 rw_spent_say(uint64_t now)
 {
@@ -7100,6 +7109,12 @@ rw_spent_say(uint64_t now)
 	}
 	if (rw_spent.since != 0 && rw_spent.buffers >= 60) {
 		const unsigned n = rw_spent.buffers;
+		static unsigned looks;
+
+		if (n >= 240 && rw_changes_step == 0 && looks < 60) {
+			looks++;
+			rw_changes_step = 1;
+		}
 #define EACH(ticks) ((unsigned long long)((ticks) * tb.numer / tb.denom / 1000 / n))
 		rw_print("Stage 10C.72 a commit of %u: %u draws, %llu us (processor %llu; between commits %llu): plan %llu, draws %llu, "
 		    "in Mesa %llu, blits %llu, shrink %llu, submit %llu\n", n, rw_spent.drawn / n, EACH(rw_spent.all),
@@ -7117,6 +7132,97 @@ rw_spent_say(uint64_t now)
 	rw_spent.since = now;
 	rw_spent.thread = thread;
 	rw_spent.ended = ended;
+}
+
+/*
+ * Stage 10C.83: what keeps the screen from resting. A video has it drawn anew 60 times a second, more often than the video
+ * has pictures. So, when many commits came in the last five seconds, two that follow each other are compared draw by draw:
+ * another place, another picture or other numbers (the first bytes of each buffer). Under rw_pipe_lock.
+ */
+#define RW_CHANGES_DRAWS 160
+static struct rw_change {
+	char label[64];
+	float box[4];
+	uint64_t numbers;
+	uint32_t surface;
+	unsigned vertices, target[2], picture[2];
+} rw_changes[RW_CHANGES_DRAWS];
+static unsigned rw_changes_drawn;
+
+static uint64_t
+rw_changes_numbers(uint64_t sum, id buffer, size_t offset)
+{
+	const uint8_t *bytes = [buffer respondsToSelector:@selector(contents)] ? [buffer contents] : NULL;
+	uint8_t near[64];
+
+	if (bytes == NULL || offset + sizeof(near) > [buffer length]) {
+		return sum;
+	}
+	memcpy(near, bytes + offset, sizeof(near));
+	for (unsigned i = 0; i < sizeof(near); i++) {
+		sum = (sum ^ near[i]) * 0x100000001b3ull;
+	}
+	return sum;
+}
+
+static void
+rw_changes_look(NSArray *all)
+{
+	unsigned drawn = 0, moved = 0, pictures = 0, numbers = 0, said = 0;
+	const BOOL compare = rw_changes_step == 2;
+
+	for (HakiosMetalWork *w in all) {
+		if (w->blit != 0 || w->render == nil || w->clearOnly || drawn == RW_CHANGES_DRAWS) {
+			continue;
+		}
+		struct rw_change now = { 0 };
+		unsigned why = 0;
+		const struct rw_box box = rw_draw_box(w, &why, NULL);
+		const char *label = ((HakiosMetalRenderPipeline *)w->render)->_traceLabel;
+		id picture = w->textureCount != 0 ? w->textures[0] : nil;
+
+		snprintf(now.label, sizeof(now.label), "%s", label);
+		if (box.known) {
+			memcpy(now.box, (float[4]){ box.x0, box.y0, box.x1, box.y1 }, sizeof(now.box));
+		}
+		now.vertices = w->vertexCount;
+		now.target[0] = (unsigned)[w->color[0] width];
+		now.target[1] = (unsigned)[w->color[0] height];
+		if (picture != nil) {
+			now.picture[0] = (unsigned)[picture width];
+			now.picture[1] = (unsigned)[picture height];
+			now.surface = [picture isKindOfClass:[HakiosMetalTexture class]] ? [(HakiosMetalTexture *)picture surfaceID] : 0;
+		}
+		now.numbers = 0xcbf29ce484222325ull;
+		for (unsigned i = 0; i < w->count; i++) {
+			now.numbers = rw_changes_numbers(now.numbers, w->buffers[i], w->bufferOffsets[i]);
+		}
+		if (compare && drawn < rw_changes_drawn) {
+			const struct rw_change *was = &rw_changes[drawn];
+			const BOOL other = strcmp(was->label, now.label) != 0;
+			const BOOL place = memcmp(was->box, now.box, sizeof(now.box)) != 0 || was->vertices != now.vertices;
+			const BOOL image = was->surface != now.surface || memcmp(was->picture, now.picture, sizeof(now.picture)) != 0;
+			const BOOL value = was->numbers != now.numbers;
+
+			moved += place;
+			pictures += image;
+			numbers += value;
+			if ((other || place || image || value) && said++ < 6) {
+				rw_print("Stage 10C.83 changes: draw %u%s%s%s%s %.60s into %ux%u at %.0f,%.0f..%.0f,%.0f (was "
+				    "%.0f,%.0f..%.0f,%.0f), picture %ux%u surface %u (was %u)\n", drawn, other ? " ANOTHER" : "",
+				    place ? " place" : "", image ? " picture" : "", value ? " numbers" : "", now.label, now.target[0],
+				    now.target[1], now.box[0], now.box[1], now.box[2], now.box[3], was->box[0], was->box[1], was->box[2],
+				    was->box[3], now.picture[0], now.picture[1], now.surface, was->surface);
+			}
+		}
+		rw_changes[drawn++] = now;
+	}
+	if (compare) {
+		rw_print("Stage 10C.83 from one commit to the next: %u draws, then %u; %u changed, place %u, picture %u, numbers %u\n",
+		    rw_changes_drawn, drawn, said, moved, pictures, numbers);
+	}
+	rw_changes_drawn = drawn;
+	rw_changes_step = compare ? 0 : 2;
 }
 
 /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
@@ -7159,6 +7265,9 @@ rw_spent_say(uint64_t now)
 	RW_AGAIN("Stage 10B.4 commit draws=%u dispatches=%u blits=%u work=%lu\n",
 	    draws, dispatches, blits, (unsigned long)[_work count]);
 	rw_plan_passes(_work, draws != 0 ? rw_reads_in_place([[_queue device] mesaDevice]) : 0);
+	if (rw_changes_step != 0 && timed && draws != 0) {
+		rw_changes_look(_work);
+	}
 	const uint64_t planned = mach_absolute_time();
 	uint64_t drawing = 0;
 

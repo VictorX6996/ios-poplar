@@ -2,10 +2,10 @@ The GPU (Adreno 540): power, clocks, rings, memory, the DRM interface Mesa uses,
 
 diff --git a/iokit/Kernel/arm/PoplarAdreno.cpp b/iokit/Kernel/arm/PoplarAdreno.cpp
 new file mode 100644
-index 0000000..0239e42
+index 0000000..96127d3
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarAdreno.cpp
-@@ -0,0 +1,3028 @@
+@@ -0,0 +1,3091 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) GPU bring-up driver.
 + *
@@ -84,7 +84,8 @@ index 0000000..0239e42
 +uint32_t poplar_gpu_submit(const uint64_t *addresses, const uint32_t *words, const uint32_t *what, uint32_t count, int pid);
 +void poplar_gpu_times(void);
 +bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
-+bool poplar_gpu_recover(void);
++bool poplar_gpu_recover(bool again, uint32_t *left);
++void poplar_gpu_where(uint32_t *regs);
 +bool poplar_gpu_rest(void);
 +bool poplar_gpu_off(void);
 +void poplar_gpu_on(void);
@@ -2440,7 +2441,7 @@ index 0000000..0239e42
 +#define GPU_OFFS        3u              /* so many times in a boot: if something keeps waking it, that is no rest */
 +static bool g_off;
 +static uint32_t g_offs, g_off_cfg;
-+static bool gpu_restart(const char *why);
++static bool gpu_restart(const char *why, bool again, uint32_t *left);
 +
 +static void
 +gpu_awake(void)
@@ -2468,7 +2469,7 @@ index 0000000..0239e42
 +		bool on = gx_power_on(g_off_cfg) || gx_power_on(g_off_cfg);
 +
 +		g_off = g_resting = false;
-+		if (!on || !gpu_restart("after its power was off")) {
++		if (!on || !gpu_restart("after its power was off", false, NULL)) {
 +			IOLog("SWEET GPU: [10C.35] THE GPU DOES NOT COME BACK (power %s)\n", on ? "on" : "NOT on");
 +		}
 +		return;
@@ -2706,14 +2707,59 @@ index 0000000..0239e42
 +	}
 +}
 +
-+/* The core reset and set up anew, g_hw_lock held. */
-+static bool
-+gpu_restart(const char *why)
++/* Where each of the last submissions lies in the ring, counted as g_wptr is. */
++#define SUBMITTED       128u
++static struct { uint32_t fence, from; } g_submitted[SUBMITTED];
++
++/* What the core stands at: the two command buffers it reads, their rest, and what it draws into (as Linux reads it
++ * of a core that hangs). */
++void
++poplar_gpu_where(uint32_t *regs)
 +{
++	static const uint32_t at[24] = {
++		0x0b1fu, 0x0b20u, 0x0b21u, 0x0b22u, 0x0b23u, 0x0b24u,   /* CP_IB1_BASE, _HI, _BUFSZ, CP_IB2_... */
++		0x0cc7u,                                                /* RB_CCU_CNTL */
++		0xe140u, 0xe141u, 0xe144u, 0xe145u, 0xe146u, 0xe147u,   /* RB_CNTL to RB_RENDER_COMPONENTS */
++		0xe150u, 0xe151u, 0xe152u, 0xe153u, 0xe154u, 0xe155u, 0xe156u, /* RB_MRT[0] */
++		0xe0a0u, 0xe0eau, 0xe0ebu, 0xe210u,                     /* GRAS_SC_CNTL, the window's scissor, RB_BLIT_CNTL */
++	};
++
++	IOLockLock(g_hw_lock);
++	gpu_awake();
++	for (uint32_t i = 0; i < 24u; i++) {
++		regs[i] = gpu_rd(at[i]);
++	}
++	IOLockUnlock(g_hw_lock);
++}
++
++/*
++ * The core reset and set up anew, g_hw_lock held. `again`: what was submitted behind the one that hung is given to it
++ * again, as Linux does (recover_worker()); *left: how many those are. The ring still holds them, as the core had not read
++ * so far. Each render sets all the state it needs, so none depends on the one that is lost.
++ */
++static bool
++gpu_restart(const char *why, bool again, uint32_t *left)
++{
++	static uint32_t kept[RB_DWORDS];
++	uint32_t from = 0, words = 0;
 +	uint32_t done = 0, last = g_seqno;
 +	uint64_t began = mach_absolute_time(), ns = 0, res = 0;
 +
 +	(void)poplar_gpu_done(last, &done);
++	if (again && last - done >= 2u && last - done < SUBMITTED) {
++		bool whole = true;
++
++		for (uint32_t f = done + 2u; f != last + 1u; f++) {
++			whole = whole && g_submitted[f % SUBMITTED].fence == f;
++		}
++		from = g_submitted[(done + 2u) % SUBMITTED].from;
++		words = whole ? g_wptr - from : 0u;
++		/* (some room for what the start itself puts into the ring) */
++		words = words < RB_DWORDS - 256u ? words : 0u;
++		for (uint32_t i = 0; i < words; i++) {
++			kept[i] = ((volatile uint32_t *)g_ring.va)[(from + i) % RB_DWORDS];
++		}
++	}
 +	gpu_wr(0x0832u, 3u);    /* A5XX_CP_PFP_ME_CNTL: halt ME & PFP */
 +	gpu_wr(0x3080u, 0xfu);  /* A5XX_VBIF_XIN_HALT_CTRL0 */
 +	bool quiet = mmio_poll("gpu", GPU_PA, g_gpu, 4u * 0x3081u, 0xfu, 0xfu, 100000u);
@@ -2733,14 +2779,28 @@ index 0000000..0239e42
 +	gpu_inner_power(&rbccu_ok, &sptp_ok);
 +	bool ok = rbccu_ok && sptp_ok && step4_cp_me_init();
 +	uint64_t st = ok ? poplar_scm(SCM_FN(SCM_SVC_BOOT, 0x0au), 2u, 0, GPU_PAS_ID, 0, &res) : 0;
-+	ok = ok && leave_secure_and_smoke(last);
++	ok = ok && leave_secure_and_smoke(words != 0u ? done + 1u : last);
++	if (ok && words != 0u) {
++		uint32_t moved = g_wptr - from;
++
++		for (uint32_t i = 0; i < words; i++) {
++			ring_emit(kept[i]);
++		}
++		for (uint32_t f = done + 2u; f != last + 1u; f++) {
++			g_submitted[f % SUBMITTED].from += moved;
++		}
++		ring_kick();
++	}
++	if (left != NULL) {
++		*left = ok && words != 0u ? last - done - 1u : 0u;
++	}
 +	if (!ok) {
 +		*(volatile uint32_t *)(g_scratch.va + SCRATCH_FENCE_OFF) = done;
 +		sweet_dcache_clean((vm_offset_t)g_scratch.va, (unsigned)g_scratch.size);
 +	}
 +	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-+	IOLog("SWEET GPU: [10C.1] core reset %s %s in %llu ms: bus quiet=%d rbccu=%d sptp=%d zap st=0x%llx res=0x%llx, fences %u..%u given up\n",
-+	    why, ok ? "OK" : "FAILED", ns / NSEC_PER_MSEC, quiet, rbccu_ok, sptp_ok, st, res, done + 1u, last);
++	IOLog("SWEET GPU: [10C.1] core reset %s %s in %llu ms: bus quiet=%d rbccu=%d sptp=%d zap st=0x%llx res=0x%llx, fences %u..%u given up, %u words given again\n",
++	    why, ok ? "OK" : "FAILED", ns / NSEC_PER_MSEC, quiet, rbccu_ok, sptp_ok, st, res, done + 1u, words != 0u ? done + 1u : last, words);
 +	return ok;
 +}
 +
@@ -2754,18 +2814,18 @@ index 0000000..0239e42
 + * being lost otherwise. The SMMU is outside the core and keeps its tables. TrustZone keeps the
 + * zap shader and is asked to set it up again.
 + *
-+ * The smoke test at the end writes the last submission's number as the fence, so every wait
-+ * ends: the submission that hung and those behind it did not run and never will.
++ * The smoke test at the end writes a submission's number as the fence, the last one's or, if those
++ * behind the one that hung are given again, that one's. So every wait ends.
 + */
 +bool
-+poplar_gpu_recover(void)
++poplar_gpu_recover(bool again, uint32_t *left)
 +{
 +	if (!g_ready || g_hw_lock == NULL) {
 +		return false;
 +	}
 +	IOLockLock(g_hw_lock);
 +	gpu_awake();
-+	bool ok = gpu_restart("after a hang");
++	bool ok = gpu_restart("after a hang", again, left);
 +	IOLockUnlock(g_hw_lock);
 +	return ok;
 +}
@@ -2972,6 +3032,7 @@ index 0000000..0239e42
 +		sweet_dcache_flush((vm_offset_t)((uint64_t *)g_times.va + first), (unsigned)((count + 1u) * sizeof(uint64_t)));
 +		memcpy(&g_times_what[first], what, count * sizeof(uint32_t));
 +	}
++	uint32_t start = g_wptr;
 +	static bool hung;
 +	if (g_hang_test != 0u && !hung && g_seqno + 1u >= g_hang_test) {
 +		uint64_t never = g_scratch.iova + SCRATCH_NEVER_OFF;
@@ -3028,6 +3089,8 @@ index 0000000..0239e42
 +	ring_emit((uint32_t)fence_iova);
 +	ring_emit((uint32_t)(fence_iova >> 32));
 +	ring_emit(seq);
++	g_submitted[seq % SUBMITTED].fence = seq;
++	g_submitted[seq % SUBMITTED].from = start;
 +	ring_kick();
 +	IOLockUnlock(g_hw_lock);
 +	return seq;
@@ -3036,10 +3099,10 @@ index 0000000..0239e42
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..7289626
+index 0000000..eb66eb2
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1596 @@
+@@ -0,0 +1,1744 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -3083,7 +3146,8 @@ index 0000000..7289626
 +void poplar_gpu_times(void);
 +bool poplar_gpu_done(uint32_t fence, uint32_t *completed = NULL);
 +uint32_t poplar_gpu_last(void);
-+bool poplar_gpu_recover(void);
++bool poplar_gpu_recover(bool again, uint32_t *left);
++void poplar_gpu_where(uint32_t *regs);
 +void poplar_gpu_report(const char *why);
 +bool sweet_fb_show_bgra(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 +
@@ -3213,8 +3277,9 @@ index 0000000..7289626
 +#define GPU_SUBMIT_RELOCS_MAX           4096u
 +#define GPU_PATIENCE_MS                 5000u
 +#define GPU_ASK_AGAIN_US                50u
-+#define GPU_HUNG_MS                     3000u   /* the slowest good submission seen took 0.9 s */
-+#define GPU_RECOVERIES                  16u
++#define GPU_HUNG_MS                     1200u   /* the slowest good submission seen took 0.9 s; programs wait 2 s */
++#define GPU_RECOVERIES                  16u     /* with less than a minute between each and the next */
++#define GPU_TRACED_CMDS                 12u
 +#define GPU_PUSH_AGAIN_MS               4u
 +#define GPU_LOOK_AGAIN_MS               16u     /* a surface that is read, for writes nobody told of */
 +#define GPU_LEFT                        256u
@@ -3239,6 +3304,10 @@ index 0000000..7289626
 +	uint32_t fence, commands;
 +	int pid;
 +	char name[20];
++	struct {                        /* its first command buffers */
++		uint64_t address;
++		uint32_t words, what;
++	} command[GPU_TRACED_CMDS];
 +};
 +static SubmitTrace gSubmitTrace[64]; /* Protected by gGPULock. */
 +
@@ -3283,13 +3352,94 @@ index 0000000..7289626
 +static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);
 +static TUNABLE(uint32_t, gGPURecover, "gpu_recover", 1);
 +
++static const uint32_t *gpuWords(uint32_t client, uint64_t address, uint32_t words);
++
++/* `count` words up to `end`, eight in a line */
++static void
++gpuSayWords(const char *what, const uint32_t *words, uint32_t end, uint32_t count)
++{
++	for (uint32_t i = end > count ? end - count : 0u; i < end; i += 8u) {
++		char text[96];
++		size_t used = 0;
++
++		text[0] = 0;
++		for (uint32_t k = i; k < end && k < i + 8u; k++) {
++			used += (size_t)scnprintf(text + used, sizeof(text) - used, " %08x", words[k]);
++		}
++		IOLog("SWEET GPU: [10C.81] %s %u:%s\n", what, i, text);
++	}
++}
++
++/* Stage 10C.81: where a GPU that hangs stands: which of the submission's command buffers, and what it read last there. */
++static void
++gpuSayWhere(const SubmitTrace &hung)
++{
++	static uint32_t said;
++	uint32_t r[24], here = GPU_TRACED_CMDS;
++
++	if (++said > 6u) {
++		return;
++	}
++	poplar_gpu_where(r);
++	const uint64_t first = (uint64_t)r[1] << 32 | r[0], second = (uint64_t)r[4] << 32 | r[3];
++
++	IOLog("SWEET GPU: [10C.81] it reads 0x%llx, %u words left, in it 0x%llx, %u left; CCU %08x; RB %08x %08x, %08x %08x %08x "
++	    "%08x; target %08x %08x %08x %08x %08x %08x_%08x; GRAS %08x %08x %08x; blit %08x\n", first, r[2], second, r[5], r[6],
++	    r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[19], r[18], r[20], r[21], r[22], r[23]);
++	for (uint32_t i = 0; i < hung.commands && i < GPU_TRACED_CMDS; i++) {
++		const uint64_t from = hung.command[i].address, to = from + 4ull * hung.command[i].words;
++		const uint32_t what = hung.command[i].what;
++
++		if (first >= from && first < to) {
++			here = i;
++		}
++		IOLog("SWEET GPU: [10C.81] command buffer %u of %u at 0x%llx, %u words: %ux%u tiles %u%s%s %u draws%s\n", i + 1u,
++		    hung.commands, from, hung.command[i].words, (what & 0xffu) * 8u, (what >> 8 & 0xffu) * 8u, what >> 16 & 0x1fu,
++		    (what & 0x00200000u) != 0u ? " READ BACK" : "", (what & 0x00400000u) != 0u ? " depth" : "", what >> 23 & 0x1fu,
++		    here == i ? " <- HERE" : "");
++	}
++	if (here == GPU_TRACED_CMDS) {
++		return;
++	}
++	const uint32_t client = (uint32_t)(hung.context >> 32), all = hung.command[here].words;
++	const uint32_t *words = gpuWords(client, hung.command[here].address, all);
++	if (words == NULL) {
++		IOLog("SWEET GPU: [10C.81] that command buffer cannot be read\n");
++		return;
++	}
++	const uint32_t at = r[2] <= all ? all - r[2] : all;
++
++	gpuSayWords("words", words, at, 48u);
++	/* the last buffer called from there (CP_INDIRECT_BUFFER, _PFE or _PFD: 3 words) */
++	for (uint32_t i = at; i-- > 0u;) {
++		const uint32_t op = words[i] >> 16 & 0x7fu;
++
++		if ((words[i] & 0xf0007fffu) != 0x70000003u || (op != 0x3fu && op != 0x37u) || i + 3u >= all ||
++		    ((uint64_t)words[i + 2u] << 32 | words[i + 1u]) > second ||
++		    second - ((uint64_t)words[i + 2u] << 32 | words[i + 1u]) > 4ull * words[i + 3u]) {
++			continue;
++		}
++		const uint64_t called = (uint64_t)words[i + 2u] << 32 | words[i + 1u];
++		const uint32_t size = words[i + 3u] & 0xfffffu;
++		const uint32_t *inner = gpuWords(client, called, size);
++
++		IOLog("SWEET GPU: [10C.81] called at %u: 0x%llx, %u words%s\n", i, called, size, inner ? "" : ", cannot be read");
++		if (inner != NULL) {
++			gpuSayWords("called", inner, r[5] <= size ? size - r[5] : size, 256u);
++		}
++		break;
++	}
++}
++
 +/* Resets a GPU that has work and finished none of it for GPU_HUNG_MS. After gpuWatch() of the
-+ * same `completed`, with gGPULock held throughout. True: every fence is done, run or given up. */
++ * same `completed`, with gGPULock held throughout. True: the fence that hung is given up, and those
++ * behind it too or, the first time (Stage 10C.81), given to the GPU again: they had not run. */
 +static bool
 +gpuUnhang(uint32_t completed)
 +{
-+	static uint32_t recoveries;
-+	uint32_t last = poplar_gpu_last();
++	static uint32_t recoveries, givenTo;
++	static uint64_t recoveredAt;
++	uint32_t last = poplar_gpu_last(), left = 0;
 +	uint64_t ns = 0;
 +
 +	if (gGPURecover == 0u || gGPUDead || completed == last) {
@@ -3300,24 +3450,36 @@ index 0000000..7289626
 +		return false;
 +	}
 +	poplar_gpu_report("hung");
++	/* (one that was given again already and hangs too: no more of that) */
++	const bool again = givenTo == 0u || (int32_t)(completed + 1u - givenTo) > 0;
++	uint64_t since = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - recoveredAt, &since);
++	if (since > 60ull * NSEC_PER_SEC) {
++		recoveries = 0;
++	}
 +	for (uint32_t i = 1; i <= last - completed && i <= 8u; i++) {
 +		const SubmitTrace &lost = gSubmitTrace[(completed + i) % 64u];
 +
 +		if (lost.fence == completed + i) {
-+			IOLog("SWEET GPU: [10C.1] %s fence=%u %s[%d] ibs=%u\n", i == 1u ? "hung on" : "lost with it",
++			IOLog("SWEET GPU: [10C.1] %s fence=%u %s[%d] ibs=%u\n", i == 1u ? "hung on" : "behind it",
 +			    lost.fence, lost.name, lost.pid, lost.commands);
++			if (i == 1u) {
++				gpuSayWhere(lost);
++			}
 +		}
 +	}
-+	gGPUDead = recoveries >= GPU_RECOVERIES || !poplar_gpu_recover();
++	gGPUDead = recoveries >= GPU_RECOVERIES || !poplar_gpu_recover(again, &left);
 +	gGPUReported = gGPUDead;
-+	IOLog("SWEET GPU: [10C.1] hang after %llu ms, %u submissions lost, recovery %u of %u: %s\n",
-+	    ns / NSEC_PER_MSEC, last - completed, recoveries + 1u, GPU_RECOVERIES,
++	IOLog("SWEET GPU: [10C.1] hang after %llu ms, %u submissions lost, %u given again, recovery %u of %u: %s\n",
++	    ns / NSEC_PER_MSEC, last - completed - left, left, recoveries + 1u, GPU_RECOVERIES,
 +	    gGPUDead ? "GPU given up" : "GPU running again");
 +	if (gGPUDead) {
 +		return false;
 +	}
 +	recoveries++;
-+	gFenceSeen = last;
++	recoveredAt = mach_absolute_time();
++	givenTo = left != 0u ? last : 0u;
++	gFenceSeen = last - left;
 +	gFenceSeenAt = mach_absolute_time();
 +	gLastCtxKey = 0;        /* the next submission restores its context */
 +	return true;
@@ -3615,6 +3777,7 @@ index 0000000..7289626
 +	uint64_t fKeptBytes;
 +
 +	struct gpu_buffer *buffer(uint32_t handle);
++	PoplarGPUUserClient *fNext;             /* gGPUClients */
 +	struct gpu_buffer *newBuffer(IOMemoryDescriptor *memory, uint64_t from, uint64_t size,
 +	    uint32_t flags, uint32_t *handle);
 +	void freeBuffer(struct gpu_buffer *b);
@@ -3630,6 +3793,7 @@ index 0000000..7289626
 +	IOReturn show(const struct poplar_show *request);
 +
 +public:
++	static const uint32_t *wordsAt(uint32_t client, uint64_t address, uint32_t count);
 +	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
 +	    OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 +	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -3642,6 +3806,31 @@ index 0000000..7289626
 +};
 +
 +OSDefineMetaClassAndStructors(PoplarGPUUserClient, IOUserClient);
++
++static PoplarGPUUserClient *gGPUClients;        /* those with buffers; gGPULock */
++
++/* What a client's buffer holds there, or NULL. gGPULock is held. */
++const uint32_t *
++PoplarGPUUserClient::wordsAt(uint32_t client, uint64_t address, uint32_t count)
++{
++	for (PoplarGPUUserClient *c = gGPUClients; c != NULL; c = c->fNext) {
++		for (uint32_t i = 0; c->fClientID == client && i < GPU_BUFFERS; i++) {
++			const struct gpu_buffer *b = &c->fBuffers[i];
++
++			if (b->memory != NULL && b->kernel != NULL && address >= b->address && (address & 3u) == 0u &&
++			    address - b->address < b->size && 4ull * count <= b->size - (address - b->address)) {
++				return (const uint32_t *)(b->kernel + (address - b->address));
++			}
++		}
++	}
++	return NULL;
++}
++
++static const uint32_t *
++gpuWords(uint32_t client, uint64_t address, uint32_t words)
++{
++	return PoplarGPUUserClient::wordsAt(client, address, words);
++}
 +
 +bool
 +PoplarGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type,
@@ -3674,7 +3863,14 @@ index 0000000..7289626
 +	}
 +	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
 +	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
-+	return fBuffers != NULL && fLeft != NULL;
++	if (fBuffers == NULL || fLeft == NULL) {
++		return false;
++	}
++	IOLockLock(gGPULock);
++	fNext = gGPUClients;
++	gGPUClients = this;
++	IOLockUnlock(gGPULock);
++	return true;
 +}
 +
 +void
@@ -3827,6 +4023,16 @@ index 0000000..7289626
 +void
 +PoplarGPUUserClient::free(void)
 +{
++	if (gGPULock != NULL) {
++		IOLockLock(gGPULock);
++		for (PoplarGPUUserClient **at = &gGPUClients; *at != NULL; at = &(*at)->fNext) {
++			if (*at == this) {
++				*at = fNext;
++				break;
++			}
++		}
++		IOLockUnlock(gGPULock);
++	}
 +	if (fBuffers != NULL) {
 +		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 +		fBuffers = NULL;
@@ -4358,6 +4564,11 @@ index 0000000..7289626
 +		entry.at = mach_absolute_time();
 +		entry.pid = proc_selfpid();
 +		proc_selfname(entry.name, sizeof(entry.name));
++		for (uint32_t i = 0; i < count && i < GPU_TRACED_CMDS; i++) {
++			entry.command[i].address = addresses[i];
++			entry.command[i].words = words[i];
++			entry.command[i].what = what[i];
++		}
 +	}
 +	if ((request->flags & MSM_SUBMIT_FENCE_FD_OUT) != 0u) {
 +		request->fence_fd = -1;

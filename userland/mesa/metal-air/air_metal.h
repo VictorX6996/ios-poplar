@@ -1235,6 +1235,9 @@ void rwa_fetch_counts(struct rwa_fetch_counts *out);
 void rwa_draw_times(uint64_t *out, unsigned count);
 /* The colour attachments a pipeline writes (bits 0 to 7) and those its fragment stage reads (bits 8 to 15). */
 unsigned rwa_render_touches(const struct rwa_render *render);
+/* What a draw with it does to the picture (10C.81). Bit 0: nothing but write attachment 0. Bit 1: and that replaces all
+ * there was, wherever the draw reaches: no blending, no channel left out, no discard. */
+unsigned rwa_render_plain(const struct rwa_render *render);
 #define RWA_RENDER_TIMES 5
 void rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIMES]);
 

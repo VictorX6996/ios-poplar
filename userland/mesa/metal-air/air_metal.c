@@ -1187,6 +1187,66 @@ fbfetch_mask(nir_shader *nir)
    return mask;
 }
 
+/* whether some pixel of a draw may be left as it was, or its depth or coverage be the shader's to say; also if there is
+ * no colour to be found among its outputs */
+static bool
+discards(nir_shader *nir)
+{
+   bool colour = false;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      colour |= var->data.location == FRAG_RESULT_COLOR || var->data.location == FRAG_RESULT_DATA0;
+      if (var->data.location == FRAG_RESULT_DEPTH || var->data.location == FRAG_RESULT_STENCIL ||
+          var->data.location == FRAG_RESULT_SAMPLE_MASK)
+         return true;
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_store_output:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return !colour;
+}
+
+/* whether a stage writes anything but its outputs: a buffer (what is written into a texture is counted elsewhere) */
+static bool
+writes_elsewhere(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+
+            if (strstr(name, "ssbo") || strstr(name, "global") || strstr(name, "image") || strstr(name, "atomic")) {
+               if (!strstr(name, "load"))
+                  return true;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref &&
+                       !nir_deref_mode_is_in_set(nir_src_as_deref(intr->src[0]),
+                                                 nir_var_shader_out | nir_var_function_temp | nir_var_shader_temp)) {
+               return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static void
 lower_fbfetch(nir_shader *nir, bool software)
 {
@@ -7620,6 +7680,7 @@ struct rwa_render {
    unsigned fbfetch;
    unsigned color_writes;   /* what it may write of them: four bits each, as Gallium's colormask */
    bool stores;             /* a stage writes textures itself */
+   unsigned plain;          /* rwa_render_plain */
 
    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
     * compute state there is no threadgroup size to recompile for
@@ -9216,6 +9277,7 @@ rwa_render_create(struct rwa_device *device,
    double t_cso = render_now_ms();
    render->fbfetch = fbfetch_mask(fs);
    render->stores = fs->info.num_images != 0 || vs->info.num_images != 0;
+   render->plain = !render->stores && !writes_elsewhere(fs) && !writes_elsewhere(vs) ? discards(fs) ? 1 : 3 : 0;
    for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
       const struct air_resource *res = &render->finfo.resources[i];
       if (!res->unused && res->kind == AIR_RESOURCE_TEXTURE && res->index >= RWA_MAX_TEXTURES - 8 &&
@@ -9272,6 +9334,10 @@ rwa_render_create(struct rwa_device *device,
                                &out.color_write_masks, why, why_size))
       goto fail;
    render->color_writes = out.color_write_masks;
+   if (render->color_writes & ~0xfu)
+      render->plain = 0;
+   if (render->color_writes != 0xf || (out.blend_enabled_mask & 1) || render->fbfetch)
+      render->plain &= 1;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
@@ -10084,6 +10150,12 @@ rwa_render_touches(const struct rwa_render *render)
       if (render->color_writes >> (4 * i) & 0xf)
          mask |= 1u << i;
    return mask;
+}
+
+unsigned
+rwa_render_plain(const struct rwa_render *render)
+{
+   return render->plain;
 }
 
 /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer

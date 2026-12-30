@@ -761,6 +761,7 @@ static struct {
 	unsigned (*in_place_test)(struct rwa_device *, char *, size_t);
 	int (*texture_discard)(struct rwa_texture *);
 	unsigned (*render_touches)(const struct rwa_render *);
+	unsigned (*render_plain)(const struct rwa_render *);
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, uint8_t, char *, size_t);
 	int (*buffer_texture_copy)(struct rwa_buffer *, size_t, size_t, size_t, struct rwa_texture *, unsigned,
@@ -854,6 +855,7 @@ mesa_available(void)
 	*(void **)&mesa.in_place_test = dlsym(mesa.handle, "rwa_in_place_test");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.render_touches = dlsym(mesa.handle, "rwa_render_touches");
+	*(void **)&mesa.render_plain = dlsym(mesa.handle, "rwa_render_plain");
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
 	*(void **)&mesa.buffer_texture_copy = dlsym(mesa.handle, "rwa_buffer_texture_copy");
@@ -1239,7 +1241,7 @@ rw_panel_free(struct rwa_device *mesa_device, unsigned panel)
 			break;
 		}
 		is_free = (state & 1u << (panel - 1)) != 0;
-		if (is_free || (state & 1u << 31) == 0 || rw_ms_since(began) >= RW_PANEL_PATIENCE_MS) {
+		if (is_free || (state & 1u << 30) == 0 || rw_ms_since(began) >= RW_PANEL_PATIENCE_MS) {
 			break;
 		}
 		if (!waited && mesa.submit != NULL && mesa.submit_drop != NULL) {
@@ -6482,15 +6484,59 @@ rw_box_add(struct rw_box *box, const float m[16], const float p[4], const float 
 	return YES;
 }
 
-/* Which pixels a draw can touch. *why: what it is that cannot be told, 0 to 3. */
+/* `corner`: of two triangles, where they lie. Whether they make one upright rectangle without a gap. */
+static BOOL
+rw_box_whole(struct rw_box *box, const float corner[6][2])
+{
+	unsigned missing[2];
+
+	*box = (struct rw_box){ INFINITY, INFINITY, -INFINITY, -INFINITY, NO };
+	for (unsigned i = 0; i < 6; i++) {
+		box->x0 = MIN(box->x0, corner[i][0]);
+		box->y0 = MIN(box->y0, corner[i][1]);
+		box->x1 = MAX(box->x1, corner[i][0]);
+		box->y1 = MAX(box->y1, corner[i][1]);
+	}
+	if (!(box->x1 - box->x0 > 1) || !(box->y1 - box->y0 > 1)) {
+		return NO;
+	}
+	for (unsigned t = 0; t < 2; t++) {
+		unsigned has = 0;
+
+		for (unsigned i = 3 * t; i < 3 * t + 3; i++) {
+			const BOOL right = corner[i][0] == box->x1, low = corner[i][1] == box->y1;
+
+			if ((!right && corner[i][0] != box->x0) || (!low && corner[i][1] != box->y0)) {
+				return NO;
+			}
+			has |= 1u << (right | low << 1);
+		}
+		if (__builtin_popcount(has) != 3) {
+			return NO;
+		}
+		missing[t] = (unsigned)__builtin_ctz(~has);
+	}
+	/* (each has all corners but one, and those two lie across from each other) */
+	return (missing[0] ^ missing[1]) == 3;
+}
+
+/* Which pixels a draw can touch. `whole`: if not NULL, the rectangle it fills, .known if it is one. *why: what it is that cannot be told, 0 to 3. */
 static struct rw_box
-rw_draw_box(HakiosMetalWork *work, unsigned *why)
+rw_draw_box(HakiosMetalWork *work, unsigned *why, struct rw_box *whole)
 {
 	const struct rw_box unknown = { 0, 0, 0, 0, NO };
 	struct rw_box box = { INFINITY, INFINITY, -INFINITY, -INFINITY, NO };
 	HakiosMetalRenderPipeline *render = work->render;
 	const size_t stride = render->_cornerStride, floats = render->_cornerFloats;
 
+	float corner[6][2];
+	const BOOL strip = work->primitive == 4 && work->vertexCount == 4;
+	BOOL flat = whole != NULL && (strip || (work->primitive == 3 && work->vertexCount == 6)) && work->cullMode == 0 &&
+	    work->fillMode == 0;
+
+	if (whole != NULL) {
+		whole->known = NO;
+	}
 	*why = 0;
 	if (stride < floats * sizeof(float) || floats == 0) {
 		return unknown;
@@ -6551,6 +6597,36 @@ rw_draw_box(HakiosMetalWork *work, unsigned *why)
 			*why = 3;
 			return unknown;
 		}
+		if (flat) {
+			const float z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14] * p[3];
+			const float x = view[0] + (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12] * p[3] + 1) / 2 * view[2];
+			const float y = view[1] + (1 - (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13] * p[3])) / 2 * view[3];
+
+			/* (to 1/16 of a pixel: the same edge can come out a little different) */
+			corner[i][0] = roundf(x * 16) / 16;
+			corner[i][1] = roundf(y * 16) / 16;
+			flat = z >= 0 && z <= 1;
+		}
+	}
+	if (flat) {
+		if (strip) {
+			memcpy(corner[4], corner[2], sizeof(corner[4]));
+			memcpy(corner[5], corner[3], sizeof(corner[5]));
+			memcpy(corner[3], corner[1], sizeof(corner[3]));
+		}
+		if (rw_box_whole(whole, corner)) {
+			whole->x0 = MAX(whole->x0, view[0]);
+			whole->y0 = MAX(whole->y0, view[1]);
+			whole->x1 = MIN(whole->x1, view[0] + view[2]);
+			whole->y1 = MIN(whole->y1, view[1] + view[3]);
+			if (work->hasScissor) {
+				whole->x0 = MAX(whole->x0, (float)work->scissor[0]);
+				whole->y0 = MAX(whole->y0, (float)work->scissor[1]);
+				whole->x1 = MIN(whole->x1, (float)work->scissor[0] + work->scissor[2]);
+				whole->y1 = MIN(whole->y1, (float)work->scissor[1] + work->scissor[3]);
+			}
+			whole->known = YES;
+		}
 	}
 	if (work->hasScissor) {
 		box.x0 = MAX(box.x0, (float)work->scissor[0]);
@@ -6560,6 +6636,82 @@ rw_draw_box(HakiosMetalWork *work, unsigned *why)
 	}
 	box.known = YES;
 	return box;
+}
+
+/* metal_hidden=0: every draw is made */
+static BOOL
+rw_hidden_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		wanted = mesa.render_plain != NULL &&
+		    !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_hidden=0") != NULL);
+	}
+	return wanted != 0;
+}
+
+/*
+ * Stage 10C.81: the draws of a pass, works[from..to) without its first, that nobody sees: a later one replaces every pixel
+ * they touch before anything reads the picture. A blurred picture of CoreAnimation begins with up to five full screens of
+ * one colour, one over the other. They are taken out; how many.
+ */
+static unsigned
+rw_drop_hidden(NSMutableArray *works, NSUInteger from, NSUInteger to)
+{
+	enum { COVERS = 4 };
+	static unsigned long all, dropped;
+	static float screens;
+	struct rw_box cover[COVERS];
+	unsigned covers = 0, gone = 0, why;
+
+	for (NSUInteger i = to; i-- > from;) {
+		HakiosMetalWork *w = works[i];
+		const unsigned plain = mesa.render_plain([w->render render]);
+		struct rw_box whole = { 0, 0, 0, 0, NO }, box = { 0, 0, 0, 0, NO };
+		BOOL reads = mesa.render_touches([w->render render]) >> 8 != 0;
+
+		for (unsigned t = 0; t < w->textureCount && !reads; t++) {
+			reads = w->textures[t] != nil && w->textures[t] == w->color[0];
+		}
+		if (covers != 0 || plain == 3) {
+			box = rw_draw_box(w, &why, plain == 3 && !reads ? &whole : NULL);
+		}
+		if (covers != 0 && plain != 0 && box.known && w->clearMask == 0 && w->depth == nil) {
+			const float width = (float)MAX([w->color[0] width] >> w->colorLevel[0], 1ul);
+			const float height = (float)MAX([w->color[0] height] >> w->colorLevel[0], 1ul);
+			BOOL hidden = NO;
+
+			box.x0 = MAX(box.x0, 0);
+			box.y0 = MAX(box.y0, 0);
+			box.x1 = MIN(box.x1, width);
+			box.y1 = MIN(box.y1, height);
+			for (unsigned c = 0; c < covers && !hidden; c++) {
+				hidden = cover[c].x0 <= box.x0 && cover[c].y0 <= box.y0 && cover[c].x1 >= box.x1 && cover[c].y1 >= box.y1;
+			}
+			if (hidden) {
+				screens += MAX(box.x1 - box.x0, 0) * MAX(box.y1 - box.y0, 0) / (1125.f * 2001.f);
+				[works removeObjectAtIndex:i];
+				gone++;
+				continue;
+			}
+		}
+		if (reads) {
+			covers = 0;
+		} else if (whole.known && covers < COVERS) {
+			cover[covers++] = whole;
+		}
+	}
+	all += to - from;
+	dropped += gone;
+	if (gone != 0) {
+		RW_AGAIN("Stage 10C.81 %u draws of %lu left out, as later ones hide them; so far %lu of %lu, %.0f screens\n", gone,
+		    (unsigned long)(to - from), dropped, all, screens);
+	}
+	return gone;
 }
 
 /* works[from..to): draws of one pass, without its first */
@@ -6583,7 +6735,7 @@ rw_regroup(NSMutableArray *works, NSUInteger from, NSUInteger to)
 		unsigned why = 0;
 
 		reads[i] = mesa.render_touches([w->render render]) >> 8 != 0;
-		box[i] = rw_draw_box(w, &why);
+		box[i] = rw_draw_box(w, &why, NULL);
 		unknown[why] += !box[i].known;
 		reading += reads[i];
 		group[i] = reads[i];            /* (what was drawn before these is waited for once) */
@@ -6654,6 +6806,12 @@ rw_plan_passes(NSMutableArray *works, unsigned inPlace)
 
 			for (NSUInteger i = from; i > 0 && !bare && ((HakiosMetalWork *)works[i - 1])->blit == RW_BLIT_DISCARD; i--) {
 				bare = ((HakiosMetalWork *)works[i - 1])->blitTo == first->color[0];
+			}
+			if (rw_hidden_wanted()) {
+				const unsigned gone = rw_drop_hidden(works, from + 1, to);
+
+				to -= gone;
+				n -= gone;
 			}
 			if (rw_regroup_wanted()) {
 				rw_regroup(works, from + 1, to);        /* (the first draw brings the pass's clears) */

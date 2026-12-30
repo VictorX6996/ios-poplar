@@ -3036,10 +3036,10 @@ index 0000000..0239e42
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..a4677e3
+index 0000000..7289626
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1591 @@
+@@ -0,0 +1,1596 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -3606,7 +3606,7 @@ index 0000000..a4677e3
 +	uint64_t fBufferBytes;
 +	uint32_t fSubmits;
 +	uint32_t fStrangers;
-+	struct gpu_left fLeft[GPU_LEFT];
++	struct gpu_left *fLeft;                 /* GPU_LEFT of them: too much for the object itself */
 +	uint32_t fLeftCount;
 +	uint32_t fQueue[GPU_QUEUE_MAX];         /* the fences of what it submitted last */
 +	uint32_t fQueueAt;
@@ -3673,7 +3673,8 @@ index 0000000..a4677e3
 +		}
 +	}
 +	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
-+	return fBuffers != NULL;
++	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
++	return fBuffers != NULL && fLeft != NULL;
 +}
 +
 +void
@@ -3829,6 +3830,10 @@ index 0000000..a4677e3
 +	if (fBuffers != NULL) {
 +		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 +		fBuffers = NULL;
++	}
++	if (fLeft != NULL) {
++		IODelete(fLeft, struct gpu_left, GPU_LEFT);
++		fLeft = NULL;
 +	}
 +	IOUserClient::free();
 +}

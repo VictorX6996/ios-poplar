@@ -1139,7 +1139,14 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
  * eagl.c does that for OpenGL (panel_draw()), and this is the same for Metal: a surface of the screen's size keeps one of
  * the two for as long as there is a texture over it. A buffer that is still on the screen is not drawn into; such a
  * picture is the kernel's. All of this under the pipe's lock.
+ *
+ * Stage 10C.80: the kernel lets backboardd begin a picture while the GPU still draws the one before (SwapWait in
+ * SweetFramebuffer.cpp), if it is told that who draws waits for the buffer: 3 or 4 for the first or second. There are two
+ * surfaces and two buffers, so the buffer wanted here is then on the screen until the picture before is shown. All else
+ * of this picture is given to the GPU first; only the shrinking waits.
  */
+#define RW_PANEL_PATIENCE_MS    50
+
 #define RW_SCREEN_WIDTH         1125
 #define RW_SCREEN_HEIGHT        2001
 
@@ -1149,7 +1156,8 @@ static struct {
 	struct rwa_texture *texture[2];
 	IOSurfaceRef of[2];             /* whose picture it holds */
 	unsigned users[2];              /* textures over that surface that have been drawn into */
-	unsigned shrunk, left;
+	unsigned shrunk, left, waited;
+	uint64_t waiting;
 } rw_panels;
 
 static bool
@@ -1216,12 +1224,46 @@ rw_panel_leave(unsigned panel)
 	rw_pipe_leave();
 }
 
+/* Whether a buffer, 1 or 2, is off the screen; waits for that while the kernel has a picture on its way to take its place. */
+static bool
+rw_panel_free(struct rwa_device *mesa_device, unsigned panel)
+{
+	const uint64_t began = mach_absolute_time();
+	bool waited = false, is_free = false;
+
+	for (;;) {
+		unsigned state = 0;
+		size_t length = sizeof(state);
+
+		if (sysctlbyname("kern.poplar_panels_free", &state, &length, NULL, 0) != 0) {
+			break;
+		}
+		is_free = (state & 1u << (panel - 1)) != 0;
+		if (is_free || (state & 1u << 31) == 0 || rw_ms_since(began) >= RW_PANEL_PATIENCE_MS) {
+			break;
+		}
+		if (!waited && mesa.submit != NULL && mesa.submit_drop != NULL) {
+			void *fence = MESA(submit, mesa_device);
+
+			if (fence != NULL) {
+				MESA_VOID(submit_drop, mesa_device, fence);
+			}
+		}
+		waited = true;
+		usleep(500);
+	}
+	if (waited) {
+		rw_panels.waited++;
+		rw_panels.waiting += mach_absolute_time() - began;
+	}
+	return is_free;
+}
+
 /* `had`: the buffer this texture has already, 1 or 2, or 0. The one it has now. */
 static unsigned
-rw_panel_draw(struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
+rw_panel_draw(struct rwa_device *mesa_device, struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
 {
-	unsigned unused = 0, panel = had;
-	size_t length = sizeof(unused);
+	unsigned panel = had;
 	char why[256] = { 0 };
 
 	if (!rw_panels.on) {
@@ -1239,7 +1281,7 @@ rw_panel_draw(struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
 				CFRelease(rw_panels.of[i]);
 			}
 			rw_panels.of[i] = (IOSurfaceRef)CFRetain(surface);
-			rw_panel_tell(surface, (int)i + 1);
+			rw_panel_tell(surface, (int)i + 3);
 			rw_print("Stage 10C.68 surface %u is shrunk into buffer %u\n", IOSurfaceGetID(surface), rw_panels.id[i]);
 			panel = i + 1;
 		}
@@ -1248,7 +1290,7 @@ rw_panel_draw(struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
 		return 0;
 	}
 	rw_panels.users[panel - 1] += had == 0;
-	if (sysctlbyname("kern.poplar_panels_free", &unused, &length, NULL, 0) != 0 || (unused & 1u << (panel - 1)) == 0) {
+	if (!rw_panel_free(mesa_device, panel)) {
 		rw_panels.left++;
 	} else if (MESA(texture_shrink, texture, rw_panels.texture[panel - 1], why, sizeof(why)) != 0) {
 		rw_print("Stage 10C.68 a picture is not shrunk (%s): the CPU does it from now on\n", why);
@@ -1257,8 +1299,12 @@ rw_panel_draw(struct rwa_texture *texture, IOSurfaceRef surface, unsigned had)
 		rw_panels.shrunk++;
 	}
 	if ((rw_panels.shrunk + rw_panels.left) % 480 == 1) {
-		rw_print("Stage 10C.68 %u pictures shrunk here, %u left to the kernel, the buffer being shown\n", rw_panels.shrunk,
-		    rw_panels.left);
+		mach_timebase_info_data_t tb = { 1, 1 };
+
+		mach_timebase_info(&tb);
+		rw_print("Stage 10C.68 %u pictures shrunk here, %u left to the kernel, the buffer being shown; "
+		    "Stage 10C.80 %u waited %llu ms in all for it\n", rw_panels.shrunk, rw_panels.left, rw_panels.waited,
+		    rw_panels.waiting * tb.numer / tb.denom / 1000000ull);
 	}
 	return panel;
 }
@@ -4417,7 +4463,7 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 		if (IOSurfaceLock(_screen, 0, NULL) == 0) {     /* (its seed: before anything reads it, as eagl.c does) */
 			IOSurfaceUnlock(_screen, 0, NULL);
 		}
-		_panel = rw_panel_draw(_texture, _screen, _panel);
+		_panel = rw_panel_draw([_owner mesaDevice], _texture, _screen, _panel);
 	}
 }
 
@@ -6271,6 +6317,47 @@ rw_draw_covers(HakiosMetalWork *work, float most)
 }
 
 /*
+ * Stage 10C.80: what a run of layers with tiles over the screen is made of, as such a run is a third of the GPU's time in
+ * a blurred picture. For each draw: its pipeline, how many screens it covers, how many attachments it writes, and the
+ * sizes of what it reads. A few runs in a start.
+ */
+static void
+rw_say_run(NSArray *works, NSUInteger from, NSUInteger to, float whole)
+{
+	static unsigned said;
+	char text[400] = "";
+	size_t used = 0;
+
+	if (said >= 10) {
+		return;
+	}
+	said++;
+	for (NSUInteger i = from; i < to; i++) {
+		HakiosMetalWork *work = works[i];
+		const char *label = work->render->_traceLabel;
+		int n = snprintf(text + used, sizeof(text) - used, " %.2f x%u %s", rw_draw_covers(work, whole) / whole,
+		    __builtin_popcount(mesa.render_touches([work->render render]) & 0xff),
+		    strncmp(label, "com.apple.coreanimation.draw.", 29) == 0 ? label + 29 : label);
+
+		used = MIN(used + (n > 0 ? (size_t)n : 0), sizeof(text) - 1);
+		for (unsigned k = 0; k < work->textureCount && k < 4; k++) {
+			if (work->textures[k] != nil) {
+				n = snprintf(text + used, sizeof(text) - used, " %lux%lu", (unsigned long)[work->textures[k] width],
+				    (unsigned long)[work->textures[k] height]);
+				used = MIN(used + (n > 0 ? (size_t)n : 0), sizeof(text) - 1);
+			}
+		}
+		if (used > 240 || i + 1 == to) {
+			rw_print("Stage 10C.80 run %u, to its draw %lu of %lu:%s\n", said, (unsigned long)(i + 1 - from),
+			    (unsigned long)(to - from), text);
+			text[used = 0] = 0;
+		} else {
+			used = MIN(used + (size_t)snprintf(text + used, sizeof(text) - used, ","), sizeof(text) - 1);
+		}
+	}
+}
+
+/*
  * Marks the runs of a self-reading pass, works[from..to), that are drawn with tiles. `bare`: it does not start from what is
  * there. Says how a pass is divided, once for each kind of pass.
  */
@@ -6337,6 +6424,14 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		kinds[known++] = kind;
 		rw_print("Stage 10C.72 a pass of %ux%u%s: %lu draws, %.1f layers, %u read it, %u runs with tiles:%s\n", w, h,
 		    bare ? ", new" : "", (unsigned long)(to - from), all, reads, tiled, text);
+		for (NSUInteger i = from, end; i < to; i = end) {
+			for (end = i + 1; end < to && (((HakiosMetalWork *)works[end])->inPlace == 2) == (((HakiosMetalWork *)works[i])->inPlace == 2);) {
+				end++;
+			}
+			if (((HakiosMetalWork *)works[i])->inPlace == 2 && end - i >= 4 && w >= 1000) {
+				rw_say_run(works, i, end, whole);
+			}
+		}
 	}
 }
 

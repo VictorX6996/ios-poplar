@@ -796,6 +796,9 @@ static struct {
 	/* the same without the waiting; submit_wait alone is called without rw_pipe_lock */
 	void *(*submit)(struct rwa_device *);
 	int (*submit_wait)(struct rwa_device *, void *, char *, size_t);
+	int (*draw_time_begin)(struct rwa_device *, unsigned);
+	void (*draw_time_end)(struct rwa_device *, unsigned);
+	int (*draw_time_read)(struct rwa_device *, unsigned, unsigned long long *);
 	void (*submit_drop)(struct rwa_device *, void *);
 	void (*buffer_settle)(struct rwa_buffer *);
 	void (*draw_wait)(int);
@@ -882,6 +885,9 @@ mesa_available(void)
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
 	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
 	*(void **)&mesa.submit_wait = dlsym(mesa.handle, "rwa_submit_wait");
+	*(void **)&mesa.draw_time_begin = dlsym(mesa.handle, "rwa_draw_time_begin");
+	*(void **)&mesa.draw_time_end = dlsym(mesa.handle, "rwa_draw_time_end");
+	*(void **)&mesa.draw_time_read = dlsym(mesa.handle, "rwa_draw_time_read");
 	*(void **)&mesa.submit_drop = dlsym(mesa.handle, "rwa_submit_drop");
 	*(void **)&mesa.buffer_settle = dlsym(mesa.handle, "rwa_buffer_settle");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
@@ -2322,6 +2328,133 @@ rw_ci_guard(void)
 	});
 }
 
+/*
+ * Stage 10C.88: a block of `format` in pixels, and its bytes; 0 for one that is not known here. Metal's numbers: ASTC of 8 bits a
+ * colour is 186 to 200 (sRGB) and 204 to 218, always 16 bytes.
+ */
+static unsigned
+rw_format_block(unsigned format, unsigned block[2])
+{
+	static const uint8_t astc[15][2] = { { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 }, { 8, 8 },
+	    { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 } };
+	const unsigned kind = format >= 204 ? format - 204 : format - 186;
+
+	block[0] = block[1] = 1;
+	if (format >= 186 && kind < 15) {
+		block[0] = astc[kind][0];
+		block[1] = astc[kind][1];
+		return block[0] != 0 ? 16 : 0;
+	}
+	return format == 1 || (format >= 10 && format <= 14) ? 1 : (format >= 20 && format <= 25) || (format >= 30 && format <= 34) ||
+	    (format >= 40 && format <= 43) ? 2 : (format >= 53 && format <= 55) || (format >= 60 && format <= 65) ||
+	    (format >= 70 && format <= 74) || format == 80 || format == 81 || (format >= 90 && format <= 94) ? 4 :
+	    (format >= 103 && format <= 105) || (format >= 110 && format <= 115) ? 8 : format >= 123 && format <= 125 ? 16 : 0;
+}
+
+/* Where `level` begins, with the bytes of a row of blocks and how many rows: the levels one after another, nothing between. */
+static NSUInteger
+rw_layout_level(NSUInteger width, NSUInteger height, const unsigned block[2], unsigned bytes, NSUInteger level, NSUInteger *row,
+    NSUInteger *rows)
+{
+	NSUInteger at = 0;
+
+	for (NSUInteger l = 0;; l++) {
+		*row = (MAX(width >> l, (NSUInteger)1) + block[0] - 1) / block[0] * bytes;
+		*rows = (MAX(height >> l, (NSUInteger)1) + block[1] - 1) / block[1];
+		if (l == level) {
+			return at;
+		}
+		at += *row * *rows;
+	}
+}
+
+/*
+ * Stage 10C.88: how a texture's bytes lie in memory that a client fills before there is a texture. ImageIO stores and reads its
+ * compressed pictures through one, and without it such a picture had no bytes at all. Here the order is the plain one, which
+ * -newTextureWithBytesNoCopy: reads. The watermark is the name of the order that ImageIO writes into a file; zeros name the
+ * plain one, so that a process without a device reads the same file. (As HakiOS has it, ArcturusTextureLayout.)
+ */
+@interface HakiosMetalTextureLayout : NSObject {
+	unsigned _block[2], _bytes;
+	NSUInteger _width, _height, _levels;
+}
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor;
+@end
+
+struct rw_watermark { uint64_t name[2]; };
+
+@implementation HakiosMetalTextureLayout
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	self = [super init];
+	if (self != nil) {
+		_bytes = rw_format_block((unsigned)[descriptor pixelFormat], _block);
+		_width = [descriptor width];
+		_height = [descriptor height];
+		_levels = MAX([descriptor mipmapLevelCount], (NSUInteger)1);
+	}
+	return self;
+}
+
+- (NSUInteger)size
+{
+	NSUInteger row, rows;
+
+	return rw_layout_level(_width, _height, _block, _bytes, _levels, &row, &rows);
+}
+- (NSUInteger)alignment                               { return 64; }
+- (void)initializeTextureMemory:(void *)memory        { (void)memory; }
+- (void)finalizeTextureMemory:(void *)memory          { (void)memory; }
+- (struct rw_watermark)watermark                      { return (struct rw_watermark){ { 0, 0 } }; }
+
+/* `region` of a level, in whole blocks: from `linear` into `memory`, or the other way */
+- (void)copyLinear:(uint8_t *)linear bytesPerRow:(NSUInteger)stride memory:(uint8_t *)memory into:(BOOL)into slice:(NSUInteger)slice
+	     level:(NSUInteger)level region:(MTLRegion)region
+{
+	NSUInteger row, rows;
+
+	if (slice != 0 || level >= _levels || region.origin.z != 0 || region.size.depth > 1 || region.origin.x % _block[0] != 0 ||
+	    region.origin.y % _block[1] != 0 || linear == NULL || memory == NULL) {
+		RW_AGAIN("Stage 10C.88 a texture layout's copy refused: %lux%lu at %lu,%lu of level %lu, slice %lu\n",
+		    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
+		    (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)slice);
+		return;
+	}
+	const NSUInteger at = rw_layout_level(_width, _height, _block, _bytes, level, &row, &rows);
+	const NSUInteger x = region.origin.x / _block[0] * _bytes, y = region.origin.y / _block[1];
+
+	if (x >= row || y >= rows) {
+		return;
+	}
+	const NSUInteger wide = MIN((region.size.width + _block[0] - 1) / _block[0] * _bytes, row - x);
+	const NSUInteger down = MIN((region.size.height + _block[1] - 1) / _block[1], rows - y);
+
+	for (NSUInteger i = 0; i < down; i++) {
+		uint8_t *mine = memory + at + (y + i) * row + x, *theirs = linear + i * stride;
+
+		memcpy(into ? mine : theirs, into ? theirs : mine, wide);
+	}
+}
+
+- (void)copyFromLinearBytes:(const void *)linear linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)stride
+	linearBytesPerImage:(NSUInteger)image toTextureMemory:(void *)memory textureSlice:(NSUInteger)slice
+	       textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region
+{
+	(void)image;
+	[self copyLinear:linear != NULL ? (uint8_t *)linear + offset : NULL bytesPerRow:stride memory:memory into:YES slice:slice
+	    level:level region:region];
+}
+
+- (void)copyFromTextureMemory:(const void *)memory textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level
+		textureRegion:(MTLRegion)region toLinearBytes:(void *)linear linearOffset:(NSUInteger)offset
+	    linearBytesPerRow:(NSUInteger)stride linearBytesPerImage:(NSUInteger)image
+{
+	(void)image;
+	[self copyLinear:linear != NULL ? (uint8_t *)linear + offset : NULL bytesPerRow:stride memory:(uint8_t *)memory into:NO
+	    slice:slice level:level region:region];
+}
+@end
+
 @implementation PoplarMetalDevice
 
 + (void)load
@@ -2338,16 +2471,22 @@ rw_metal_wanted_here(void)
 	const char *me = getprogname();
 	if (!me || sysctlbyname("kern.bootargs", args, &size, NULL, 0))
 		return NO;
-	BOOL enabled = NO, web = NO;
+	BOOL enabled = NO, web = NO, unwatched = NO;
 	char *rest = args, *arg;
 	while ((arg = strsep(&rest, " \t")) != NULL) {
 		if (!strcmp(arg, "metal=1")) enabled = YES;
 		if (!strcmp(arg, "metal_webgl=1")) web = YES;
+		if (!strcmp(arg, "metal_watch=0")) unwatched = YES;
 	}
 	/* the whole screen (Stage 10C.67): libpoplar-inject says at each start whether it is Metal's turn (metal_turn()) */
 	if (!strcmp(me, "backboardd")) {
 		const char *turn = getenv("POPLAR_METAL_CA");
 		return enabled && turn != NULL && !strcmp(turn, "1");
+	}
+	/* Stage 10C.88: the Watch app and the two that make its faces' pictures. Without a device ImageIO cannot store or read
+	 * such a picture, and the faces were magenta. metal_watch=0: none, as before. */
+	if (!strcmp(me, "Bridge") || !strcmp(me, "NTKFaceSnapshotService") || !strcmp(me, "nanotimekitcompaniond")) {
+		return enabled && !unwatched;
 	}
 	return enabled && (!strcmp(me, "Weather") || !strcmp(me, "Maps") ||
 	    !strcmp(me, "com.apple.MapKit.SnapshotService") || !strcmp(me, "gl_test") || (web && !strcmp(me, "com.apple.WebKit.GPU")));
@@ -3028,22 +3167,24 @@ static NSData *rw_function_air(id function);
  * which is what setProtectionOptions: did to the window server and what the first of these just
  * did to mediaserverd.
  *
- * A texture LAYOUT answers bytes-per-row, image stride, size and alignment for a descriptor
- * without allocating anything, so CoreAnimation can size an IOSurface before it has a texture.
- * nil is the honest answer rather than a measured one: CA::Render::new_mtl_texture_layout hands
- * our result straight back to its own caller, and that caller is in no other image of this cache,
- * so whether a nil is tolerated is unknown. If the log says it is not, the next step is a small
- * object over the arithmetic -newTextureWithDescriptor: below already does.
+ * A texture LAYOUT says how a texture's bytes are to lie in memory that a client fills ahead of the texture
+ * (HakiosMetalTextureLayout).
  */
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
 			isHeapOrBufferBacked:(BOOL)backed
 {
-	(void)descriptor;
+	unsigned block[2], bytes = rw_format_block((unsigned)[descriptor pixelFormat], block);
+
 	(void)backed;
-	RW_ONCE("PoplarMetal: a texture layout was asked for and this driver has none to give; "
-		"CoreAnimation sizes a surface with it before any texture exists, and nil is the "
-		"answer until a boot says nil is not tolerated\n");
-	return nil;
+	if (bytes == 0 || ([descriptor textureType] != MTLTextureType2D && [descriptor textureType] != MTLTextureType1D) ||
+	    [descriptor arrayLength] > 1 || [descriptor depth] > 1) {
+		RW_AGAIN("Stage 10C.88 no texture layout for format %lu, type %lu\n", (unsigned long)[descriptor pixelFormat],
+		    (unsigned long)[descriptor textureType]);
+		return nil;
+	}
+	RW_AGAIN("Stage 10C.88 a texture layout: format %lu, %lux%lu, %lu levels\n", (unsigned long)[descriptor pixelFormat],
+	    (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor mipmapLevelCount]);
+	return [[HakiosMetalTextureLayout alloc] initWithDescriptor:descriptor];
 }
 
 /*
@@ -3074,31 +3215,50 @@ static NSData *rw_function_air(id function);
 }
 
 /*
- * A texture over memory the CALLER allocated, which CoreAnimation's update_texture stores and
- * uses (docs/metal.md 10.48, selector 5 of the class-declared list). It is answered by name
- * rather than left unrecognized, because an unrecognized selector is terminate() and a named nil
- * is a line in the log -- mediaserverd died 43 times on the one above this before it was
- * answered at all.
- *
- * nil and not a texture, because the contract has no call for it. rwa_texture_from_surface takes
- * an IOSurface, which the kernel hands over as a buffer (kHakiosSurface); a bare pointer into
- * the caller's address space is a different import, and a texture made by copying instead would
- * be wrong in a way nothing would report: the caller writes to its own pages and expects the
- * texture to change.
+ * A texture over memory the CALLER allocated. The GPU cannot be given that memory, so it is copied: right for a picture that is
+ * complete when it is handed over, as the ones in the order of -newTextureLayoutWithDescriptor: are. The deallocator is run
+ * when the texture goes. Anything else than such a picture is refused, as its writer may count on the texture to follow.
  */
 - (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes;
-	(void)length;
-	(void)descriptor;
-	(void)deallocator;
-	RW_ONCE("PoplarMetal: a texture over the caller's own memory was asked for, and the "
-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
-		"instead would be worse than nil: the caller writes to its pages and expects the "
-		"texture to follow\n");
-	return nil;
+	const unsigned format = (unsigned)[descriptor pixelFormat];
+	unsigned block[2];
+	const unsigned size = rw_format_block(format, block);
+	const NSUInteger levels = MAX([descriptor mipmapLevelCount], (NSUInteger)1);
+	const NSUInteger width = [descriptor width], height = [descriptor height];
+	NSUInteger row, rows;
+	const NSUInteger needs = size != 0 ? rw_layout_level(width, height, block, size, levels, &row, &rows) : 0;
+
+	RW_AGAIN("Stage 10C.88 a picture in the caller's memory: format %u, %lux%lu, %lu levels, %lu bytes, %lu needed\n", format,
+	    (unsigned long)width, (unsigned long)height, (unsigned long)levels, (unsigned long)length, (unsigned long)needs);
+	if (bytes == NULL || size == 0 || length < needs || [descriptor textureType] != MTLTextureType2D ||
+	    [descriptor arrayLength] > 1 || (block[0] == 1 && levels == 1)) {
+		return nil;
+	}
+	id texture = [self newTextureWithDescriptor:descriptor];
+
+	if (texture == nil) {
+		return nil;
+	}
+	for (NSUInteger level = 0; level < levels; level++) {
+		const NSUInteger at = rw_layout_level(width, height, block, size, level, &row, &rows);
+
+		[texture replaceRegion:MTLRegionMake2D(0, 0, MAX(width >> level, (NSUInteger)1), MAX(height >> level, (NSUInteger)1))
+			   mipmapLevel:level withBytes:(const uint8_t *)bytes + at bytesPerRow:row];
+	}
+	if (deallocator != NULL) {
+		HakiosMetalDeallocNote *note = [HakiosMetalDeallocNote new];
+
+		note->_block = [deallocator copy];
+		note->_bytes = bytes;
+		note->_length = length;
+		objc_setAssociatedObject(texture, @selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:), note,
+		    OBJC_ASSOCIATION_RETAIN);
+		[note release];
+	}
+	return texture;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -4829,8 +4989,21 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 			       (unsigned)region.origin.z };
 	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
 			     (unsigned)region.size.depth };
+	unsigned block[2], blockBytes = rw_format_block(_shape.pixel_format, block);
 
 	(void)image;
+	if (block[0] > 1 && level == 0 && bytes != NULL && stride != 0) {
+		/* Stage 10C.88: a block of zeros is none that ASTC knows, and is drawn magenta */
+		const NSUInteger wide = MIN((size[0] + block[0] - 1) / block[0], stride / blockBytes), down = (size[1] + block[1] - 1) / block[1];
+		static const uint8_t none[16];
+		NSUInteger empty = 0;
+
+		for (NSUInteger i = 0; i < 64; i++) {
+			empty += memcmp((const uint8_t *)bytes + i * down / 64 * stride + (i * 7 % 64) * wide / 64 * blockBytes, none, 16) == 0;
+		}
+		RW_AGAIN("Stage 10C.88 a compressed picture: format %u, %ux%u, row %lu, %lu of 64 blocks empty\n", _shape.pixel_format,
+		    size[0], size[1], (unsigned long)stride, (unsigned long)empty);
+	}
 	rw_pipe_enter();
 	if (MESA(texture_write, _texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
@@ -6450,60 +6623,6 @@ rw_say_run(NSArray *works, NSUInteger from, NSUInteger to, float whole)
 }
 
 /*
- * Stage 10C.87: a run with a video's picture over half the screen or more. In fullscreen that is 7 draws, 10 ms of GPU in
- * memory, too few layers for tiles by the limits above. Its picture lies sideways in memory: drawn row by row over the whole
- * screen each pixel is in another row of it, in a tile they are near each other. Whether that is the reason is NOT known, so
- * for two minutes both ways take turns, 10 s each, and the kernel's times by kind of pass tell; then with tiles.
- * metal_vtiles=0: by the limits, as before.
- */
-#define RW_VIDEO_TURNS          12u
-
-static BOOL
-rw_video_tiles(NSArray *works, NSUInteger from, NSUInteger to, float whole, float layers)
-{
-	static mach_timebase_info_data_t tb;
-	static int wanted = -1;
-	static uint64_t began;
-	static unsigned turn = ~0u;
-	BOOL video = NO;
-
-	if (wanted < 0) {
-		char args[1024] = { 0 };
-		size_t size = sizeof(args) - 1;
-
-		mach_timebase_info(&tb);
-		wanted = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_vtiles=0") != NULL);
-	}
-	for (NSUInteger i = from; i < to && !video && wanted; i++) {
-		HakiosMetalWork *work = works[i];
-
-		for (unsigned t = 0; t < work->textureCount && !video; t++) {
-			id texture = work->textures[t];
-
-			/* (the brightness of a '420v' or '420f') */
-			video = texture != nil && [texture pixelFormat] == MTLPixelFormatR8Unorm &&
-			    [texture isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)texture surfaceID] != 0 &&
-			    rw_draw_covers(work, whole) >= whole / 2;
-		}
-	}
-	if (!video) {
-		return NO;
-	}
-	const uint64_t now = mach_absolute_time();
-
-	began = began ?: now;
-	const unsigned at = (unsigned)MIN((now - began) * tb.numer / tb.denom / 10000000000ull, (uint64_t)RW_VIDEO_TURNS);
-	const BOOL tiles = at % 2 == 0;
-
-	if (at != turn) {
-		turn = at;
-		rw_print("Stage 10C.87 a video over the screen, %lu draws, %.1f layers: %s from now on, turn %u of %u\n",
-		    (unsigned long)(to - from), layers, tiles ? "WITH TILES" : "in memory", at, RW_VIDEO_TURNS);
-	}
-	return tiles;
-}
-
-/*
  * Marks the runs of a self-reading pass, works[from..to), that are drawn with tiles. `bare`: it does not start from what is
  * there. Says how a pass is divided, once for each kind of pass.
  */
@@ -6542,8 +6661,7 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		/* (every attachment that is drawn into is loaded and stored) */
 		const float bound = touched > 1 ? 32 - __builtin_clz(touched) : 1;
 		const BOOL tiles = !self && covers >= RW_RUN_PIXELS &&
-		    (covers >= whole * (bound > 1 ? RW_RUN_LAYERS_TWO : bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS) ||
-		    rw_video_tiles(works, part, end, whole, covers / whole));
+		    covers >= whole * (bound > 1 ? RW_RUN_LAYERS_TWO : bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS);
 
 		for (NSUInteger i = part; i < end && tiles; i++) {
 			((HakiosMetalWork *)works[i])->inPlace = 2;
@@ -7218,200 +7336,102 @@ rw_spent_wanted(void)
 }
 
 /*
- * Stage 10C.87: where the time goes when many small pictures are drawn for one of the screen (the shadows over a video, 120
- * passes a picture, 20 to 28 ms). For 20 ms after a commit of so many draws a thread looks once a millisecond where the
- * drawing one is. Each address of its stack counts once a look: `d` this driver, `a` its library, `c` Apple's cache. Three
- * times RW_LOOKS looks a boot. metal_look=0: never.
+ * Stage 10C.88: what each larger draw costs the GPU in a picture with a video in it: 13 ms in fullscreen, and the video's own draw
+ * is only 1.5 of them. One commit every 5 s, RW_COST_TIMES of a fullscreen video and as many of a smaller one, in a start.
+ * The GPU waits after each draw that is timed. Read a second later. All under rw_pipe_lock.
  */
-#define RW_LOOK_DRAWS   90
-#define RW_LOOKS        1500
-#define RW_LOOK_DEEP    40
-#define RW_LOOK_ROOM    4096            /* (a power of two) */
+#define RW_COST_DRAWS   64u             /* (RWA_DRAW_TIMES) */
+#define RW_COST_TIMES   6u
+#define RW_COST_PIXELS  40000.0f        /* smaller draws are not timed */
 
 static struct {
-	semaphore_t wake;
-	thread_act_t thread;
-	uintptr_t low, high, driver, driver_end, library, library_end, cache, cache_end;
-	uint64_t until;
-	unsigned looks, rounds, lost;
-	int on;                         /* 0: not begun, 1: it looks, -1: never */
-	struct { uintptr_t at; unsigned count; } seen[RW_LOOK_ROOM];
-} rw_look;
+	uint64_t at;
+	unsigned draws, rest, taken[2];
+	BOOL whole;
+	char what[RW_COST_DRAWS][120];
+} rw_cost;
 
-static bool
-rw_look_image(const void *address, uintptr_t *begins, uintptr_t *ends)
+/* Whether the draws of this commit are timed. */
+static BOOL
+rw_cost_begin(NSArray *works)
 {
-	Dl_info info;
+	BOOL video = NO, whole = NO;
 
-	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fbase == NULL) {
-		return false;
+	if (mesa.draw_time_begin == NULL || mesa.draw_time_end == NULL || mesa.draw_time_read == NULL || rw_cost.draws != 0 ||
+	    (rw_cost.taken[0] >= RW_COST_TIMES && rw_cost.taken[1] >= RW_COST_TIMES) || (rw_cost.at != 0 && rw_ms_since(rw_cost.at) < 5000)) {
+		return NO;
 	}
-	const struct mach_header_64 *header = info.dli_fbase;
-	const uint8_t *command = (const uint8_t *)(header + 1);
+	for (HakiosMetalWork *work in works) {
+		for (unsigned t = 0; work->render != nil && t < work->textureCount; t++) {
+			id texture = work->textures[t];
 
-	for (uint32_t i = 0; i < header->ncmds; i++, command += ((const struct load_command *)command)->cmdsize) {
-		const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+			/* (the brightness of a '420v' or '420f') */
+			if (texture != nil && [texture pixelFormat] == MTLPixelFormatR8Unorm &&
+			    [texture isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)texture surfaceID] != 0) {
+				const float all = (float)[work->color[0] width] * [work->color[0] height];
 
-		if (segment->cmd == LC_SEGMENT_64 && strcmp(segment->segname, "__TEXT") == 0) {
-			*begins = (uintptr_t)header;
-			*ends = *begins + segment->vmsize;
-			return true;
+				video = YES;
+				whole |= all > 1000000 && rw_draw_covers(work, all) >= all / 2;
+			}
 		}
 	}
-	return false;
+	if (!video || rw_cost.taken[whole] >= RW_COST_TIMES) {
+		return NO;
+	}
+	rw_cost.at = mach_absolute_time();
+	rw_cost.taken[whole]++;
+	rw_cost.whole = whole;
+	rw_cost.rest = 0;
+	return YES;
+}
+
+/* YES: this draw is timed, and rwa_draw_time_end() is to follow it for the slot rw_cost.draws, which then counts up */
+static BOOL
+rw_cost_draw(HakiosMetalWork *work, struct rwa_device *device)
+{
+	const unsigned w = (unsigned)[work->color[0] width] >> work->colorLevel[0], h = (unsigned)[work->color[0] height] >> work->colorLevel[0];
+	const float covers = rw_draw_covers(work, (float)w * h);
+	const char *label = work->render->_traceLabel;
+	id read = work->textureCount != 0 ? work->textures[0] : nil;
+
+	if (rw_cost.draws >= RW_COST_DRAWS || covers < RW_COST_PIXELS || mesa.draw_time_begin(device, rw_cost.draws) != 0) {
+		rw_cost.rest++;
+		return NO;
+	}
+	snprintf(rw_cost.what[rw_cost.draws], sizeof(rw_cost.what[0]), "%.2f of %ux%u%s %s reads %lux%lu f%lu", covers / ((float)w * h), w, h,
+	    work->inPlace == 2 ? " T" : work->inPlace == 1 ? " m" : "", strncmp(label, "com.apple.coreanimation.draw.", 29) == 0 ? label + 29 : label,
+	    (unsigned long)[read width], (unsigned long)[read height], (unsigned long)[read pixelFormat]);
+	return YES;
 }
 
 static void
-rw_look_count(uintptr_t at)
+rw_cost_say(struct rwa_device *device)
 {
-	unsigned place = (unsigned)((at >> 2) * 0x9e3779b1u) % RW_LOOK_ROOM;
+	unsigned long long ns[RW_COST_DRAWS], all = 0;
+	char text[480];
+	size_t used = 0;
 
-	for (unsigned i = 0; i < 64; i++, place = (place + 1) % RW_LOOK_ROOM) {
-		if (rw_look.seen[place].at == at || rw_look.seen[place].at == 0) {
-			rw_look.seen[place].at = at;
-			rw_look.seen[place].count++;
-			return;
-		}
-	}
-	rw_look.lost++;
-}
-
-static void
-rw_look_once(void)
-{
-	arm_thread_state64_t state;
-	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-	uintptr_t at[RW_LOOK_DEEP];
-	unsigned n = 0;
-
-	/* (nothing here may need a lock: the thread that is stopped may hold it) */
-	if (thread_suspend(rw_look.thread) != KERN_SUCCESS) {
+	if (rw_cost.draws == 0 || rw_ms_since(rw_cost.at) < 1000) {
 		return;
 	}
-	if (thread_get_state(rw_look.thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
-		uintptr_t from = arm_thread_state64_get_sp(state), frame = arm_thread_state64_get_fp(state);
+	for (unsigned i = 0; i < rw_cost.draws; i++) {
+		if (mesa.draw_time_read(device, i, &ns[i]) != 0) {
+			return;                 /* (not done yet: the next commit asks again) */
+		}
+		all += ns[i];
+	}
+	rw_print("Stage 10C.88 a picture with a video%s: %u draws timed, %llu us together, %u smaller ones not\n",
+	    rw_cost.whole ? " over the screen" : "", rw_cost.draws, all / 1000, rw_cost.rest);
+	for (unsigned i = 0; i < rw_cost.draws; i++) {
+		const int n = snprintf(text + used, sizeof(text) - used, " [%u] %llu us %s;", i, ns[i] / 1000, rw_cost.what[i]);
 
-		at[n++] = arm_thread_state64_get_pc(state);
-		while (n < RW_LOOK_DEEP && from >= rw_look.low && frame >= from && frame % 8 == 0 && frame <= rw_look.high - 16) {
-			at[n++] = ((const uintptr_t *)frame)[1];
-			from = frame + 16;
-			frame = ((const uintptr_t *)frame)[0];
+		used = MIN(used + (n > 0 ? (size_t)n : 0), sizeof(text) - 1);
+		if (used > 300 || i + 1 == rw_cost.draws) {
+			rw_print("Stage 10C.88 draws:%s\n", text);
+			used = 0;
 		}
 	}
-	(void)thread_resume(rw_look.thread);
-	for (unsigned i = 0; i < n; i++) {
-		unsigned k = 0;
-
-		while (k < i && at[k] != at[i]) {
-			k++;
-		}
-		if (k == i && at[i] != 0) {
-			rw_look_count(at[i]);
-		}
-	}
-	rw_look.looks += n != 0;
-}
-
-static void
-rw_look_say(void)
-{
-	char line[256];
-	int length = 0;
-
-	rw_print("Stage 10C.87 look %u: %u looks at commits of %u draws and more, %u places lost; address:looks, most first\n",
-	    ++rw_look.rounds, rw_look.looks, RW_LOOK_DRAWS, rw_look.lost);
-	for (unsigned said = 0; said < 160; said++) {
-		unsigned best = 0;
-
-		for (unsigned i = 1; i < RW_LOOK_ROOM; i++) {
-			best = rw_look.seen[i].count > rw_look.seen[best].count ? i : best;
-		}
-		const uintptr_t at = rw_look.seen[best].at;
-
-		if (rw_look.seen[best].count < 8) {
-			break;
-		}
-		const char kind = at >= rw_look.driver && at < rw_look.driver_end ? 'd' : at >= rw_look.library && at < rw_look.library_end ?
-		    'a' : at >= rw_look.cache && at < rw_look.cache_end ? 'c' : '?';
-		const uintptr_t base = kind == 'd' ? rw_look.driver : kind == 'a' ? rw_look.library : kind == 'c' ? rw_look.cache : 0;
-
-		length += snprintf(line + length, sizeof(line) - (size_t)length, " %c%lx:%u", kind, (unsigned long)(at - base),
-		    rw_look.seen[best].count);
-		rw_look.seen[best].count = 0;
-		if (said % 8 == 7) {
-			rw_print("Stage 10C.87 at%s\n", line);
-			length = 0;
-		}
-	}
-	if (length != 0) {
-		rw_print("Stage 10C.87 at%s\n", line);
-	}
-	memset(rw_look.seen, 0, sizeof(rw_look.seen));
-	rw_look.looks = rw_look.lost = 0;
-}
-
-static void *
-rw_look_thread(void *unused)
-{
-	mach_timebase_info_data_t tb = { 1, 1 };
-
-	(void)unused;
-	mach_timebase_info(&tb);
-	while (rw_look.rounds < 3) {
-		(void)semaphore_wait(rw_look.wake);
-		while (mach_absolute_time() < __atomic_load_n(&rw_look.until, __ATOMIC_ACQUIRE) && rw_look.looks < RW_LOOKS) {
-			mach_wait_until(mach_absolute_time() + 1000000ull * tb.denom / tb.numer);
-			rw_look_once();
-		}
-		if (rw_look.looks >= RW_LOOKS) {
-			rw_look_say();
-		}
-	}
-	return NULL;
-}
-
-/* A commit of `draws`, by the thread that calls. Under rw_pipe_lock. */
-static void
-rw_look_commit(unsigned draws)
-{
-	static mach_timebase_info_data_t tb;
-
-	if (draws < RW_LOOK_DRAWS || rw_look.on < 0) {
-		return;
-	}
-	if (rw_look.on == 0) {
-		char args[1024] = { 0 };
-		size_t size = sizeof(args) - 1, length = 0;
-		const void *(*range)(size_t *) = (const void *(*)(size_t *))dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
-		pthread_attr_t attributes;
-		pthread_t thread;
-
-		rw_look.on = -1;
-		mach_timebase_info(&tb);
-		if (strcmp(getprogname(), "backboardd") != 0 || range == NULL ||
-		    (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_look=0") != NULL) ||
-		    !rw_look_image((const void *)&rw_look_commit, &rw_look.driver, &rw_look.driver_end) ||
-		    !rw_look_image(dlsym(mesa.handle, "rwa_submit"), &rw_look.library, &rw_look.library_end) ||
-		    semaphore_create(mach_task_self(), &rw_look.wake, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
-			return;
-		}
-		rw_look.cache = (uintptr_t)range(&length);
-		rw_look.cache_end = rw_look.cache + length;
-		rw_look.thread = pthread_mach_thread_np(pthread_self());
-		rw_look.high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
-		rw_look.low = rw_look.high - pthread_get_stacksize_np(pthread_self());
-		pthread_attr_init(&attributes);
-		pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-		if (pthread_create(&thread, &attributes, rw_look_thread, NULL) == 0) {
-			rw_look.on = 1;
-		}
-		pthread_attr_destroy(&attributes);
-	}
-	if (rw_look.on == 1 && rw_look.thread == pthread_mach_thread_np(pthread_self())) {
-		__atomic_store_n(&rw_look.until, mach_absolute_time() + 20000000ull * tb.denom / tb.numer, __ATOMIC_RELEASE);
-		(void)semaphore_signal(rw_look.wake);
-	}
+	rw_cost.draws = 0;
 }
 
 static int rw_changes_step;             /* rw_changes_look(): 1: the next commit is kept, 2: the one after it is compared */
@@ -7598,6 +7618,10 @@ rw_changes_look(NSArray *all)
 	}
 	const uint64_t planned = mach_absolute_time();
 	uint64_t drawing = 0;
+	if (timed) {
+		rw_cost_say([[_queue device] mesaDevice]);
+	}
+	const BOOL costs = timed && draws != 0 && rw_cost_begin(_work);
 
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
@@ -7633,7 +7657,12 @@ rw_changes_look(NSArray *all)
 		if (work->render != nil) {
 			const uint64_t from = timed ? mach_absolute_time() : 0;
 
+			const BOOL cost = costs && rw_cost_draw(work, [[_queue device] mesaDevice]);
+
 			(void)[self runDraw:work why:why size:sizeof(why)];   /* (a draw that fails is said and skipped) */
+			if (cost) {
+				mesa.draw_time_end([[_queue device] mesaDevice], rw_cost.draws++);
+			}
 			drawing += timed ? mach_absolute_time() - from : 0;
 			continue;
 		}
@@ -7783,7 +7812,6 @@ rw_changes_look(NSArray *all)
 			rw_spent.ended = cpu;
 		}
 		rw_spent_say(now);
-		rw_look_commit(draws);
 	}
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);

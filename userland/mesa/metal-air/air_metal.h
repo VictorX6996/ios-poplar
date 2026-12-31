@@ -699,6 +699,12 @@ int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
  */
 void *rwa_submit(struct rwa_device *device);
 int rwa_submit_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
+
+/* Stage 10C.88: the GPU's time for what is drawn between begin and end (-1: it cannot be told), read once the work is done. */
+#define RWA_DRAW_TIMES  64u
+int rwa_draw_time_begin(struct rwa_device *device, unsigned slot);
+void rwa_draw_time_end(struct rwa_device *device, unsigned slot);
+int rwa_draw_time_read(struct rwa_device *device, unsigned slot, unsigned long long *ns);
 void rwa_submit_drop(struct rwa_device *device, void *fence);
 /* Wait if the GPU was told to write this buffer: for a caller about to read it through rwa_buffer_map. */
 void rwa_buffer_settle(struct rwa_buffer *buffer);

@@ -2336,6 +2336,35 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
    { 252, "MTLPixelFormatDepth32Float",    PIPE_FORMAT_Z32_FLOAT },
    { 253, "MTLPixelFormatStencil8",        PIPE_FORMAT_S8_UINT },
    { 260, "MTLPixelFormatDepth32Float_Stencil8", PIPE_FORMAT_Z32_FLOAT_S8X24_UINT },
+   /* Stage 10C.88: compressed pictures in blocks of 16 bytes, for shaders to read only */
+   { 186, "MTLPixelFormatASTC_4x4_sRGB", PIPE_FORMAT_ASTC_4x4_SRGB },
+   { 187, "MTLPixelFormatASTC_5x4_sRGB", PIPE_FORMAT_ASTC_5x4_SRGB },
+   { 188, "MTLPixelFormatASTC_5x5_sRGB", PIPE_FORMAT_ASTC_5x5_SRGB },
+   { 189, "MTLPixelFormatASTC_6x5_sRGB", PIPE_FORMAT_ASTC_6x5_SRGB },
+   { 190, "MTLPixelFormatASTC_6x6_sRGB", PIPE_FORMAT_ASTC_6x6_SRGB },
+   { 192, "MTLPixelFormatASTC_8x5_sRGB", PIPE_FORMAT_ASTC_8x5_SRGB },
+   { 193, "MTLPixelFormatASTC_8x6_sRGB", PIPE_FORMAT_ASTC_8x6_SRGB },
+   { 194, "MTLPixelFormatASTC_8x8_sRGB", PIPE_FORMAT_ASTC_8x8_SRGB },
+   { 195, "MTLPixelFormatASTC_10x5_sRGB", PIPE_FORMAT_ASTC_10x5_SRGB },
+   { 196, "MTLPixelFormatASTC_10x6_sRGB", PIPE_FORMAT_ASTC_10x6_SRGB },
+   { 197, "MTLPixelFormatASTC_10x8_sRGB", PIPE_FORMAT_ASTC_10x8_SRGB },
+   { 198, "MTLPixelFormatASTC_10x10_sRGB", PIPE_FORMAT_ASTC_10x10_SRGB },
+   { 199, "MTLPixelFormatASTC_12x10_sRGB", PIPE_FORMAT_ASTC_12x10_SRGB },
+   { 200, "MTLPixelFormatASTC_12x12_sRGB", PIPE_FORMAT_ASTC_12x12_SRGB },
+   { 204, "MTLPixelFormatASTC_4x4_LDR", PIPE_FORMAT_ASTC_4x4 },
+   { 205, "MTLPixelFormatASTC_5x4_LDR", PIPE_FORMAT_ASTC_5x4 },
+   { 206, "MTLPixelFormatASTC_5x5_LDR", PIPE_FORMAT_ASTC_5x5 },
+   { 207, "MTLPixelFormatASTC_6x5_LDR", PIPE_FORMAT_ASTC_6x5 },
+   { 208, "MTLPixelFormatASTC_6x6_LDR", PIPE_FORMAT_ASTC_6x6 },
+   { 210, "MTLPixelFormatASTC_8x5_LDR", PIPE_FORMAT_ASTC_8x5 },
+   { 211, "MTLPixelFormatASTC_8x6_LDR", PIPE_FORMAT_ASTC_8x6 },
+   { 212, "MTLPixelFormatASTC_8x8_LDR", PIPE_FORMAT_ASTC_8x8 },
+   { 213, "MTLPixelFormatASTC_10x5_LDR", PIPE_FORMAT_ASTC_10x5 },
+   { 214, "MTLPixelFormatASTC_10x6_LDR", PIPE_FORMAT_ASTC_10x6 },
+   { 215, "MTLPixelFormatASTC_10x8_LDR", PIPE_FORMAT_ASTC_10x8 },
+   { 216, "MTLPixelFormatASTC_10x10_LDR", PIPE_FORMAT_ASTC_10x10 },
+   { 217, "MTLPixelFormatASTC_12x10_LDR", PIPE_FORMAT_ASTC_12x10 },
+   { 218, "MTLPixelFormatASTC_12x12_LDR", PIPE_FORMAT_ASTC_12x12 },
 };
 
 /* Whether a format carries each aspect, asked of Mesa's own description rather than of
@@ -2479,8 +2508,8 @@ pixel_format_refusal(unsigned f)
       return "one of the EAC or ETC2 compressed formats, whose texels come in blocks this "
              "library cannot make";
    if (f >= 186 && f <= 236)
-      return "one of the ASTC compressed formats, whose texels come in blocks this library "
-             "cannot make";
+      return "one of the ASTC compressed formats with a high dynamic range, which this GPU is "
+             "not known to read (those of 8 bits a colour are served)";
    if (f == 240 || f == 241)
       return "one of Metal's packed 4:2:2 video formats (GBGR422, BGRG422), where one block "
              "holds two texels and a region in texels is not a region in bytes";
@@ -2797,6 +2826,16 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    }
    if (depth_stencil)
       write = false;
+   if (util_format_is_compressed(fmt->pipe)) {
+      if (import || shape->type == RWA_TYPE_3D || shape->type == RWA_TYPE_1D || shape->type == RWA_TYPE_1D_ARRAY ||
+          (usage & RWA_USAGE_SHADER_WRITE)) {
+         say(why, why_size, "a %s of %s%s%s: a compressed picture is 2D, in memory of its own, and only read",
+             type_name, fmt->name, import ? " over an IOSurface" : "",
+             usage & RWA_USAGE_SHADER_WRITE ? " with MTLTextureUsageShaderWrite" : "");
+         return NULL;
+      }
+      write = false;
+   }
 
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
@@ -3026,6 +3065,11 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
       say(why, why_size, "a view in %s of a texture whose texels are another size", fmt->name);
       return NULL;
    }
+   if (util_format_get_blockwidth(fmt->pipe) != util_format_get_blockwidth(of->res->format) ||
+       util_format_get_blockheight(fmt->pipe) != util_format_get_blockheight(of->res->format)) {
+      say(why, why_size, "a view in %s of a texture whose blocks are another size", fmt->name);
+      return NULL;
+   }
    struct rwa_texture *t = calloc(1, sizeof(*t));
    if (!t)
       return NULL;
@@ -3102,9 +3146,20 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
       say(why, why_size, "a region of %ux%ux%u texels has no texels in it", s[0], s[1], s[2]);
       return false;
    }
+   /* (of a compressed picture whole blocks, or up to its edge; the edge's block may be named as a whole one) */
+   const unsigned bw = util_format_get_blockwidth(res->format), bh = util_format_get_blockheight(res->format);
+   if (o[0] + s[0] > w && o[0] + s[0] <= util_align_npot(w, bw))
+      s[0] = w - MIN2(o[0], w - 1);
+   if (o[1] + s[1] > h && o[1] + s[1] <= util_align_npot(h, bh))
+      s[1] = h - MIN2(o[1], h - 1);
    if (o[0] + s[0] > w || o[1] + s[1] > h || o[2] + s[2] > d) {
       say(why, why_size, "a region of %ux%ux%u texels at (%u, %u, %u) of a level that is "
                          "%ux%ux%u", s[0], s[1], s[2], o[0], o[1], o[2], w, h, d);
+      return false;
+   }
+   if (o[0] % bw || o[1] % bh || (s[0] % bw && o[0] + s[0] != w) || (s[1] % bh && o[1] + s[1] != h)) {
+      say(why, why_size, "a region of %ux%u texels at (%u, %u) of a picture in blocks of %ux%u", s[0], s[1],
+          o[0], o[1], bw, bh);
       return false;
    }
 
@@ -3132,8 +3187,7 @@ static bool
 caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
               size_t *out, char *why, size_t why_size)
 {
-   unsigned texel = util_format_get_blocksize(texture->res->format);
-   size_t least = (size_t)box->width * texel;
+   size_t least = util_format_get_stride(texture->res->format, box->width);
    if (stride == 0) {
       *out = least;
       return true;
@@ -3216,7 +3270,7 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
    fetch_kept_drop(texture->device, texture->res);
    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
                                           PIPE_MAP_WRITE, &box, bytes, row,
-                                          row * box.height);
+                                          row * util_format_get_nblocksy(texture->res->format, box.height));
    return 0;
 }
 
@@ -3281,11 +3335,12 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * that a single memcpy would pass every test here and then tear on the phone, where
     * freedreno's pitch is aligned and softpipe's is not.
     */
-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
+   size_t texel_row = util_format_get_stride(texture->res->format, box.width);
+   const unsigned rows = util_format_get_nblocksy(texture->res->format, box.height);
    uint8_t *dst = bytes;
    for (int z = 0; z < box.depth; z++)
-      for (int y = 0; y < box.height; y++)
-         memcpy(dst + ((size_t)z * box.height + y) * row,
+      for (unsigned y = 0; y < rows; y++)
+         memcpy(dst + ((size_t)z * rows + y) * row,
                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
 
    pipe->texture_unmap(pipe, xfer);
@@ -5838,6 +5893,11 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
           src->res->last_level + 1, dst_level, dst->res->last_level + 1);
       return -1;
    }
+   if (sf != df && (util_format_get_blockwidth(sf) != util_format_get_blockwidth(df) ||
+                    util_format_get_blockheight(sf) != util_format_get_blockheight(df))) {
+      say(why, why_size, "a copy from %s to %s, whose blocks are another size", src->format_name, dst->format_name);
+      return -1;
+   }
    fetch_kept_drop(dst->device, dst->res);
    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &box);
@@ -5974,7 +6034,8 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
 
    u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
             &box);
-   if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
+   if (!buffer->map || offset + bytes_per_image * (depth - 1) +
+                          bytes_per_row * util_format_get_nblocksy(texture->res->format, size[1]) >
                        buffer->size + bytes_per_row) {
       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
       return -1;
@@ -6272,6 +6333,42 @@ rwa_submit(struct rwa_device *device)
    if (fence)
       device->screen->fence_finish(device->screen, NULL, fence, 0);
    return fence;
+}
+
+/*
+ * Stage 10C.88: the GPU's time for one draw, by a query around it. The GPU waits after each, so a picture that is timed takes
+ * longer than others. Everything a draw does on the way counts: a copy of what it reads, the way to memory.
+ */
+static struct pipe_query *draw_times[RWA_DRAW_TIMES];
+
+int
+rwa_draw_time_begin(struct rwa_device *device, unsigned slot)
+{
+   struct pipe_context *pipe = device->pipe;
+
+   if (slot >= RWA_DRAW_TIMES || device->software)
+      return -1;
+   if (!draw_times[slot])
+      draw_times[slot] = pipe->create_query(pipe, PIPE_QUERY_TIME_ELAPSED, 0);
+   return draw_times[slot] && pipe->begin_query(pipe, draw_times[slot]) ? 0 : -1;
+}
+
+void
+rwa_draw_time_end(struct rwa_device *device, unsigned slot)
+{
+   device->pipe->end_query(device->pipe, draw_times[slot]);
+}
+
+/* 0 and the time, or -1: the GPU is not done with it. Only once the work was given to it. */
+int
+rwa_draw_time_read(struct rwa_device *device, unsigned slot, unsigned long long *ns)
+{
+   union pipe_query_result result = { 0 };
+
+   if (!device->pipe->get_query_result(device->pipe, draw_times[slot], false, &result))
+      return -1;
+   *ns = result.u64;
+   return 0;
 }
 
 int

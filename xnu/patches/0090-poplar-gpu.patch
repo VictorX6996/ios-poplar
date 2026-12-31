@@ -3355,10 +3355,10 @@ index 0000000..90d8758
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..c23d1f3
+index 0000000..aa4e250
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1749 @@
+@@ -0,0 +1,1779 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -3406,6 +3406,8 @@ index 0000000..c23d1f3
 +void poplar_gpu_where(uint32_t *regs);
 +void poplar_gpu_report(const char *why);
 +bool sweet_fb_show_bgra(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
++
++void poplar_video_shown(void);          /* bsd/dev/sweet_poplar_video.c */
 +
 +void PoplarGPUStart(void);
 +}
@@ -3511,6 +3513,8 @@ index 0000000..c23d1f3
 +};
 +
 +#define kPoplarDescribe                 0xffffffffu
++/* Stage 10C.86: in: pixelFormat this and planes the plane that is asked for: its offset, row and size are the answer */
++#define kPoplarPlane                    0x706c616eu
 +
 +#define MSM_INFO_GET_OFFSET             0u
 +#define MSM_INFO_GET_IOVA               1u
@@ -4000,6 +4004,7 @@ index 0000000..c23d1f3
 +	bool seen;
 +	uint32_t fence;
 +	uint32_t flushed;
++	uint32_t shown;         /* a video's surface: its seed when it was last drawn from */
 +};
 +
 +struct gpu_left {
@@ -4511,6 +4516,13 @@ index 0000000..c23d1f3
 +	return kIOReturnSuccess;
 +}
 +
++/* '420v' or '420f' */
++static bool
++gpu_surface_video(const SweetSurface *s)
++{
++	return s->planeCount == 2u && (s->pixelFormat == 0x34323076u || s->pixelFormat == 0x34323066u);
++}
++
 +IOReturn
 +PoplarGPUUserClient::surfaceBuffer(struct poplar_surface *request)
 +{
@@ -4518,13 +4530,17 @@ index 0000000..c23d1f3
 +	struct gpu_buffer *b = NULL;
 +	IOMemoryDescriptor *memory;
 +	uint64_t size, began = mach_absolute_time();
++	const bool onePlane = request->pixelFormat == kPoplarPlane;
++	const uint32_t plane = request->planes;
 +
 +	if (s == NULL) {
 +		return kIOReturnNotFound;
 +	}
++	/* A video's picture, brightness and colour in two planes: what a row is, is the business of whoever asks for a plane. */
++	const bool video = gpu_surface_video(s);
 +	if (s->memory == NULL || s->kernelAddress() == 0 ||
-+	    (s->wrapped && s->wrapDelta != 0u) ||
-+	    s->bytesPerElement != 4u || s->planeCount > 1u || (s->bytesPerRow & 63u) != 0u) {
++	    (s->wrapped && s->wrapDelta != 0u) || (onePlane && (!video || plane >= s->planeCount)) ||
++	    (!video && (s->bytesPerElement != 4u || s->planeCount > 1u || (s->bytesPerRow & 63u) != 0u))) {
 +		s->release();
 +		return kIOReturnUnsupported;
 +	}
@@ -4554,6 +4570,12 @@ index 0000000..c23d1f3
 +	request->height = s->height;
 +	request->pixelFormat = s->pixelFormat;
 +	request->planes = s->planeCount;
++	if (onePlane) {
++		request->offset = s->planes[plane].offset;
++		request->rowBytes = s->planes[plane].bytesPerRow;
++		request->width = s->planes[plane].width;
++		request->height = s->planes[plane].height;
++	}
 +	if (request->handle == kPoplarDescribe) {
 +		request->handle = 0;
 +		memory->release();
@@ -4580,6 +4602,7 @@ index 0000000..c23d1f3
 +		b->kernel = (uint8_t *)s->kernelAddress();
 +		b->surface = s;
 +		b->seed = ((const volatile uint32_t *)s->state->getBytesNoCopy())[3];
++		b->shown = b->seed - 1u;                                /* (what is in it now has not been drawn from) */
 +		b->stamped = sweet_surface_written(s, &b->written);     /* (before it is pushed out, below) */
 +		first_import = true;
 +		import_va = b->kernel;
@@ -4758,6 +4781,13 @@ index 0000000..c23d1f3
 +		if (b->surface != NULL) {
 +			uint32_t seed = ((const volatile uint32_t *)b->surface->state->getBytesNoCopy())[3];
 +
++			/* Stage 10C.86: a new picture of a video on the screen, whoever decoded it */
++			if (seed != b->shown && gpu_surface_video(b->surface)) {
++				b->shown = seed;
++				if (fDisplay) {
++					poplar_video_shown();
++				}
++			}
 +			if (b->seen) {
 +				if (seed == b->seed && began - b->pushed < again) {
 +					continue;

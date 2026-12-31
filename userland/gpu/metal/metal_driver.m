@@ -3734,6 +3734,26 @@ static NSData *rw_function_air(id function);
  * by a selector that does not exist. */
 - (id)newFence                                      { return nil; }
 /*
+ * Stage 10C.86: the pictures of a video are read by the GPU where the decoder has put them, whoever's decoder that is. The
+ * processor copied both planes of every one until now, 1.4 MB at 720p and 3.1 at 1080p. backboardd alone, which only reads
+ * them. metal_planes=0: copied.
+ */
+static BOOL
+rw_planes_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		wanted = !strcmp(getprogname(), "backboardd") &&
+		    !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_planes=0") != NULL);
+	}
+	return wanted != 0;
+}
+
+/*
  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
  * rotation/isDrawable/framebufferOnly/usage and sends this. The surface, its geometry and
@@ -3769,8 +3789,22 @@ static NSData *rw_function_air(id function);
 	shape.usage = (unsigned)[d usage];
 	RW_AGAIN("Stage 10B.4 IOSurface request sid=%u plane=%lu size=%ux%u format=%u\n",
 	    s != NULL ? IOSurfaceGetID((IOSurfaceRef)s) : 0, p, shape.width, shape.height, shape.pixel_format);
-	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
-					  &took, why, sizeof(why));
+	texture = NULL;
+	if (s != NULL && shape.type == MTLTextureType2D && IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 && rw_planes_wanted() &&
+	    (shape.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
+		shape.usage = MTLTextureUsageShaderRead;
+		texture = rwd_texture_for_plane(_mesa, s, p, (const struct rwd_texture_shape *)&shape, why, sizeof(why));
+		if (texture != NULL) {
+			RW_AGAIN("Stage 10C.86 plane %lu of surface %u is read where it is: %ux%u format %u\n", p,
+			    IOSurfaceGetID((IOSurfaceRef)s), shape.width, shape.height, shape.pixel_format);
+		} else {
+			RW_AGAIN("Stage 10C.86 plane %lu of surface %u is NOT read where it is: %s\n", p,
+			    IOSurfaceGetID((IOSurfaceRef)s), why);
+		}
+	}
+	if (texture == NULL) {
+		texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape, &took, why, sizeof(why));
+	}
 	if (texture != NULL) {
 		RW_AGAIN("Stage 10B.4 direct import sid=%u pitch=%zu\n",
 		    IOSurfaceGetID((IOSurfaceRef)s), IOSurfaceGetBytesPerRow((IOSurfaceRef)s));

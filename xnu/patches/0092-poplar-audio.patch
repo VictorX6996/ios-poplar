@@ -4075,10 +4075,10 @@ index 0000000..ec9ca02
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..bd4bdeb
+index 0000000..36766b9
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,2183 @@
+@@ -0,0 +1,2213 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded or made for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -4948,40 +4948,61 @@ index 0000000..bd4bdeb
 + */
 +#define RATE_NS         (2ull * NSEC_PER_SEC)
 +#define RATE_NEAR       40u             /* so far apart, in tenths, two counts may be */
-+static uint64_t rate_since, rate_last;
-+static uint32_t rate_count, rate_before, rate_now;
++static struct rate {
++	uint64_t since, last;
++	uint32_t count, before, now;
++} rate_chip, rate_screen;
 +
 +static void
-+rate_picture(void)
++rate_count(struct rate *r)
 +{
 +	uint64_t now = 0;
 +
 +	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-+	if (now - __atomic_load_n(&rate_last, __ATOMIC_RELAXED) > NSEC_PER_SEC / 2) {
-+		rate_since = now;
-+		rate_count = rate_before = 0;
-+		__atomic_store_n(&rate_now, 0u, __ATOMIC_RELAXED);
++	if (now - __atomic_load_n(&r->last, __ATOMIC_RELAXED) > NSEC_PER_SEC / 2) {
++		r->since = now;
++		r->count = r->before = 0;
++		__atomic_store_n(&r->now, 0u, __ATOMIC_RELAXED);
 +	} else {
-+		rate_count++;
-+		if (now - rate_since >= RATE_NS) {
-+			const uint32_t rate = (uint32_t)((uint64_t)rate_count * 10u * NSEC_PER_SEC / (now - rate_since));
-+			const uint32_t apart = rate > rate_before ? rate - rate_before : rate_before - rate;
++		r->count++;
++		if (now - r->since >= RATE_NS) {
++			const uint32_t rate = (uint32_t)((uint64_t)r->count * 10u * NSEC_PER_SEC / (now - r->since));
++			const uint32_t apart = rate > r->before ? rate - r->before : r->before - rate;
 +
-+			__atomic_store_n(&rate_now, apart <= RATE_NEAR ? rate : 0u, __ATOMIC_RELAXED);
-+			rate_before = rate;
-+			rate_since = now;
-+			rate_count = 0;
++			__atomic_store_n(&r->now, apart <= RATE_NEAR ? rate : 0u, __ATOMIC_RELAXED);
++			r->before = rate;
++			r->since = now;
++			r->count = 0;
 +		}
 +	}
-+	__atomic_store_n(&rate_last, now, __ATOMIC_RELAXED);
++	__atomic_store_n(&r->last, now, __ATOMIC_RELAXED);
 +}
 +
-+uint32_t poplar_video_rate(void);
-+uint32_t
-+poplar_video_rate(void)
++static void
++rate_picture(void)
 +{
-+	const uint32_t rate = __atomic_load_n(&rate_now, __ATOMIC_RELAXED);
-+	const uint64_t last = __atomic_load_n(&rate_last, __ATOMIC_RELAXED);
++	rate_count(&rate_chip);
++}
++
++/*
++ * Stage 10C.86: and one that backboardd draws from (PoplarGPU.cpp, under its lock): an app that decodes by itself never comes
++ * to the chip. What the chip gives goes first; several videos at once add up here, and no rate comes of that.
++ * sweetfb_video30=2: the chip's alone.
++ */
++static TUNABLE(uint32_t, rate_whose, "sweetfb_video30", 1);
++
++void poplar_video_shown(void);
++void
++poplar_video_shown(void)
++{
++	rate_count(&rate_screen);
++}
++
++static uint32_t
++rate_of(const struct rate *r)
++{
++	const uint32_t rate = __atomic_load_n(&r->now, __ATOMIC_RELAXED);
++	const uint64_t last = __atomic_load_n(&r->last, __ATOMIC_RELAXED);
 +	uint64_t now = 0;
 +
 +	if (rate == 0) {
@@ -4989,6 +5010,15 @@ index 0000000..bd4bdeb
 +	}
 +	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 +	return now > last && now - last > NSEC_PER_SEC / 2 ? 0 : rate;
++}
++
++uint32_t poplar_video_rate(void);
++uint32_t
++poplar_video_rate(void)
++{
++	const uint32_t rate = rate_of(&rate_chip);
++
++	return rate != 0 || rate_whose == 2 ? rate : rate_of(&rate_screen);
 +}
 +
 +static void

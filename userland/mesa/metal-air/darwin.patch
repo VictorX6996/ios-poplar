@@ -475,6 +475,19 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/dr
        if (FD_DBG(LAYOUT))
           mesa_loge("invalid pitch (%u vs %u) for: %" PRSC_FMT, rsc->layout.pitch0,
                     handle->stride, PRSC_ARGS(tmpl));
+@@ -1689,6 +1713,12 @@
+    else
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 5);
+ 
++   /* Stage 10C.86: a video's plane is never drawn into, so no resolve asks for 64 pixels: 64 bytes, the least the
++    * texture's PITCHALIGN can say */
++   if (is_a5xx(screen) && rsc->layout.cpp <= 2 &&
++       !(prsc->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)))
++      rsc->layout.pitchalign = 6;
++
+    if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+        fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
+       return false;
 diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
 --- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-10-15 02:12:24
 +++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-10-27 14:12:43

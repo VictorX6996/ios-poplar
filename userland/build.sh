@@ -80,6 +80,7 @@ nm "${OUT}/poplar/lib/libpoplar-gl.dylib" > "${OUT}/gl-raw-syms.txt"
 	-framework CoreMedia -install_name /poplar/lib/libpoplar-inject.dylib \
 	-framework CoreFoundation \
 	-framework IOKit \
+	-framework IOSurface \
 	-lobjc \
 	-o "${OUT}/poplar/lib/libpoplar-inject.dylib" \
 	"-I${USERLAND_DIR}/video" -Wno-four-char-constants \

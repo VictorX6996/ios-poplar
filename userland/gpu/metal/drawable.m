@@ -681,6 +681,44 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	return texture;
 }
 
+#define RWD_PLANE 0x706c616eu             /* kPoplarPlane: `planes` says which one is asked for */
+
+struct rwa_texture *
+rwd_texture_for_plane(struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
+		      const struct rwd_texture_shape *want, char *why, size_t why_size)
+{
+	const uint32_t id = rwd_surface_id(iosurface);
+	const unsigned texel = plane == 0 ? 1 : 2;
+	rwd_import_call import = rwd_import();
+	struct rwd_surface surface;
+
+	if (mesa_device == NULL || import == NULL || id == 0) {
+		rwd_say(why, why_size, "no library that imports, or a surface without an ID");
+		return NULL;
+	}
+	if (plane > 1 || want->pixel_format != (plane == 0 ? 10u : 30u)) {      /* R8Unorm, RG8Unorm */
+		rwd_say(why, why_size, "plane %lu in Metal format %u", plane, want->pixel_format);
+		return NULL;
+	}
+	memset(&surface, 0, sizeof(surface));
+	surface.surface = id;
+	surface.handle = RWD_DESCRIBE;
+	surface.pixelFormat = RWD_PLANE;
+	surface.planes = (uint32_t)plane;
+	if (rwd_surface_call(rwd_shared_connection(), &surface, "describe a plane of", why, why_size) != 0) {
+		return NULL;
+	}
+	if (surface.width != want->width || surface.height != want->height || surface.rowBytes % 64 != 0 ||
+	    surface.offset % 64 != 0 || surface.rowBytes < surface.width * texel ||
+	    surface.offset + (uint64_t)surface.rowBytes * surface.height > surface.size) {
+		rwd_say(why, why_size, "plane %lu of surface %u is %ux%u, %u bytes a row from %u of %llu, and %ux%u is asked for", plane,
+		    id, surface.width, surface.height, surface.rowBytes, surface.offset, (unsigned long long)surface.size, want->width,
+		    want->height);
+		return NULL;
+	}
+	return import(mesa_device, want, (int)id, surface.offset, surface.rowBytes, why, why_size);
+}
+
 struct rwa_texture *
 rwd_texture_of_panel(struct rwa_device *mesa_device, uint32_t id, char *why, size_t why_size)
 {

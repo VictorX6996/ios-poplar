@@ -2893,8 +2893,10 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
-      /* A5xx aligns linear imported rows to 64 pixels for GMEM resolves. */
-      const unsigned pitch_alignment = device->software ? 64 : 64 * texel;
+      /* A5xx aligns linear imported rows to 64 pixels for GMEM resolves. (Stage 10C.86: a plane of a video is only
+       * read, and there 64 bytes do; see fd_layout_resource_for_handle().) */
+      const bool only_read = texel <= 2 && !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL));
+      const unsigned pitch_alignment = device->software || only_read ? 64 : 64 * texel;
       if (import->row_bytes % pitch_alignment != 0) {
          say(why, why_size, "IOSurface %d pitch %u requires %u-byte alignment",
              import->id, import->row_bytes, pitch_alignment);

@@ -113,6 +113,10 @@ int rwd_surface_give_back(io_connect_t connection, uint32_t handle, char *why, s
  */
 uint32_t rwd_surface_id(void *iosurface);
 
+/* Stage 10C.86: one plane of a video's picture ('420v', '420f'), only read, where it is. NULL and a sentence if not. */
+struct rwa_texture *rwd_texture_for_plane(struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
+					  const struct rwd_texture_shape *want, char *why, size_t why_size);
+
 /*
  * Whether Adreno can render into this surface as it stands, and if not, which number says
  * so. This is freedreno's own precondition, not a guess:

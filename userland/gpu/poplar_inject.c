@@ -18,6 +18,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -73,6 +74,11 @@ get_shared_cache_range(size_t *length)
 #define METAL_LIMITS            0xa3cUL         /* in a MetalContext: bits, what its GPU can do */
 #define METAL_YCBCR_WHOLE       0x14u           /* ... read a picture of two planes as one texture, of 8 bits (4) and more (16) */
 
+#define VS_DISPLAY_OF           0x1d5b2adb0UL   /* what a renderer asks for the display it draws for; its slot, */
+#define FN_DISPLAY_OF           0x1882ffe00UL
+#define RA_TURNED               0x188347028UL   /* ... and where set_destination_iosurface()'s question returns to */
+#define CA_SAY_DETACHING        0x1e1df772dUL   /* QuartzCore: CA_PRINT_DETACHING */
+#define CA_SAY_WITH             0x1dcdfb2d0UL   /* ... its log goes to this function (format, arguments, what is at +0x10) */
 #define CA_NO_GENERIC           0x1e1df7762UL   /* QuartzCore: not 0 = the generic Metal shader is not asked for */
 
 static uintptr_t cache_slide;
@@ -239,6 +245,105 @@ my_metal_bind_image(void *context, uint64_t unit, void *texture, uint64_t flags,
 	return orig_metal_bind_image(context, unit, texture, flags, smaller, larger, bias, edge, scale, label);
 }
 
+/*
+ * Stage 10C.86. When what is shown lies on its side (a video on the whole screen), CoreAnimation has the GPU take the
+ * screen's picture as one that is turned, 2001x1125, which Apple's can and this one cannot: the picture stood still and the
+ * processor copied for 30 to 45 ms. Where the screen's pictures are compressed it does not do that but turns what it draws
+ * itself, as with OpenGL. It asks for the display first: without one, nothing is turned. Everyone else is told as before.
+ * metal_turned=1: as before.
+ */
+static void *(*orig_display_of)(void *self);
+
+__attribute__((noinline)) static void *
+my_display_of(void *self)
+{
+	if ((uintptr_t)__builtin_return_address(0) == RA_TURNED + cache_slide) {
+		return NULL;
+	}
+	return orig_display_of(self);
+}
+
+/*
+ * Stage 10C.86: why does no video get a layer of the display's own, with nothing to draw for backboardd? CoreAnimation has a
+ * word for each refusal. It is asked for one second in twenty, until enough different ones are known.
+ */
+#define DETACH_LINES    48
+
+static pthread_mutex_t detach_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { const char *format, *why; uint32_t pixels; } detach_seen[DETACH_LINES];
+static unsigned detach_lines, detach_asked;
+
+static void
+detach_say(const char *format, va_list args, void *context)
+{
+	va_list own;
+
+	(void)context;
+	if (format == NULL || strstr(format, "detach result") == NULL) {
+		return;
+	}
+	va_copy(own, args);
+	const uint32_t id = va_arg(own, uint32_t);
+	const char *why = va_arg(own, const char *);
+	va_end(own);
+	IOSurfaceRef surface = id != 0 ? IOSurfaceLookup(id) : NULL;
+	const uint32_t pixels = surface != NULL ? IOSurfaceGetPixelFormat(surface) : 0;
+	const size_t width = surface != NULL ? IOSurfaceGetWidth(surface) : 0, height = surface != NULL ? IOSurfaceGetHeight(surface) : 0;
+
+	if (surface != NULL) {
+		CFRelease(surface);
+	}
+	pthread_mutex_lock(&detach_lock);
+	unsigned i = 0;
+	while (i < detach_lines && (detach_seen[i].format != format || detach_seen[i].why != why || detach_seen[i].pixels != pixels)) {
+		i++;
+	}
+	detach_asked++;
+	const bool say = i == detach_lines && i < DETACH_LINES;
+	if (say) {
+		detach_seen[i].format = format;
+		detach_seen[i].why = why;
+		detach_seen[i].pixels = pixels;
+		detach_lines++;
+	}
+	pthread_mutex_unlock(&detach_lock);
+	if (say) {
+		fprintf(stderr, "poplar-why: [10C.86] own layer, %.9s surface %u %zux%zu %#x: %s\n", format, id, width, height, pixels,
+		    why != NULL ? why : "?");
+	}
+}
+
+static void *
+detach_thread(void *arg)
+{
+	volatile uint8_t *wanted = (volatile uint8_t *)(CA_SAY_DETACHING + cache_slide);
+	void (*volatile *with)(const char *, va_list, void *) = (void (*volatile *)(const char *, va_list, void *))(CA_SAY_WITH +
+	    cache_slide);
+
+	(void)arg;
+	if (*with != NULL || *wanted != 0) {
+		return NULL;            /* (somebody else's) */
+	}
+	for (unsigned turn = 1; turn <= 90; turn++) {
+		sleep(19);
+		*with = detach_say;
+		*wanted = 1;
+		sleep(1);
+		*wanted = 0;
+		*with = NULL;
+		pthread_mutex_lock(&detach_lock);
+		const unsigned lines = detach_lines, asked = detach_asked;
+		pthread_mutex_unlock(&detach_lock);
+		if (turn % 15 == 0 || lines == DETACH_LINES) {
+			fprintf(stderr, "poplar-why: [10C.86] own layer: %u answers, %u different\n", asked, lines);
+		}
+		if (lines == DETACH_LINES) {
+			break;
+		}
+	}
+	return NULL;
+}
+
 static const char *const metal_turns[] = { "/private/var/tmp/.poplar_metal_ca", "/private/var/mobile/Library/Caches/.poplar_metal_ca" };
 
 static void *
@@ -297,9 +402,17 @@ metal_turn(const char *args)
 	*no_generic = 1;
 	orig_metal_bind_image = (uint64_t (*)(void *, uint64_t, void *, uint64_t, uint64_t, uint64_t, float, uint64_t, float *,
 	    const char *))replace_virtual("metal bind_image", VS_METAL_BIND_IMAGE, FN_METAL_BIND_IMAGE, my_metal_bind_image);
+	if (!bootarg_has(args, "metal_turned=1")) {
+		orig_display_of = (void *(*)(void *))replace_virtual("display of", VS_DISPLAY_OF, FN_DISPLAY_OF, my_display_of);
+	}
+	fprintf(stderr, "poplar-why: [10C.86] the screen's picture is %s\n", orig_display_of != NULL ? "never turned by the GPU" :
+	    "turned as CoreAnimation likes");
 	setenv("POPLAR_METAL_CA", "1", 1);
 	fprintf(stderr, "poplar-why: [10C.67] THE SCREEN IS DRAWN BY METAL (generic shader switch %u -> 1); the next start is OpenGL's\n", was);
 	if (pthread_create(&thread, NULL, metal_steady_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+	if (pthread_create(&thread, NULL, detach_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
 }

@@ -1295,10 +1295,10 @@ index cb67b4d..3812bb5 100644
  };
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..b496b78
+index 0000000..94b3476
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,1223 @@
+@@ -0,0 +1,1456 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -2435,60 +2435,293 @@ index 0000000..b496b78
 +
 +/*
 + * Stage 10C.85: services of iOS this phone has no use for are not started: launchd's own list of what is switched off, read
-+ * after its boot tasks (this runs in one of them). Most of the gain is healthappd's, 30 s of a core once a boot. The list
-+ * stays on the disk, so svc_off=0 takes it away again; one that is not ours is left alone.
++ * after its boot tasks (this runs in one of them). Most of the gain is healthappd's, 30 s of a core once a boot.
++ * Stage 10C.86: launchd makes a list of its own, so what is in it stays and ours are added; the one from before is kept
++ * beside the marker. A service it names already is left as it says. svc_off=0 puts the old one back.
 + */
 +#define STAGE_OFF_LIST          "/private/var/db/com.apple.xpc.launchd/disabled.plist"
 +#define STAGE_OFF_MARKER        "/poplar/.services_off"
++#define STAGE_OFF_BEFORE        "/poplar/.services_before"
++#define STAGE_OFF_ROOM          (64u << 10)
 +static TUNABLE(uint32_t, stage_services_off, "svc_off", 1);
-+static const char stage_off[] =
-+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-+	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-+	"<plist version=\"1.0\">\n<dict>\n"
-+	"\t<key>com.apple.healthappd</key><true/>\n"
-+	"\t<key>com.apple.healthrecordsd</key><true/>\n"
-+	"\t<key>com.apple.spotlightknowledged</key><true/>\n"
-+	"\t<key>com.apple.nand.aspcarry</key><true/>\n"
-+	"\t<key>com.apple.wifivelocityd</key><true/>\n"
-+	"\t<key>com.apple.betaenrollmentd</key><true/>\n"
-+	"\t<key>com.apple.mediasetupd</key><true/>\n"
-+	"\t<key>com.apple.fitcore</key><true/>\n"
-+	"\t<key>com.apple.fitnesscoachingd</key><true/>\n"
-+	"\t<key>com.apple.ndoagent</key><true/>\n"
-+	"\t<key>com.apple.financed</key><true/>\n"
-+	"\t<key>com.apple.watchlistd</key><true/>\n"
-+	"\t<key>com.apple.MTLAssetUpgraderD</key><true/>\n"
-+	"\t<key>com.apple.proactiveeventtrackerd</key><true/>\n"
-+	"</dict>\n</plist>\n";
++static const char *const stage_off[] = {
++	"com.apple.healthappd", "com.apple.healthrecordsd", "com.apple.spotlightknowledged", "com.apple.nand.aspcarry",
++	"com.apple.wifivelocityd", "com.apple.betaenrollmentd", "com.apple.mediasetupd", "com.apple.fitcore",
++	"com.apple.fitnesscoachingd", "com.apple.ndoagent", "com.apple.financed", "com.apple.watchlistd",
++	"com.apple.MTLAssetUpgraderD", "com.apple.proactiveeventtrackerd",
++};
++#define STAGE_OFF_COUNT         (sizeof(stage_off) / sizeof(stage_off[0]))
++
++struct stage_list {
++	char *text;             /* the new list, as XML */
++	size_t used, room;
++	uint32_t entries;       /* what was in the old one, */
++	uint32_t named;         /* ... which of ours among them, a bit each */
++	bool full;
++};
++
++static void
++stage_list_add(struct stage_list *l, const char *text, size_t length)
++{
++	if (l->full || length > l->room - l->used) {
++		l->full = true;
++		return;
++	}
++	memcpy(l->text + l->used, text, length);
++	l->used += length;
++}
++
++static bool
++stage_list_entry(struct stage_list *l, const char *name, size_t length, bool off)
++{
++	for (size_t i = 0; i < length; i++) {
++		if (name[i] <= ' ' || name[i] > '~' || name[i] == '<' || name[i] == '>' || name[i] == '&') {
++			return false;
++		}
++	}
++	if (length == 0) {
++		return false;
++	}
++	for (uint32_t i = 0; i < STAGE_OFF_COUNT; i++) {
++		if (strlen(stage_off[i]) == length && memcmp(stage_off[i], name, length) == 0) {
++			l->named |= 1u << i;
++		}
++	}
++	stage_list_add(l, "\t<key>", 6);
++	stage_list_add(l, name, length);
++	stage_list_add(l, off ? "</key><true/>\n" : "</key><false/>\n", off ? 14 : 15);
++	l->entries++;
++	return !l->full;
++}
++
++static uint64_t
++stage_be(const uint8_t *at, uint32_t bytes)
++{
++	uint64_t v = 0;
++
++	while (bytes-- != 0) {
++		v = v << 8 | *at++;
++	}
++	return v;
++}
++
++/* Apple's binary property list: a dictionary of names and yes or no, and nothing else. */
++static bool
++stage_list_binary(struct stage_list *l, const uint8_t *data, size_t size)
++{
++	if (size < 40 || memcmp(data, "bplist00", 8) != 0) {
++		return false;
++	}
++	const uint8_t *end = data + size - 32;
++	const uint32_t wide = end[6], ref = end[7];
++	const uint64_t objects = stage_be(end + 8, 8), top = stage_be(end + 16, 8), table = stage_be(end + 24, 8);
++
++	if (wide == 0 || wide > 8 || ref == 0 || ref > 8 || objects == 0 || objects > size || top >= objects || table > size - 32 ||
++	    objects * wide > size - 32 - table) {
++		return false;
++	}
++#define STAGE_OBJECT(n) ((n) < objects ? stage_be(data + table + (n) * wide, wide) : table)
++	uint64_t at = STAGE_OBJECT(top), count;
++
++	if (at >= table || data[at] >> 4 != 0xd) {
++		return false;
++	}
++	count = data[at++] & 0xf;
++	if (count == 0xf) {
++		if (at >= table || data[at] >> 4 != 1 || (data[at] & 0xf) > 2 || table - at < 1u + (1u << (data[at] & 0xf))) {
++			return false;
++		}
++		const uint32_t bytes = 1u << (data[at] & 0xf);
++		count = stage_be(data + at + 1, bytes);
++		at += 1 + bytes;
++	}
++	if (count > objects || 2 * count * ref > table - at) {
++		return false;
++	}
++	for (uint64_t i = 0; i < count; i++) {
++		uint64_t key = STAGE_OBJECT(stage_be(data + at + i * ref, ref));
++		const uint64_t value = STAGE_OBJECT(stage_be(data + at + (count + i) * ref, ref));
++
++		if (key >= table || value >= table || data[key] >> 4 != 5 || (data[value] != 8 && data[value] != 9)) {
++			return false;
++		}
++		uint64_t length = data[key++] & 0xf;
++		if (length == 0xf) {
++			if (table - key < 2 || data[key] != 0x10) {
++				return false;
++			}
++			length = data[key + 1];
++			key += 2;
++		}
++		if (length > table - key || !stage_list_entry(l, (const char *)data + key, (size_t)length, data[value] == 9)) {
++			return false;
++		}
++	}
++#undef STAGE_OBJECT
++	return true;
++}
++
++static bool
++stage_list_word(const char **at, const char *end, const char *word)
++{
++	const size_t length = strlen(word);
++
++	while (*at < end && (**at == ' ' || **at == '\t' || **at == '\n' || **at == '\r')) {
++		(*at)++;
++	}
++	if ((size_t)(end - *at) < length || memcmp(*at, word, length) != 0) {
++		return false;
++	}
++	*at += length;
++	return true;
++}
++
++static bool
++stage_list_xml(struct stage_list *l, const char *at, const char *end)
++{
++	while (at < end && !stage_list_word(&at, end, "<dict>")) {
++		if (stage_list_word(&at, end, "<dict/>")) {
++			return true;
++		}
++		at++;
++	}
++	while (stage_list_word(&at, end, "<key>")) {
++		const char *name = at;
++
++		while (at < end && *at != '<') {
++			at++;
++		}
++		const size_t length = (size_t)(at - name);
++		if (!stage_list_word(&at, end, "</key>")) {
++			return false;
++		}
++		const bool off = stage_list_word(&at, end, "<true/>");
++		if ((!off && !stage_list_word(&at, end, "<false/>")) || !stage_list_entry(l, name, length, off)) {
++			return false;
++		}
++	}
++	return stage_list_word(&at, end, "</dict>");
++}
++
++/* The old list (none: size 0) with ours added. false: it is not understood. */
++static bool
++stage_list_merge(struct stage_list *l, const uint8_t *data, size_t size)
++{
++	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n<dict>\n";
++
++	stage_list_add(l, head, sizeof(head) - 1);
++	if (size >= 8 && memcmp(data, "bplist00", 8) == 0) {
++		if (!stage_list_binary(l, data, size)) {
++			return false;
++		}
++	} else if (size != 0 && !stage_list_xml(l, (const char *)data, (const char *)data + size)) {
++		return false;
++	}
++	const uint32_t entries = l->entries, named = l->named;
++	for (uint32_t i = 0; i < STAGE_OFF_COUNT; i++) {
++		if ((named & 1u << i) == 0) {
++			(void)stage_list_entry(l, stage_off[i], strlen(stage_off[i]), true);
++		}
++	}
++	l->entries = entries;
++	l->named = named;
++	stage_list_add(l, "</dict>\n</plist>\n", 17);
++	return !l->full;
++}
++
++/* The whole of a small file. 0, or an error; *size as it is. */
++static int
++stage_read_small(const char *path, uint8_t *data, size_t room, size_t *size, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	off_t length = 0;
++	int resid = 0, err = vnode_open(path, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++
++	if (err != 0) {
++		return err;
++	}
++	if (!vnode_isreg(vp) || vnode_size(vp, &length, ctx) != 0 || length < 0 || (uint64_t)length > room) {
++		err = EFBIG;
++	} else if (length != 0) {
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)data, (int)length, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (err == 0 && resid != 0) {
++			err = EIO;
++		}
++	}
++	*size = (size_t)length;
++	(void)vnode_close(vp, FREAD, ctx);
++	return err;
++}
 +
 +static void
 +stage_services(vfs_context_t ctx)
 +{
 +	const bool there = stage_path_exists(STAGE_OFF_LIST, ctx), ours = stage_path_exists(STAGE_OFF_MARKER, ctx);
 +	const char *what = "left as it is";
++	struct stage_list l = { .room = STAGE_OFF_ROOM };
++	uint8_t *old = (uint8_t *)kalloc_data(STAGE_OFF_ROOM, Z_WAITOK);
++	size_t size = 0;
 +	int err = 0;
 +
-+	if (stage_services_off == 0u) {
++	l.text = (char *)kalloc_data(STAGE_OFF_ROOM, Z_WAITOK);
++	if (old == NULL || l.text == NULL) {
++		err = ENOMEM;
++	} else if (stage_services_off == 0u) {
 +		if (ours) {
-+			err = there ? sweet_kern_unlink(STAGE_OFF_LIST, ctx) : 0;
++			if (stage_path_exists(STAGE_OFF_BEFORE, ctx)) {
++				err = stage_read_small(STAGE_OFF_BEFORE, old, STAGE_OFF_ROOM, &size, ctx);
++				if (err == 0) {
++					err = stage_write_file(STAGE_OFF_LIST, old, size, 0644, ctx);
++				}
++			} else if (there) {
++				err = sweet_kern_unlink(STAGE_OFF_LIST, ctx);
++			}
 +			if (err == 0) {
++				(void)sweet_kern_unlink(STAGE_OFF_BEFORE, ctx);
 +				err = sweet_kern_unlink(STAGE_OFF_MARKER, ctx);
 +			}
-+			what = "taken away";
++			what = "as it was before";
 +		}
-+	} else if (ours || !there) {
-+		/* the marker first: without it the list could not be taken away again */
-+		err = stage_write_file(STAGE_OFF_MARKER, (const uint8_t *)"ours\n", 5u, 0644, ctx);
-+		if (err == 0) {
-+			err = stage_write_file(STAGE_OFF_LIST, (const uint8_t *)stage_off, sizeof(stage_off) - 1u, 0644, ctx);
++	} else {
++		if (there) {
++			err = stage_read_small(STAGE_OFF_LIST, old, STAGE_OFF_ROOM, &size, ctx);
 +		}
 +		if (err != 0) {
-+			(void)sweet_kern_unlink(STAGE_OFF_LIST, ctx);   /* half a list is worse than none */
++			what = "not read";
++		} else if (!stage_list_merge(&l, old, size)) {
++			what = "not understood";
++			printf("SWEET STAGE: [10C.86] a list of %lu bytes, %u names in; begins %08x %08x\n", (unsigned long)size, l.entries,
++			    size >= 8 ? (uint32_t)stage_be(old, 4) : 0u, size >= 8 ? (uint32_t)stage_be(old + 4, 4) : 0u);
++		} else if (l.named == (1u << STAGE_OFF_COUNT) - 1u) {
++			what = "ours are in it";
++		} else {
++			/* first what is needed for the way back */
++			if (!ours && there) {
++				err = stage_write_file(STAGE_OFF_BEFORE, old, size, 0644, ctx);
++			}
++			if (err == 0 && !ours) {
++				err = stage_write_file(STAGE_OFF_MARKER, (const uint8_t *)"ours\n", 5u, 0644, ctx);
++			}
++			if (err == 0) {
++				err = stage_write_file(STAGE_OFF_LIST, (const uint8_t *)l.text, l.used, 0644, ctx);
++				if (err != 0 && (size == 0 || stage_write_file(STAGE_OFF_LIST, old, size, 0644, ctx) != 0)) {
++					(void)sweet_kern_unlink(STAGE_OFF_LIST, ctx);   /* half a list is worse than none */
++				}
++			}
++			what = "ours added";
 +		}
-+		what = "written";
 +	}
-+	printf("SWEET STAGE: [10C.85] services switched off: svc_off=%u, a list was %s%s, %s (%d)\n", stage_services_off,
-+	    there ? "there" : "not there", ours ? " and ours" : "", what, err);
++	printf("SWEET STAGE: [10C.86] services switched off: svc_off=%u, a list was %s%s (%lu bytes, %u names, ours %#x), %s (%d)\n",
++	    stage_services_off, there ? "there" : "not there", ours ? " and ours" : "", (unsigned long)size, l.entries, l.named, what, err);
++	if (old != NULL) {
++		kfree_data(old, STAGE_OFF_ROOM);
++	}
++	if (l.text != NULL) {
++		kfree_data(l.text, STAGE_OFF_ROOM);
++	}
 +}
 +
 +void

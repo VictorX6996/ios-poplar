@@ -1,7 +1,7 @@
 IOSurface: use counts, writes found by page, memory shared with the GPU.
 
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 7f90c56..ccb7f4e 100644
+index 7f90c56..1899903 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -1,3 +1,4 @@
@@ -87,7 +87,7 @@ index 7f90c56..ccb7f4e 100644
  	OSSafeReleaseNULL(memory);
  	OSSafeReleaseNULL(state);
  	OSObject::free();
-@@ -98,12 +136,86 @@ SweetSurface::kernelAddress()
+@@ -98,18 +136,137 @@ SweetSurface::kernelAddress()
  	}
  	IOLockLock(sweet_surface_lock);
  	if (kernelMap == NULL && memory != NULL) {
@@ -175,7 +175,58 @@ index 7f90c56..ccb7f4e 100644
  static uint32_t *
  sweet_surface_seed(SweetSurface *s)
  {
-@@ -226,7 +338,7 @@ sweet_surface_publish(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++/*
++ * Stage 10C.87: the video chip's picture is about to be copied into a surface of two planes, rows of `row` bytes. Where the
++ * planes are in the kernel, for what is written to be pushed out, and the surface, held; NULL: it is not such a one.
++ */
++extern "C" void *
++sweet_surface_video_begin(uint32_t id, const uint32_t row[2], uint32_t height, uintptr_t at[2])
++{
++	SweetSurface *s = sweet_surface_copy(id);
++
++	if (s == NULL) {
++		return NULL;
++	}
++	const uintptr_t base = OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL && !s->wrapped ? s->kernelAddress() : 0;
++	bool fits = base != 0 && s->planeCount == 2u && (s->pixelFormat == 0x34323076u || s->pixelFormat == 0x34323066u);
++
++	for (uint32_t i = 0; i < 2u && fits; i++) {
++		const uint32_t rows = i == 0u ? height : height / 2u;
++
++		fits = s->planes[i].bytesPerRow == row[i] && s->planes[i].height >= rows &&
++		    s->planes[i].offset + (uint64_t)row[i] * rows <= s->allocSize;
++		at[i] = base + s->planes[i].offset;
++	}
++	if (!fits) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++
++extern "C" void
++sweet_surface_video_end(void *surface, bool written)
++{
++	SweetSurface *s = (SweetSurface *)surface;
++
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (written) {
++		/* (first the mark, as the GPU's side reads the seed first) */
++		s->cleanSeed = *(volatile uint32_t *)sweet_surface_seed(s) + 1u;
++		s->clean = true;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed(s));
++	}
++	s->release();
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+@@ -226,7 +383,7 @@ sweet_surface_publish(SweetSurface *s)
  
  SweetSurface *
  sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
@@ -184,7 +235,7 @@ index 7f90c56..ccb7f4e 100644
  {
  	SweetSurface *s = sweet_surface_alloc();
  	if (s == NULL) {
-@@ -239,7 +351,9 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+@@ -239,7 +396,9 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
  	s->elementWidth = s->elementHeight = 1;
  	s->pixelFormat = pixelFormat;
  	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
@@ -195,7 +246,7 @@ index 7f90c56..ccb7f4e 100644
  	s->mapCache = kIOMapWriteCombineCache;
  	if (s->memory == NULL || !sweet_surface_publish(s)) {
  		s->release();
-@@ -263,6 +377,8 @@ sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
+@@ -263,6 +422,8 @@ sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
  	return n != NULL ? n->unsigned32BitValue() : def;
  }
  
@@ -204,7 +255,7 @@ index 7f90c56..ccb7f4e 100644
  static uint32_t
  sweet_div_up(uint32_t a, uint32_t b)
  {
-@@ -281,6 +397,7 @@ static IOReturn
+@@ -281,6 +442,7 @@ static IOReturn
  sweet_surface_layout(SweetSurface *s, OSDictionary *props)
  {
  	uint64_t end;
@@ -212,7 +263,7 @@ index 7f90c56..ccb7f4e 100644
  
  	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
  	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
-@@ -288,20 +405,103 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -288,20 +450,103 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
  	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
  	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
  	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
@@ -319,7 +370,7 @@ index 7f90c56..ccb7f4e 100644
  	s->planeCount = 0;
  	if (planes != NULL) {
  		uint64_t next = s->offset;
-@@ -334,6 +534,26 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -334,6 +579,26 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
  			}
  		}
  		s->planeCount = planes->getCount();
@@ -346,7 +397,7 @@ index 7f90c56..ccb7f4e 100644
  	}
  
  	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
-@@ -357,20 +577,192 @@ public:
+@@ -357,20 +622,192 @@ public:
  	IOMemoryMap  *data;
  	IOMemoryMap  *state;
  	uint32_t      count;
@@ -541,7 +592,7 @@ index 7f90c56..ccb7f4e 100644
  		surface->release();
  		surface = NULL;
  	}
-@@ -393,6 +785,8 @@ IOCoreSurfaceRoot::start(IOService *provider)
+@@ -393,6 +830,8 @@ IOCoreSurfaceRoot::start(IOService *provider)
  		return false;
  	}
  	sweet_surface_init_lock();
@@ -550,7 +601,7 @@ index 7f90c56..ccb7f4e 100644
  	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
  	registerService();
  	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
-@@ -405,11 +799,15 @@ class IOSurfaceRootUserClient : public IOUserClient {
+@@ -405,11 +844,15 @@ class IOSurfaceRootUserClient : public IOUserClient {
  	task_t   fTask;
  	IOLock  *fLock;
  	OSArray *fRefs;
@@ -567,7 +618,7 @@ index 7f90c56..ccb7f4e 100644
  
  public:
  	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
-@@ -420,10 +818,13 @@ public:
+@@ -420,10 +863,13 @@ public:
  	    void *reference) APPLE_KEXT_OVERRIDE;
  	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
  
@@ -582,7 +633,7 @@ index 7f90c56..ccb7f4e 100644
  };
  
  OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
-@@ -452,6 +853,7 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+@@ -452,6 +898,7 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
  	fTask = owningTask;
  	fLock = IOLockAlloc();
  	fRefs = OSArray::withCapacity(16);
@@ -590,7 +641,7 @@ index 7f90c56..ccb7f4e 100644
  	return fLock != NULL && fRefs != NULL;
  }
  
-@@ -459,6 +861,7 @@ void
+@@ -459,6 +906,7 @@ void
  IOSurfaceRootUserClient::free()
  {
  	OSSafeReleaseNULL(fRefs);
@@ -598,7 +649,7 @@ index 7f90c56..ccb7f4e 100644
  	if (fLock != NULL) {
  		IOLockFree(fLock);
  		fLock = NULL;
-@@ -471,6 +874,9 @@ IOSurfaceRootUserClient::clientClose(void)
+@@ -471,6 +919,9 @@ IOSurfaceRootUserClient::clientClose(void)
  {
  	IOLockLock(fLock);
  	fRefs->flushCollection();
@@ -608,7 +659,7 @@ index 7f90c56..ccb7f4e 100644
  	IOLockUnlock(fLock);
  	terminate();
  	return kIOReturnSuccess;
-@@ -478,11 +884,11 @@ IOSurfaceRootUserClient::clientClose(void)
+@@ -478,11 +929,11 @@ IOSurfaceRootUserClient::clientClose(void)
  
  /* Lock held. */
  SweetSurfaceRef *
@@ -622,7 +673,7 @@ index 7f90c56..ccb7f4e 100644
  			if (index != NULL) {
  				*index = i;
  			}
-@@ -527,7 +933,9 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+@@ -527,7 +978,9 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
  	s->retain();
  	ref->surface = s;
  	ref->count = 1;
@@ -633,7 +684,7 @@ index 7f90c56..ccb7f4e 100644
  	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
  	if (ref->data == NULL || ref->state == NULL) {
  		ref->release();
-@@ -566,8 +974,31 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
+@@ -566,8 +1019,31 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
  static void
  sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
  {
@@ -666,7 +717,7 @@ index 7f90c56..ccb7f4e 100644
  	put64(out, 0x08, ref->state->getAddress());
  	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
  	put32(out, 0x18, s->id);
-@@ -592,6 +1023,7 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+@@ -592,6 +1068,7 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
  		put32(p, 0x04, pl->height);
  		put32(p, 0x08, pl->bytesPerRow);
  		put32(p, 0x0c, pl->offset);
@@ -674,7 +725,7 @@ index 7f90c56..ccb7f4e 100644
  		put32(p, 0x14, pl->size);
  		memcpy(p + 0x18, &pl->bytesPerElement, 2);
  		p[0x1a] = pl->elementWidth;
-@@ -684,18 +1116,51 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -684,18 +1161,51 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  	}
  	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
  	ret = sweet_surface_layout(s, props);
@@ -729,7 +780,7 @@ index 7f90c56..ccb7f4e 100644
  			s->memory = mem;
  			s->mapCache = kIOMapDefaultCache;
  			if (!sweet_surface_publish(s)) {
-@@ -721,6 +1186,330 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -721,6 +1231,330 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  	return ret;
  }
  
@@ -1060,7 +1111,7 @@ index 7f90c56..ccb7f4e 100644
  IOReturn
  IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
      __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
-@@ -739,6 +1528,45 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -739,6 +1573,45 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  	}
  	case kSweetSurfaceCreate:
  		return create(args);
@@ -1106,7 +1157,7 @@ index 7f90c56..ccb7f4e 100644
  	case kSweetSurfaceLookup: {
  		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
  		IOReturn ret = kIOReturnNotFound;
-@@ -767,12 +1595,23 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -767,12 +1640,23 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  			return kIOReturnNotFound;
  		}
  		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
@@ -1130,7 +1181,7 @@ index 7f90c56..ccb7f4e 100644
  		/* Values, notifications, ownership, timestamps...: accept and ignore. */
  		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
  			args->scalarOutput[i] = 0;
-@@ -786,12 +1625,78 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -786,12 +1670,78 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  }
  
  IOReturn
@@ -1211,7 +1262,7 @@ index 7f90c56..ccb7f4e 100644
  static IOReturn
  sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
  {
-@@ -848,25 +1753,71 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+@@ -848,25 +1798,71 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
  	return ret;
  }
  
@@ -1289,7 +1340,7 @@ index 7f90c56..ccb7f4e 100644
  };
  
 diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
-index fbcdfac..49d86fb 100644
+index fbcdfac..82ed6e4 100644
 --- a/iokit/Kernel/arm/SweetSurface.h
 +++ b/iokit/Kernel/arm/SweetSurface.h
 @@ -14,6 +14,7 @@
@@ -1300,7 +1351,7 @@ index fbcdfac..49d86fb 100644
  #include <mach/mach_types.h>
  
  #define SWEET_SURFACE_MAX_PLANES        20
-@@ -39,8 +40,36 @@ public:
+@@ -39,8 +40,40 @@ public:
  	IOOptionBits              mapCache;     /* cache mode for user mappings */
  	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
  	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
@@ -1317,6 +1368,8 @@ index fbcdfac..49d86fb 100644
 +	uint32_t                  flushed;      /* PoplarGPU: last drawn fence already cache-invalidated for CPU read */
 +	uint32_t                 *pages;        /* sweet_surface_written(): its pages' numbers */
 +	uint32_t                  pageCount;
++	uint32_t                  cleanSeed;    /* Stage 10C.87: the picture of this seed is in memory, all of it ... */
++	bool                      clean;        /* ... if there was one (sweet_surface_video_end()) */
  
 -	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 +	bool init() APPLE_KEXT_OVERRIDE
@@ -1333,12 +1386,14 @@ index fbcdfac..49d86fb 100644
 +		flushed = 0;
 +		pages = NULL;
 +		pageCount = 0;
++		cleanSeed = 0;
++		clean = false;
 +		return OSObject::init();
 +	}
  	void free() APPLE_KEXT_OVERRIDE;
  
  	/* Kernel address of the pixels (mapped on first use), or 0. */
-@@ -50,13 +79,19 @@ public:
+@@ -50,13 +83,19 @@ public:
  /* Retained surface for an id, or NULL. */
  SweetSurface *sweet_surface_copy(uint32_t id);
  

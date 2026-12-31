@@ -708,7 +708,8 @@ rwd_texture_for_plane(struct rwa_device *mesa_device, void *iosurface, unsigned 
 	if (rwd_surface_call(rwd_shared_connection(), &surface, "describe a plane of", why, why_size) != 0) {
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height || surface.rowBytes % 64 != 0 ||
+	/* (of an odd picture CoreAnimation asks for the colour's half rounded down, and the plane has it rounded up) */
+	if (surface.width - want->width > plane || surface.height - want->height > plane || surface.rowBytes % 64 != 0 ||
 	    surface.offset % 64 != 0 || surface.rowBytes < surface.width * texel ||
 	    surface.offset + (uint64_t)surface.rowBytes * surface.height > surface.size) {
 		rwd_say(why, why_size, "plane %lu of surface %u is %ux%u, %u bytes a row from %u of %llu, and %ux%u is asked for", plane,

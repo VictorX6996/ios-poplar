@@ -105,9 +105,10 @@ struct rwa_device {
    struct pipe_context *pipe;
 
    /* for the draw being bound, the copies of the attachments its fragment stage reads with a
-    * framebuffer fetch (rwa_render_draw), which bind_stage binds at fbfetch_unit; NULL
+    * framebuffer fetch (rwa_render_draw), which bind_stage binds at fetch_unit; NULL
     * outside it */
    struct pipe_sampler_view *fetch[8];
+   uint8_t fetch_unit[8];
 
    /* Stage 10C.73: the last draw's framebuffer is still set, for the next one (picture_release) */
    bool picture_set;
@@ -1115,7 +1116,7 @@ fold_buffer_ids(nir_shader *nir, const unsigned *ids)
 /*
  * A framebuffer fetch (`[[color(n)]]`, load_output with fb_fetch_output) as a texel fetch from a
  * copy of the attachment taken before the draw (rwa_render_draw), at the fragment's own pixel, from
- * unit fbfetch_unit(n). FD540 needs it because freedreno has a framebuffer read on a6xx and later
+ * the unit fbfetch_units() gives it. FD540 needs it because freedreno has a framebuffer read on a6xx and later
  * only: ir3 would emit a bindless fetch that a5xx never binds. Softpipe needs it because TGSI's interpreter has no FBFETCH -- an assertion in the
  * host's tgsi_exec, and on the phone's build of softpipe a read of whatever its register held --
  * and CoreAnimation draws its vector shapes through one: path_rect and path_cubic add up a coverage
@@ -1124,11 +1125,38 @@ fold_buffer_ids(nir_shader *nir, const unsigned *ids)
  * before the draw is what one draw sees of the draws before it, which is all CoreAnimation asks:
  * the mask is written by other draws than the one that reads it.
  */
-static unsigned
-fbfetch_unit(bool software, unsigned rt)
+/* The unit of each attachment in `mask`. freedreno binds 16 views, so FD540's are the last ones the shader has no texture
+ * of its own at (Stage 10C.87: until then the last ones, and a shader with a texture there was refused. CoreAnimation draws
+ * through a table of colours at 14, and ends backboardd when it gets no pipeline.) */
+static bool
+fbfetch_units(nir_shader *nir, bool software, unsigned mask, uint8_t units[8])
 {
-   /* freedreno binds 16 views, so FD540 counts down from the last one. */
-   return software ? RWA_MAX_TEXTURES + rt : RWA_MAX_TEXTURES - 1 - rt;
+   unsigned used = 0, unit = RWA_MAX_TEXTURES;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            /* (one of several textures: only the first of them is known here, as it was before) */
+            if (tex->texture_index < RWA_MAX_TEXTURES)
+               used |= 1u << tex->texture_index;
+         }
+      }
+   }
+   for (unsigned rt = 0; rt < 8; rt++) {
+      units[rt] = RWA_MAX_TEXTURES + rt;
+      if (software || !(mask & (1u << rt)))
+         continue;
+      do {
+         if (unit == 0)
+            return false;
+         unit--;
+      } while (used & (1u << unit));
+      units[rt] = unit;
+   }
+   return true;
 }
 
 static bool
@@ -1139,7 +1167,7 @@ fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
    if (rt >= 8)
       return false;
-   unsigned unit = fbfetch_unit(*(const bool *)data, rt);
+   unsigned unit = ((const uint8_t *)data)[rt];
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *pos = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
@@ -1248,13 +1276,12 @@ writes_elsewhere(nir_shader *nir)
 }
 
 static void
-lower_fbfetch(nir_shader *nir, bool software)
+lower_fbfetch(nir_shader *nir, uint8_t units[8])
 {
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
       return;
    bool fetched = false;
-   NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, fbfetch_instr, nir_metadata_control_flow,
-            &software);
+   NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, fbfetch_instr, nir_metadata_control_flow, units);
    if (fetched) {
       nir->info.fs.uses_fbfetch_output = false;
       nir->info.outputs_read = 0;
@@ -1437,7 +1464,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
        * luma_boost discard). A discarded fragment that keeps running only matters to the derivatives
        * of its quad after the discard; softpipe's KILL ends it, which is what it can do */
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
-      lower_fbfetch(nir, true);
+      uint8_t units[8];
+      fbfetch_units(nir, true, 0xff, units);
+      lower_fbfetch(nir, units);
       NIR_PASS(_, nir, scratch_to_temp_array);
       NIR_PASS(_, nir, nir_opt_dce);
    } else if (!strcmp(screen->get_name(screen), "FD540")) {
@@ -1449,7 +1478,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       if (nir->info.stage == MESA_SHADER_VERTEX)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, vertex_ssbo_to_ubo,
                   nir_metadata_control_flow, NULL);
-      lower_fbfetch(nir, false);
+      /* (a render pipeline's framebuffer fetches are texel fetches by now: rwa_render_create) */
       if (!raw_image_stores)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_image_store,
                   nir_metadata_control_flow, NULL);
@@ -5615,7 +5644,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    if (stage == MESA_SHADER_FRAGMENT) {
       for (unsigned i = 0; i < 8; i++) {
          if (device->fetch[i]) {
-            unsigned unit = fbfetch_unit(device->software, i);
+            unsigned unit = device->fetch_unit[i];
             views[unit] = device->fetch[i];
             num_views = MAX2(num_views, unit + 1);
          }
@@ -7680,6 +7709,7 @@ struct rwa_render {
    /* the attachments the fragment stage reads with a framebuffer fetch, copied
     * before each draw for it to read (fbfetch_instr) */
    unsigned fbfetch;
+   uint8_t fetch_unit[8];   /* ... and the texture unit each is read at (fbfetch_units) */
    unsigned color_writes;   /* what it may write of them: four bits each, as Gallium's colormask */
    bool stores;             /* a stage writes textures itself */
    unsigned plain;          /* rwa_render_plain */
@@ -9280,15 +9310,12 @@ rwa_render_create(struct rwa_device *device,
    render->fbfetch = fbfetch_mask(fs);
    render->stores = fs->info.num_images != 0 || vs->info.num_images != 0;
    render->plain = !render->stores && !writes_elsewhere(fs) && !writes_elsewhere(vs) ? discards(fs) ? 1 : 3 : 0;
-   for (unsigned i = 0; !device->software && i < render->finfo.num_resources; i++) {
-      const struct air_resource *res = &render->finfo.resources[i];
-      if (!res->unused && res->kind == AIR_RESOURCE_TEXTURE && res->index >= RWA_MAX_TEXTURES - 8 &&
-          (render->fbfetch & (1u << (RWA_MAX_TEXTURES - 1 - res->index)))) {
-         say(why, why_size, "texture %u is the unit the framebuffer fetch of attachment %u needs",
-             res->index, RWA_MAX_TEXTURES - 1 - res->index);
-         goto fail;
-      }
+   if (!fbfetch_units(fs, device->software, render->fbfetch, render->fetch_unit)) {
+      say(why, why_size, "no texture unit is left for the framebuffer fetches of attachments %#x", render->fbfetch);
+      goto fail;
    }
+   if (!device->software && render->fbfetch)
+      lower_fbfetch(fs, render->fetch_unit);
    render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
    render->times_ms[3] = render_now_ms() - t_cso;
    if (!render->fs_cso)
@@ -10801,6 +10828,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    time = draw_time(3, time);
    memcpy(device->fetch, fetch_views, sizeof(fetch_views));
+   memcpy(device->fetch_unit, render->fetch_unit, sizeof(device->fetch_unit));
    int bound_fragment = bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                                    render->frag_compare_sampler, render->frag_sw_pair,
                                    &draw->fragment, draw->fragment_buffer_table,

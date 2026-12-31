@@ -6450,6 +6450,60 @@ rw_say_run(NSArray *works, NSUInteger from, NSUInteger to, float whole)
 }
 
 /*
+ * Stage 10C.87: a run with a video's picture over half the screen or more. In fullscreen that is 7 draws, 10 ms of GPU in
+ * memory, too few layers for tiles by the limits above. Its picture lies sideways in memory: drawn row by row over the whole
+ * screen each pixel is in another row of it, in a tile they are near each other. Whether that is the reason is NOT known, so
+ * for two minutes both ways take turns, 10 s each, and the kernel's times by kind of pass tell; then with tiles.
+ * metal_vtiles=0: by the limits, as before.
+ */
+#define RW_VIDEO_TURNS          12u
+
+static BOOL
+rw_video_tiles(NSArray *works, NSUInteger from, NSUInteger to, float whole, float layers)
+{
+	static mach_timebase_info_data_t tb;
+	static int wanted = -1;
+	static uint64_t began;
+	static unsigned turn = ~0u;
+	BOOL video = NO;
+
+	if (wanted < 0) {
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1;
+
+		mach_timebase_info(&tb);
+		wanted = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_vtiles=0") != NULL);
+	}
+	for (NSUInteger i = from; i < to && !video && wanted; i++) {
+		HakiosMetalWork *work = works[i];
+
+		for (unsigned t = 0; t < work->textureCount && !video; t++) {
+			id texture = work->textures[t];
+
+			/* (the brightness of a '420v' or '420f') */
+			video = texture != nil && [texture pixelFormat] == MTLPixelFormatR8Unorm &&
+			    [texture isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)texture surfaceID] != 0 &&
+			    rw_draw_covers(work, whole) >= whole / 2;
+		}
+	}
+	if (!video) {
+		return NO;
+	}
+	const uint64_t now = mach_absolute_time();
+
+	began = began ?: now;
+	const unsigned at = (unsigned)MIN((now - began) * tb.numer / tb.denom / 10000000000ull, (uint64_t)RW_VIDEO_TURNS);
+	const BOOL tiles = at % 2 == 0;
+
+	if (at != turn) {
+		turn = at;
+		rw_print("Stage 10C.87 a video over the screen, %lu draws, %.1f layers: %s from now on, turn %u of %u\n",
+		    (unsigned long)(to - from), layers, tiles ? "WITH TILES" : "in memory", at, RW_VIDEO_TURNS);
+	}
+	return tiles;
+}
+
+/*
  * Marks the runs of a self-reading pass, works[from..to), that are drawn with tiles. `bare`: it does not start from what is
  * there. Says how a pass is divided, once for each kind of pass.
  */
@@ -6488,7 +6542,8 @@ rw_plan_runs(NSArray *works, NSUInteger from, NSUInteger to, BOOL bare)
 		/* (every attachment that is drawn into is loaded and stored) */
 		const float bound = touched > 1 ? 32 - __builtin_clz(touched) : 1;
 		const BOOL tiles = !self && covers >= RW_RUN_PIXELS &&
-		    covers >= whole * (bound > 1 ? RW_RUN_LAYERS_TWO : bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS);
+		    (covers >= whole * (bound > 1 ? RW_RUN_LAYERS_TWO : bare && part == from ? RW_RUN_LAYERS_NEW : RW_RUN_LAYERS) ||
+		    rw_video_tiles(works, part, end, whole, covers / whole));
 
 		for (NSUInteger i = part; i < end && tiles; i++) {
 			((HakiosMetalWork *)works[i])->inPlace = 2;
@@ -7162,6 +7217,203 @@ rw_spent_wanted(void)
 	return wanted == 1;
 }
 
+/*
+ * Stage 10C.87: where the time goes when many small pictures are drawn for one of the screen (the shadows over a video, 120
+ * passes a picture, 20 to 28 ms). For 20 ms after a commit of so many draws a thread looks once a millisecond where the
+ * drawing one is. Each address of its stack counts once a look: `d` this driver, `a` its library, `c` Apple's cache. Three
+ * times RW_LOOKS looks a boot. metal_look=0: never.
+ */
+#define RW_LOOK_DRAWS   90
+#define RW_LOOKS        1500
+#define RW_LOOK_DEEP    40
+#define RW_LOOK_ROOM    4096            /* (a power of two) */
+
+static struct {
+	semaphore_t wake;
+	thread_act_t thread;
+	uintptr_t low, high, driver, driver_end, library, library_end, cache, cache_end;
+	uint64_t until;
+	unsigned looks, rounds, lost;
+	int on;                         /* 0: not begun, 1: it looks, -1: never */
+	struct { uintptr_t at; unsigned count; } seen[RW_LOOK_ROOM];
+} rw_look;
+
+static bool
+rw_look_image(const void *address, uintptr_t *begins, uintptr_t *ends)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fbase == NULL) {
+		return false;
+	}
+	const struct mach_header_64 *header = info.dli_fbase;
+	const uint8_t *command = (const uint8_t *)(header + 1);
+
+	for (uint32_t i = 0; i < header->ncmds; i++, command += ((const struct load_command *)command)->cmdsize) {
+		const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+
+		if (segment->cmd == LC_SEGMENT_64 && strcmp(segment->segname, "__TEXT") == 0) {
+			*begins = (uintptr_t)header;
+			*ends = *begins + segment->vmsize;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_look_count(uintptr_t at)
+{
+	unsigned place = (unsigned)((at >> 2) * 0x9e3779b1u) % RW_LOOK_ROOM;
+
+	for (unsigned i = 0; i < 64; i++, place = (place + 1) % RW_LOOK_ROOM) {
+		if (rw_look.seen[place].at == at || rw_look.seen[place].at == 0) {
+			rw_look.seen[place].at = at;
+			rw_look.seen[place].count++;
+			return;
+		}
+	}
+	rw_look.lost++;
+}
+
+static void
+rw_look_once(void)
+{
+	arm_thread_state64_t state;
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	uintptr_t at[RW_LOOK_DEEP];
+	unsigned n = 0;
+
+	/* (nothing here may need a lock: the thread that is stopped may hold it) */
+	if (thread_suspend(rw_look.thread) != KERN_SUCCESS) {
+		return;
+	}
+	if (thread_get_state(rw_look.thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
+		uintptr_t from = arm_thread_state64_get_sp(state), frame = arm_thread_state64_get_fp(state);
+
+		at[n++] = arm_thread_state64_get_pc(state);
+		while (n < RW_LOOK_DEEP && from >= rw_look.low && frame >= from && frame % 8 == 0 && frame <= rw_look.high - 16) {
+			at[n++] = ((const uintptr_t *)frame)[1];
+			from = frame + 16;
+			frame = ((const uintptr_t *)frame)[0];
+		}
+	}
+	(void)thread_resume(rw_look.thread);
+	for (unsigned i = 0; i < n; i++) {
+		unsigned k = 0;
+
+		while (k < i && at[k] != at[i]) {
+			k++;
+		}
+		if (k == i && at[i] != 0) {
+			rw_look_count(at[i]);
+		}
+	}
+	rw_look.looks += n != 0;
+}
+
+static void
+rw_look_say(void)
+{
+	char line[256];
+	int length = 0;
+
+	rw_print("Stage 10C.87 look %u: %u looks at commits of %u draws and more, %u places lost; address:looks, most first\n",
+	    ++rw_look.rounds, rw_look.looks, RW_LOOK_DRAWS, rw_look.lost);
+	for (unsigned said = 0; said < 160; said++) {
+		unsigned best = 0;
+
+		for (unsigned i = 1; i < RW_LOOK_ROOM; i++) {
+			best = rw_look.seen[i].count > rw_look.seen[best].count ? i : best;
+		}
+		const uintptr_t at = rw_look.seen[best].at;
+
+		if (rw_look.seen[best].count < 8) {
+			break;
+		}
+		const char kind = at >= rw_look.driver && at < rw_look.driver_end ? 'd' : at >= rw_look.library && at < rw_look.library_end ?
+		    'a' : at >= rw_look.cache && at < rw_look.cache_end ? 'c' : '?';
+		const uintptr_t base = kind == 'd' ? rw_look.driver : kind == 'a' ? rw_look.library : kind == 'c' ? rw_look.cache : 0;
+
+		length += snprintf(line + length, sizeof(line) - (size_t)length, " %c%lx:%u", kind, (unsigned long)(at - base),
+		    rw_look.seen[best].count);
+		rw_look.seen[best].count = 0;
+		if (said % 8 == 7) {
+			rw_print("Stage 10C.87 at%s\n", line);
+			length = 0;
+		}
+	}
+	if (length != 0) {
+		rw_print("Stage 10C.87 at%s\n", line);
+	}
+	memset(rw_look.seen, 0, sizeof(rw_look.seen));
+	rw_look.looks = rw_look.lost = 0;
+}
+
+static void *
+rw_look_thread(void *unused)
+{
+	mach_timebase_info_data_t tb = { 1, 1 };
+
+	(void)unused;
+	mach_timebase_info(&tb);
+	while (rw_look.rounds < 3) {
+		(void)semaphore_wait(rw_look.wake);
+		while (mach_absolute_time() < __atomic_load_n(&rw_look.until, __ATOMIC_ACQUIRE) && rw_look.looks < RW_LOOKS) {
+			mach_wait_until(mach_absolute_time() + 1000000ull * tb.denom / tb.numer);
+			rw_look_once();
+		}
+		if (rw_look.looks >= RW_LOOKS) {
+			rw_look_say();
+		}
+	}
+	return NULL;
+}
+
+/* A commit of `draws`, by the thread that calls. Under rw_pipe_lock. */
+static void
+rw_look_commit(unsigned draws)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (draws < RW_LOOK_DRAWS || rw_look.on < 0) {
+		return;
+	}
+	if (rw_look.on == 0) {
+		char args[1024] = { 0 };
+		size_t size = sizeof(args) - 1, length = 0;
+		const void *(*range)(size_t *) = (const void *(*)(size_t *))dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
+		pthread_attr_t attributes;
+		pthread_t thread;
+
+		rw_look.on = -1;
+		mach_timebase_info(&tb);
+		if (strcmp(getprogname(), "backboardd") != 0 || range == NULL ||
+		    (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_look=0") != NULL) ||
+		    !rw_look_image((const void *)&rw_look_commit, &rw_look.driver, &rw_look.driver_end) ||
+		    !rw_look_image(dlsym(mesa.handle, "rwa_submit"), &rw_look.library, &rw_look.library_end) ||
+		    semaphore_create(mach_task_self(), &rw_look.wake, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+			return;
+		}
+		rw_look.cache = (uintptr_t)range(&length);
+		rw_look.cache_end = rw_look.cache + length;
+		rw_look.thread = pthread_mach_thread_np(pthread_self());
+		rw_look.high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+		rw_look.low = rw_look.high - pthread_get_stacksize_np(pthread_self());
+		pthread_attr_init(&attributes);
+		pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&thread, &attributes, rw_look_thread, NULL) == 0) {
+			rw_look.on = 1;
+		}
+		pthread_attr_destroy(&attributes);
+	}
+	if (rw_look.on == 1 && rw_look.thread == pthread_mach_thread_np(pthread_self())) {
+		__atomic_store_n(&rw_look.until, mach_absolute_time() + 20000000ull * tb.denom / tb.numer, __ATOMIC_RELEASE);
+		(void)semaphore_signal(rw_look.wake);
+	}
+}
+
 static int rw_changes_step;             /* rw_changes_look(): 1: the next commit is kept, 2: the one after it is compared */
 
 static void
@@ -7531,6 +7783,7 @@ rw_changes_look(NSArray *all)
 			rw_spent.ended = cpu;
 		}
 		rw_spent_say(now);
+		rw_look_commit(draws);
 	}
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);

@@ -34,7 +34,9 @@ struct poplar_video_picture {
 	uint64_t luma, chroma;          /* where to; 0: the picture is thrown away */
 	uint32_t luma_row, chroma_row, room_width, room_height;
 	uint32_t wait;                  /* so many ms at most, up to 1000 */
-	/* the answer: */
+	uint32_t surface;               /* the IOSurface it goes into, locked for reading only; 0: any memory */
+	uint32_t reserved;
+	/* the answer (surface: 0 if it was taken for any memory: then its writing is still to be told) */
 	uint32_t state, width, height, flags, copy_us;
 	uint64_t time;
 };

@@ -3355,10 +3355,10 @@ index 0000000..90d8758
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/PoplarGPU.cpp b/iokit/Kernel/arm/PoplarGPU.cpp
 new file mode 100644
-index 0000000..aa4e250
+index 0000000..c30a3d5
 --- /dev/null
 +++ b/iokit/Kernel/arm/PoplarGPU.cpp
-@@ -0,0 +1,1779 @@
+@@ -0,0 +1,1786 @@
 +/*
 + * Sony Xperia XZ1 (poplar / MSM8998 v2.1 / Adreno 540 A540) msm DRM 1.7 IOKit user client.
 + *
@@ -4663,6 +4663,13 @@ index 0000000..aa4e250
 +	uint32_t written = 0;
 +
 +	if (seed == b->seed && (!reads || now - b->pushed < again)) {
++		return false;
++	}
++	/* (Stage 10C.87: the video chip's picture, pushed out when it was copied) */
++	if (s->clean && s->cleanSeed == seed) {
++		b->seed = seed;
++		b->pushed = now;
++		b->stamped = false;
 +		return false;
 +	}
 +	b->seed = seed;

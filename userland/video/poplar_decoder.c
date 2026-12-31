@@ -103,6 +103,8 @@ static struct {
 	size_t (*width)(CVPixelBufferRef);
 	size_t (*height)(CVPixelBufferRef);
 	uint32_t (*format)(CVPixelBufferRef);
+	void *(*surface)(CVPixelBufferRef);             /* (these two may be missing) */
+	uint32_t (*surface_id)(void *);
 } vt;
 
 struct frame {
@@ -880,7 +882,7 @@ static bool
 picture_take(struct decoder *d, uint32_t wait)
 {
 	struct poplar_video_picture picture = { .wait = wait };
-	bool wanted = false;
+	bool wanted = false, only_read = false;
 	int error = 0;
 
 	/* (the first of them may be one that does not come) */
@@ -897,7 +899,11 @@ picture_take(struct decoder *d, uint32_t wait)
 			return false;
 		}
 		format = vt.format(d->spare);
-		if ((format != '420v' && format != '420f') || vt.lock(d->spare, 0) != 0) {
+		/* an IOSurface is written and told of by the kernel, so its memory is only asked for here */
+		void *surface = vt.surface != NULL && vt.surface_id != NULL ? vt.surface(d->spare) : NULL;
+		picture.surface = surface != NULL ? vt.surface_id(surface) : 0;
+		only_read = picture.surface != 0;
+		if ((format != '420v' && format != '420f') || vt.lock(d->spare, only_read) != 0) {
 			chip_failed(d, "a pixel buffer of another kind", (int)format);
 			return false;
 		}
@@ -912,7 +918,11 @@ picture_take(struct decoder *d, uint32_t wait)
 		error = errno;
 	}
 	if (wanted) {
-		(void)vt.unlock(d->spare, 0);
+		(void)vt.unlock(d->spare, only_read);
+		if (only_read && error == 0 && picture.state == POPLAR_VIDEO_PICTURE && picture.surface == 0 &&
+		    vt.lock(d->spare, 0) == 0) {
+			(void)vt.unlock(d->spare, 0);   /* the kernel has written it as any memory: now it is told */
+		}
 	}
 	if (error != 0 || picture.state == POPLAR_VIDEO_END) {
 		chip_failed(d, error != 0 ? "no picture" : "it says that the video has ended", error);
@@ -1548,6 +1558,8 @@ poplar_decoder_register(void)
 			return;
 		}
 	}
+	vt.surface = (void *(*)(CVPixelBufferRef))dlsym(RTLD_DEFAULT, "CVPixelBufferGetIOSurface");
+	vt.surface_id = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
 	int device = open(POPLAR_VIDEO_DEVICE, O_RDWR | O_CLOEXEC), rating = 1000;
 	if (device < 0 && errno != EBUSY) {
 		SAY("the chip's device does not open (errno %d): Apple's decoder stays\n", errno);

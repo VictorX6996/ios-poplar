@@ -4075,10 +4075,10 @@ index 0000000..ec9ca02
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.c b/bsd/dev/sweet_poplar_video.c
 new file mode 100644
-index 0000000..36766b9
+index 0000000..a6bc5f6
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.c
-@@ -0,0 +1,2213 @@
+@@ -0,0 +1,2263 @@
 +/*
 + * The video chip (Venus, "video decoder and encoder"): H.264 decoded or made for one program at a time, by /dev/poplar-video
 + * (sweet_poplar_video.h). Only with the boot argument -vid. Nothing is started before a program asks for a size; then
@@ -5968,6 +5968,53 @@ index 0000000..36766b9
 +}
 +
 +/* The oldest picture there is, copied to where the program says. False: there is none yet. */
++#ifndef VIDEO_TEST
++/*
++ * Stage 10C.87: a picture into the IOSurface that `to' names, some rows at a time, each pushed out to memory while it is
++ * still near: for the GPU, which until now had all of it (3 MB) pushed at the drawing of it, 1.8 ms of backboardd's time.
++ * The surface's seed is told here too, so that nobody looks for writing. video_push=0: as before. False: it cannot be done so.
++ */
++extern void *sweet_surface_video_begin(uint32_t id, const uint32_t row[2], uint32_t height, uintptr_t at[2]);
++extern void sweet_surface_video_end(void *surface, bool written);
++extern void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++static TUNABLE(uint32_t, video_push, "video_push", 1);
++#define ROWS_AT_ONCE    16u
++
++static bool
++picture_push(const struct poplar_video_picture *to, vm_offset_t luma, vm_offset_t chroma, uint32_t row, uint32_t width,
++    uint32_t height, int *error)
++{
++	const uint32_t rows[2] = { to->luma_row, to->chroma_row };
++	const uint64_t user[2] = { to->luma, to->chroma };
++	const vm_offset_t from[2] = { luma, chroma };
++	uintptr_t at[2] = { 0, 0 };
++	static uint32_t said[2];
++	void *surface = video_push != 0 && to->surface != 0 ? sweet_surface_video_begin(to->surface, rows, height, at) : NULL;
++
++	if (to->surface != 0 && said[surface != NULL]++ == 0) {
++		printf("SWEET VIDEO: [10C.87] pictures of %ux%u are pushed out %s\n", width, height,
++		    surface != NULL ? "while they are copied" : "WHEN THEY ARE DRAWN, as before");
++	}
++	if (surface == NULL) {
++		return false;
++	}
++	for (uint32_t p = 0; p < 2 && *error == 0; p++) {
++		const uint32_t all = p == 0 ? height : height / 2;
++
++		for (uint32_t y = 0; y < all && *error == 0; y += ROWS_AT_ONCE) {
++			const uint32_t n = MIN(ROWS_AT_ONCE, all - y);
++
++			*error = rows_copy(from[p] + (vm_offset_t)y * row, row, user[p] + (uint64_t)y * rows[p], rows[p], width, n);
++			sweet_dcache_clean(at[p] + (vm_offset_t)y * rows[p], rows[p] * (n - 1) + width);
++		}
++	}
++	sweet_surface_video_end(surface, *error == 0);
++	return true;
++}
++#else
++#define picture_push(...)       false
++#endif
++
 +static bool
 +picture_take(struct poplar_video_picture *to, int *error)
 +{
@@ -6002,9 +6049,12 @@ index 0000000..36766b9
 +		return true;                    /* (the picture stays) */
 +	} else if (to->luma != 0) {
 +		sweet_dcache_flush(from, luma + row * (session.height / 2));
-+		*error = rows_copy(from, row, to->luma, to->luma_row, width, height);
-+		if (*error == 0) {
-+			*error = rows_copy(from + luma, row, to->chroma, to->chroma_row, width, height / 2);
++		if (!picture_push(to, from, from + luma, row, width, height, error)) {
++			to->surface = 0;
++			*error = rows_copy(from, row, to->luma, to->luma_row, width, height);
++			if (*error == 0) {
++				*error = rows_copy(from + luma, row, to->chroma, to->chroma_row, width, height / 2);
++			}
 +		}
 +	}
 +	to->state = POPLAR_VIDEO_PICTURE;
@@ -6294,10 +6344,10 @@ index 0000000..36766b9
 +#endif
 diff --git a/bsd/dev/sweet_poplar_video.h b/bsd/dev/sweet_poplar_video.h
 new file mode 100644
-index 0000000..43ecf05
+index 0000000..97eff26
 --- /dev/null
 +++ b/bsd/dev/sweet_poplar_video.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,81 @@
 +/*
 + * /dev/poplar-video: H.264 and HEVC decoded by the phone's video chip (bsd/dev/sweet_poplar_video.c). The same file is in the kernel's
 + * patch and in userland/video. One program at a time has the device open. It says the size (OPEN), hands in the bytes of one
@@ -6334,7 +6384,9 @@ index 0000000..43ecf05
 +	uint64_t luma, chroma;          /* where to; 0: the picture is thrown away */
 +	uint32_t luma_row, chroma_row, room_width, room_height;
 +	uint32_t wait;                  /* so many ms at most, up to 1000 */
-+	/* the answer: */
++	uint32_t surface;               /* the IOSurface it goes into, locked for reading only; 0: any memory */
++	uint32_t reserved;
++	/* the answer (surface: 0 if it was taken for any memory: then its writing is still to be told) */
 +	uint32_t state, width, height, flags, copy_us;
 +	uint64_t time;
 +};

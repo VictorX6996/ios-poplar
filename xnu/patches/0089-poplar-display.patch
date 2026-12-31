@@ -1,7 +1,7 @@
 The display: pictures and layers, in step with the panel, backlight, screen-off rest, recovery, power measurement.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..15cc95c 100644
+index a62416c..d6c8363 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -1,3 +1,4 @@
@@ -242,10 +242,11 @@ index a62416c..15cc95c 100644
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -96,36 +283,226 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -95,37 +282,227 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 
  	IOWorkLoop         *fWorkLoop;
  	IOTimerEventSource *fVsync;
- 	uint64_t            fVsyncCount;
+-	uint64_t            fVsyncCount;
 +	uint64_t            fLastTick;
 +	uint64_t            fVsyncPeriod;
 +	AbsoluteTime        fVsyncNext;
@@ -315,6 +316,7 @@ index a62416c..15cc95c 100644
 +	SweetSurface *fPendHold[SWEET_FB_LAYERS];           /* in-use holds for fPending */
 +	SweetSurface *fLayerHold[SWEET_FB_LAYERS];          /* ... while several layers show, until replaced */
  	bool          fDirty;
++	uint64_t      fVsyncCount;
 +	bool          fAhead;           /* the queued picture is one the next may be begun behind (SwapWait) */
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -537,7 +539,7 @@ index a62416c..15cc95c 100644
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
  	fWidth = (uint32_t)video.v_width;
-@@ -176,33 +605,429 @@ AppleCLCD::start(IOService *provider)
+@@ -176,33 +605,434 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -940,13 +942,16 @@ index a62416c..15cc95c 100644
 + * Stage 10C.84: a video of 30 pictures a second had the whole screen drawn 60 times a second, as its progress bar moves in
 + * between. While one plays and nobody has touched the screen for some seconds, every second refresh is not told of, so
 + * whoever draws in step with the panel does it 30 times. Any other rate (24, 25, 60) would become uneven and is left alone.
-+ * sweetfb_video30=0: never.
++ * Stage 10C.85: backboardd does not go by what it is told but by its wait for the picture it has given, so that wait takes
++ * two refreshes from one picture to the next meanwhile (sweet_video30_hold()). sweetfb_video30=0: never.
 + */
 +#define VIDEO30_LEAST   275u            /* tenths of a picture a second */
 +#define VIDEO30_MOST    325u
 +#define VIDEO30_STAYS   20u             /* once it is so, this much further off: the chip gives some pictures in bursts */
 +#define VIDEO30_TOUCH   4000u           /* ms */
 +static TUNABLE(uint32_t, sweet_fb_video30, "sweetfb_video30", 1);
++static bool     sweet_video30_on;
++static uint32_t sweet_video30_held;     /* pictures that waited for it (fLock) */
 +
 +/* Is this refresh to be left out? (the display's timer alone) */
 +static bool
@@ -961,9 +966,11 @@ index a62416c..15cc95c 100644
 +
 +	if (wanted != on) {
 +		on = wanted;
++		__atomic_store_n(&sweet_video30_on, on, __ATOMIC_RELAXED);
 +		if (++times <= 40u) {
-+			IOLog("SWEET FB: [10C.84] video30 %s: the video has %u.%u pictures a second; %llu refreshes left out so far\n",
-+			    on ? "ON" : "off", rate / 10u, rate % 10u, left);
++			IOLog("SWEET FB: [10C.84] video30 %s: the video has %u.%u pictures a second; %llu refreshes left out so far; "
++			    "[10C.85] %u pictures held\n", on ? "ON" : "off", rate / 10u, rate % 10u, left,
++			    __atomic_load_n(&sweet_video30_held, __ATOMIC_RELAXED));
 +		}
 +	}
 +	if (!on || (count & 1u) == 0u) {
@@ -973,7 +980,7 @@ index a62416c..15cc95c 100644
  	return true;
  }
  
-@@ -211,52 +1036,83 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -211,52 +1041,87 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	AppleCLCD *fb = (AppleCLCD *)owner;
  	uint64_t now = mach_absolute_time();
@@ -988,9 +995,13 @@ index a62416c..15cc95c 100644
  	};
  
 +	fb->armVsync(sender, now);
++	const bool wasOn = __atomic_load_n(&sweet_video30_on, __ATOMIC_RELAXED);
 +	const bool leaveOut = sweet_video30(count, fb->fPowerOff);
  	IOLockLock(fb->fLock);
 -	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++	if (wasOn || leaveOut) {
++		IOLockWakeup(fb->fLock, &fb->fVsyncCount, false);
++	}
 +	for (unsigned int i = 0; !leaveOut && i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
@@ -1074,7 +1085,7 @@ index a62416c..15cc95c 100644
  }
  
  void
-@@ -275,7 +1131,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
+@@ -275,7 +1140,15 @@ AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
  	if (i != (unsigned int)-1) {
  		fClients->removeObject(i);
  	}
@@ -1090,7 +1101,7 @@ index a62416c..15cc95c 100644
  }
  
  static uint32_t
-@@ -286,119 +1150,2118 @@ get32(const uint8_t *p, uint32_t off)
+@@ -286,119 +1159,2118 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
@@ -1326,7 +1337,6 @@ index a62416c..15cc95c 100644
 -		uint32_t id = get32(rec, 0x54 + 4 * layer);
 -		const uint8_t *a = rec + 0x64 + 16 * layer;
 -		const uint8_t *b = rec + 0xc4 + 16 * layer;
--		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
 +	uint64_t n = ++sweet_fb_swap_count;
 +	if (sweet_fb_fps_since == 0) {
 +		sweet_fb_fps_since = now;
@@ -1533,7 +1543,7 @@ index a62416c..15cc95c 100644
 +		uint32_t id = get32(rec, 0x54 + 4 * layer);
 +		const uint8_t *a = rec + 0x64 + 16 * layer;
 +		const uint8_t *b = rec + 0xc4 + 16 * layer;
-+		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+ 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
  		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
  		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
  
@@ -3282,7 +3292,7 @@ index a62416c..15cc95c 100644
  }
  
  bool
-@@ -519,6 +3382,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -519,6 +3391,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = SWEET_FB_DOT_PITCH;
  		outCount = 1;
  		break;
@@ -3300,7 +3310,7 @@ index a62416c..15cc95c 100644
  	case kSweetFBNotifications:
  		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
  			uint32_t type = (uint32_t)args->scalarInput[2];
-@@ -535,17 +3409,98 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,17 +3418,117 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -3341,6 +3351,8 @@ index a62416c..15cc95c 100644
  		break;
 -	case kSweetFBSwapWait:
 +	case kSweetFBSwapWait: {
++		static uint32_t heldFor;                /* the picture waited for last, and the refresh it was let go at (fLock) */
++		static uint64_t heldAt;
 +		uint64_t waitStart = mach_absolute_time();
 +		AbsoluteTime deadline = 0, giveUp = 0;
 +		clock_interval_to_deadline(120, kMillisecondScale, &deadline);
@@ -3384,6 +3396,23 @@ index a62416c..15cc95c 100644
 +				}
 +			}
 +		}
++		/* Stage 10C.85: while a video of 30 pictures a second plays, the next picture is begun two refreshes after this one. */
++		if (args->scalarInputCount >= 1 && args->scalarInput[0] != 0 && (uint32_t)args->scalarInput[0] != heldFor) {
++			bool held = false;
++			clock_interval_to_deadline(40, kMillisecondScale, &deadline);
++			while (__atomic_load_n(&sweet_video30_on, __ATOMIC_RELAXED) && !fFB->fPowerOff &&
++			    fFB->fVsyncCount - heldAt < 2u) {
++				held = true;
++				if (IOLockSleepDeadline(fFB->fLock, &fFB->fVsyncCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					break;
++				}
++			}
++			if (held) {
++				__atomic_fetch_add(&sweet_video30_held, 1u, __ATOMIC_RELAXED);
++			}
++			heldFor = (uint32_t)args->scalarInput[0];
++			heldAt = fFB->fVsyncCount;
++		}
 +		uint32_t queued = fFB->fQueuedSwapID, presented = fFB->fPresentedSwapID;
 +		IOLockUnlock(fFB->fLock);
 +		static uint32_t calls;
@@ -3401,7 +3430,7 @@ index a62416c..15cc95c 100644
  	default:
  		break;
  	}
-@@ -568,4 +3523,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -568,4 +3551,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	return ret;
  }

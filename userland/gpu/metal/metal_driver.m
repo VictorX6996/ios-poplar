@@ -94,6 +94,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <time.h>
@@ -4500,6 +4501,29 @@ rw_surface_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 	return h;
 }
 
+/* How many bytes from `base` on can be read, `most` at most: up to the first page that is not there. */
+static size_t
+rw_readable(const void *base, size_t most)
+{
+	vm_address_t at = (vm_address_t)base;
+	const vm_address_t end = at + most;
+
+	while (at < end) {
+		vm_address_t start = at;
+		vm_size_t size = 0;
+		vm_region_basic_info_data_64_t info;
+		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t object = MACH_PORT_NULL;
+
+		if (vm_region_64(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object)
+		    != KERN_SUCCESS || start > at || (info.protection & VM_PROT_READ) == 0) {
+			break;
+		}
+		at = start + size;
+	}
+	return (size_t)(MIN(at, end) - (vm_address_t)base);
+}
+
 - (BOOL)copyFromSurface:(IOSurfaceRef)surface
 {
 	uint32_t seed;
@@ -4515,8 +4539,26 @@ rw_surface_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 	    _shape.height > IOSurfaceGetHeightOfPlane(surface, _copiedPlane))) {
 		base = NULL;            /* (more than the plane has) */
 	}
+	/*
+	 * Stage 10C.85: a texture can be larger than the surface it is asked for (YouTube going to the whole screen), and
+	 * backboardd ended reading on behind the surface's memory. Only what is there is taken.
+	 */
+	size_t height = _shape.height;
+	if (!planar && base != NULL && row != 0) {
+		height = MIN(height, IOSurfaceGetAllocSize(surface) / row);
+		height = MIN(height, rw_readable(base, height * row) / row);
+		if (height != _shape.height) {
+			RW_AGAIN("Stage 10C.85 surface %u is smaller than its texture: %ux%u format %u asked for, %zux%zu there, row %zu, "
+			         "%zu bytes in all; %zu rows taken\n", IOSurfaceGetID(surface), _shape.width, _shape.height,
+			         _shape.pixel_format, IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), row,
+			         IOSurfaceGetAllocSize(surface), height);
+		}
+		if (height == 0) {
+			base = NULL;
+		}
+	}
 	if (base != NULL && row != 0) {
-		uint64_t h = rw_surface_hash(base, row, _shape.height, MIN(row, (size_t)_shape.width * 4));
+		uint64_t h = rw_surface_hash(base, row, height, MIN(row, (size_t)_shape.width * 4));
 
 		if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
 			_copiedStable++;
@@ -4524,10 +4566,10 @@ rw_surface_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 		} else {
 			RW_AGAIN("Stage 10B.4 copy upload sid=%u seed=%u previous=%u pitch=%zu\n",
 			    IOSurfaceGetID(surface), seed, _copiedSeed, row);
-			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
+			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, height) mipmapLevel:0
 				  withBytes:base bytesPerRow:row];
 			if (!planar) {
-				rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+				rw_say_surface_colour(surface, base, row, _shape.width, height, true);
 			}
 			_copiedStable = 0;
 			_copiedHash = h;

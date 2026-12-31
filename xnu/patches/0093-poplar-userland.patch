@@ -1295,10 +1295,10 @@ index cb67b4d..3812bb5 100644
  };
 diff --git a/bsd/kern/sweet_stage.c b/bsd/kern/sweet_stage.c
 new file mode 100644
-index 0000000..6109182
+index 0000000..b496b78
 --- /dev/null
 +++ b/bsd/kern/sweet_stage.c
-@@ -0,0 +1,1164 @@
+@@ -0,0 +1,1223 @@
 +/*
 + * Sony Xperia XZ1 (poplar) boot-time /poplar staging unpacker.
 + *
@@ -2433,6 +2433,64 @@ index 0000000..6109182
 +	return rootvnode != NULLVP && sweet_kern_unlink(marker, ctx) == 0 && VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx) == 0;
 +}
 +
++/*
++ * Stage 10C.85: services of iOS this phone has no use for are not started: launchd's own list of what is switched off, read
++ * after its boot tasks (this runs in one of them). Most of the gain is healthappd's, 30 s of a core once a boot. The list
++ * stays on the disk, so svc_off=0 takes it away again; one that is not ours is left alone.
++ */
++#define STAGE_OFF_LIST          "/private/var/db/com.apple.xpc.launchd/disabled.plist"
++#define STAGE_OFF_MARKER        "/poplar/.services_off"
++static TUNABLE(uint32_t, stage_services_off, "svc_off", 1);
++static const char stage_off[] =
++	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	"<plist version=\"1.0\">\n<dict>\n"
++	"\t<key>com.apple.healthappd</key><true/>\n"
++	"\t<key>com.apple.healthrecordsd</key><true/>\n"
++	"\t<key>com.apple.spotlightknowledged</key><true/>\n"
++	"\t<key>com.apple.nand.aspcarry</key><true/>\n"
++	"\t<key>com.apple.wifivelocityd</key><true/>\n"
++	"\t<key>com.apple.betaenrollmentd</key><true/>\n"
++	"\t<key>com.apple.mediasetupd</key><true/>\n"
++	"\t<key>com.apple.fitcore</key><true/>\n"
++	"\t<key>com.apple.fitnesscoachingd</key><true/>\n"
++	"\t<key>com.apple.ndoagent</key><true/>\n"
++	"\t<key>com.apple.financed</key><true/>\n"
++	"\t<key>com.apple.watchlistd</key><true/>\n"
++	"\t<key>com.apple.MTLAssetUpgraderD</key><true/>\n"
++	"\t<key>com.apple.proactiveeventtrackerd</key><true/>\n"
++	"</dict>\n</plist>\n";
++
++static void
++stage_services(vfs_context_t ctx)
++{
++	const bool there = stage_path_exists(STAGE_OFF_LIST, ctx), ours = stage_path_exists(STAGE_OFF_MARKER, ctx);
++	const char *what = "left as it is";
++	int err = 0;
++
++	if (stage_services_off == 0u) {
++		if (ours) {
++			err = there ? sweet_kern_unlink(STAGE_OFF_LIST, ctx) : 0;
++			if (err == 0) {
++				err = sweet_kern_unlink(STAGE_OFF_MARKER, ctx);
++			}
++			what = "taken away";
++		}
++	} else if (ours || !there) {
++		/* the marker first: without it the list could not be taken away again */
++		err = stage_write_file(STAGE_OFF_MARKER, (const uint8_t *)"ours\n", 5u, 0644, ctx);
++		if (err == 0) {
++			err = stage_write_file(STAGE_OFF_LIST, (const uint8_t *)stage_off, sizeof(stage_off) - 1u, 0644, ctx);
++		}
++		if (err != 0) {
++			(void)sweet_kern_unlink(STAGE_OFF_LIST, ctx);   /* half a list is worse than none */
++		}
++		what = "written";
++	}
++	printf("SWEET STAGE: [10C.85] services switched off: svc_off=%u, a list was %s%s, %s (%d)\n", stage_services_off,
++	    there ? "there" : "not there", ours ? " and ours" : "", what, err);
++}
++
 +void
 +sweet_stage_unpack(void)
 +{
@@ -2452,6 +2510,7 @@ index 0000000..6109182
 +	stage_install_metal(ctx);
 +	stage_fix_tmp_and_audio(ctx);
 +	stage_apps_and_ls(ctx);
++	stage_services(ctx);
 +	stage_grow_root(ctx);
 +}
 +

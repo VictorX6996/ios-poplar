@@ -4,6 +4,8 @@
 
 **iOS 16 của Apple chạy trên Sony Xperia XZ1.**
 
+> **Tình trạng dự án: tạm dừng từ ngày 02/01/2027.** Hiện chưa có kế hoạch làm tiếp. Mã nguồn và hướng dẫn cài đặt vẫn để ở đây. Commit mới nhất có thay đổi hệ thống, `a09531b` (Stage 10C.88), đã build được nhưng chưa thử trên máy; commit gần nhất đã thử là `c59b461` (Stage 10C.87).
+
 Đây là bản port của [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (nhân XNU mã nguồn mở của Apple, xnu-8796, trên Redmi Note 10 Pro) sang Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), dựa trên [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). Phía trên nhân là **phần hệ thống iOS 16.7.16 (20H392) của iPhone X**: launchd, các tiến trình nền, backboardd và SpringBoard.
 
 Tính đến **28/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.

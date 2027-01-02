@@ -4,7 +4,7 @@
 
 **Apple's iOS 16 running on a Sony Xperia XZ1.**
 
-> **Project status: on hold since 2 January 2027.** No further work is planned for now. The code and the install guide stay here. The newest commit that changes the system, `a09531b` (Stage 10C.88), builds but has not been tested on a phone; the last one tested is `c59b461` (Stage 10C.87).
+> **Project status: on hold since 2 January 2027 because my friend borrowed the phone and I'm no longer have the device to test.** No further work is planned for now. The code and the install guide stay here. The newest commit that changes the system, `a09531b` (Stage 10C.88), builds but has not been tested on a phone; the last one tested is `c59b461` (Stage 10C.87).
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 

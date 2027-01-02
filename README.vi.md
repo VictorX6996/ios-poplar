@@ -8,7 +8,7 @@
 
 Đây là bản port của [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (nhân XNU mã nguồn mở của Apple, xnu-8796, trên Redmi Note 10 Pro) sang Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), dựa trên [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) và [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). Phía trên nhân là **phần hệ thống iOS 16.7.16 (20H392) của iPhone X**: launchd, các tiến trình nền, backboardd và SpringBoard.
 
-Tính đến **28/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, và driver **Metal** chạy Bản đồ và Safari trên GPU. YouTube phát được, có tiếng ở **cả hai loa**.
+Tính đến **31/12/2026**, máy khởi động được vào **màn hình chính iOS** trên bốn nhân Gold, dùng được **cảm ứng, phím cứng, Wi-Fi, mạng qua USB, sạc pin và chỉnh độ sáng**. GPU Adreno 540 vẽ giao diện qua Mesa freedreno, bằng driver **Metal** của dự án hoặc bằng OpenGL ES; Bản đồ và Safari cũng dùng Metal. YouTube, Facebook và TikTok phát được video, có tiếng ở **cả hai loa**.
 
 **Muốn thử?** Xem phần [Cài đặt dễ dàng](#cài-đặt-dễ-dàng-windows): chỉ cần một máy tính Windows, GitHub sẽ lo phần biên dịch.
 
@@ -25,23 +25,25 @@ Tính đến **28/12/2026**, máy khởi động được vào **màn hình chí
 | Bộ nhớ trong | Driver UFS; phân vùng gốc iOS là HFS+ có journal nằm trong `userdata`, đọc và ghi được, tự mở rộng lên 48 GB |
 | Màn hình | Tấm nền 1080×1920 kiểu command mode, qua MDP5. iOS thấy 1125×2001: bề ngang của iPhone X theo đúng tỉ lệ màn hình máy, rồi thu lại cho vừa. Hình được gửi khớp với nhịp 60 Hz của tấm nền, không bị xé hình |
 | Giao diện | Màn hình khoá, màn hình chính, hình nền, Cài đặt, Safari, Bản đồ và các ứng dụng khác |
-| GPU | Adreno 540: phần vẽ OpenGL ES của CoreAnimation chạy trên Mesa freedreno, và thiết bị Metal cho Bản đồ và WebKit. GPU bị treo sẽ được khởi động lại và chạy tiếp |
+| GPU | Adreno 540 chạy trên Mesa freedreno. CoreAnimation vẽ toàn màn hình bằng driver Metal của dự án hoặc bằng OpenGL ES; với `metal_ca=1`, hai cách này luân phiên qua mỗi lần khởi động, và OpenGL sẽ thay thế nếu lần chạy Metal bị lỗi. Metal nhanh hơn. Bản đồ, Thời tiết và WebKit cũng có thiết bị Metal riêng. GPU bị treo sẽ được khởi động lại và chạy tiếp |
 | Cảm ứng và phím | Cảm ứng Synaptics ClearPad, phím nguồn và phím âm lượng |
 | Wi-Fi | WCN3990, 2,4 và 5 GHz, tự kết nối khi khởi động. Firmware lấy từ chính các phân vùng của máy |
 | USB | Mạng nối với máy tính (`192.168.7.2`), kèm nhật ký nhân trực tiếp trên cổng UDP 5140 |
-| Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V |
+| Pin | Báo dung lượng, sạc và USB-PD ở 5 V và 9 V. Khi tắt màn hình, cảm ứng, âm thanh và Wi-Fi chuyển sang chế độ nghỉ |
 | Độ sáng | Điều khiển đèn nền qua PMI8998 |
 | Đồng hồ | Giữ giờ qua các lần khởi động lại nhờ đồng hồ thời gian thực của PMIC |
 | Âm thanh | iOS phát ra cả hai loa: plug-in CoreAudio → DSP âm thanh → SLIMbus → codec WCD9335 → SoundWire → hai mạch khuếch đại WSA881x (`adsp=5`). Dùng đúng bộ chỉnh âm (EQ) của Sony cho từng loa và mức tăng 12 dB như Android, kèm bộ giới hạn để tránh méo tiếng và quá tải. Phím âm lượng theo đường cong âm lượng của Android, và máy tự giảm tiếng nếu mạch khuếch đại bị nóng. Loa sẵn sàng trước khi màn hình khoá hiện ra |
-| Video | Chip video riêng của máy (Venus) giải mã **H.264 và HEVC** cho iOS, tối đa 1080p, nên CPU không phải làm việc này nữa. Ứng dụng dùng chip qua VideoToolbox, nhờ một plug-in của dự án. Phần **nén** H.264 bằng chip, dùng khi quay màn hình và xuất video, cũng đã hoạt động: **quay được màn hình** và video quay được lưu vào Ảnh |
+| Video | Chip video riêng của máy (Venus) giải mã **H.264 và HEVC** cho iOS, tối đa 1080p, nên CPU không phải làm việc này nữa. Ứng dụng dùng chip qua VideoToolbox, nhờ một plug-in của dự án (`-vid`). Khi phát video 30 hình mỗi giây, màn hình cũng chỉ vẽ 30 lần mỗi giây để đỡ tốn pin. Phần **nén** H.264 bằng chip, dùng khi quay màn hình và xuất video, cũng đã hoạt động: **quay được màn hình** và video quay được lưu vào Ảnh |
+| Dịch vụ nền | 14 dịch vụ không cần thiết trên máy này được tắt ngay từ lúc khởi động (`svc_off=0` để bật lại) |
 | Tweak | Chạy qua [ElleKit](https://github.com/tealbathingsuit/ellekit), trong màn hình chính và các ứng dụng. Sileo cùng các gói Procursus cũng chạy và tải được nguồn, nhưng phần cài đặt dễ dàng bên dưới không kèm theo Sileo: gói này được tạo riêng bằng `tools/mk-jb.py` |
 
 ## Những gì chưa chạy
 
 - **Âm thanh chỉ phát ra loa ngoài**: chưa có tai nghe, loa thoại và micro. Âm thanh đã được tinh chỉnh theo thông số của Sony, nhưng chưa dùng phần bảo vệ loa của Android, vốn đo loa ngay trong lúc phát. Thay vào đó, loa được bảo vệ bằng mức giới hạn công suất thận trọng hơn, nên khi mở nhạc to ở âm lượng tối đa, tiếng có thể nhỏ đi một chút sau một lúc. Có lần khởi động chip âm thanh chạy lỗi; driver tự nhận ra và khởi động lại chip, tối đa năm lần.
 - **Chưa có Bluetooth, mạng di động, camera, cảm biến, GPS và Secure Enclave.** `bluetoothd` và `fairplayd` liên tục tự khởi động lại.
-- **Tốc độ**: khi vuốt màn hình chính, máy vẽ được khoảng 36 đến 47 hình mỗi giây. Thư viện ứng dụng, lúc mở, đóng ứng dụng và trình chuyển ứng dụng vẫn hơi giật: những hình chậm mất khoảng 23 ms, trong khi muốn đạt 60 hình mỗi giây thì chỉ được 16,7 ms. CPU (khoảng 18 ms) và GPU (khoảng 21 ms) đều vượt mức này. Bản đồ còn chậm.
-- **Vài lỗi hiển thị nhỏ**: các nút tròn "−" nhấp nháy khi sửa màn hình chính, một số nút và bảng trong Bản đồ nhấp nháy khi di chuyển bản đồ, và hình nền màn hình khoá hiện chậm khoảng 6 giây sau khi khởi động.
+- **Tốc độ**: với Metal, màn hình chính và thao tác cuộn phần lớn đã mượt, khoảng 48 hình mỗi giây ở những lúc nặng, nhưng lần chạm đầu tiên sau khi khởi động vẫn giật và thư mục mở còn chậm. Khi phát video, `backboardd` (tiến trình vẽ màn hình) chiếm khoảng 40% một nhân ở chế độ toàn màn hình, 52% ở trình phát nhỏ và 60% với video 1080p 60 hình mỗi giây. Lúc vào và ra chế độ toàn màn hình còn hơi trễ.
+- **Nhiệt và pin**: máy ấm lên khi dùng. Khi tắt màn hình, máy vẫn tốn khoảng 2 W vì các nhân chưa tắt nguồn hẳn được: khoảng 5% pin trong 15 phút.
+- **Vài lỗi hiển thị nhỏ**: nhiều mặt đồng hồ trong thư viện của ứng dụng Watch hiện thành màu hồng tím đặc (Stage 10C.88 có thể sửa được lỗi này, nhưng chưa thử trên máy), và khung thư mục đôi khi trắng lên trong chốc lát.
 - **Chip video** chỉ làm một việc mỗi lúc. Video thứ hai, hoặc video đang phát trong lúc quay màn hình, sẽ do CPU giải mã. VP9 thì luôn do CPU giải mã.
 - **Chỉ dùng 4 trên 8 nhân.**
 - **Bảo mật đang tắt**: không kiểm tra chặt chữ ký mã và sandbox, không mã hoá dữ liệu.
@@ -203,7 +205,7 @@ python tools/im4p.py research/ipsw-x/Firmware/all_flash/DeviceTree.d22ap.im4p re
 Sau đó đóng gói tất cả:
 
 ```powershell
-$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
+$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 -vid metal_ca=1 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
 $env:EMBED_PAYLOAD = '0'
 python tools/mkadt.py build/poplar.adt
 python tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin --stage build/poplar-stage9c.tar --cmdline $bootArgs
@@ -258,6 +260,9 @@ Các tệp của Apple, Sony và Qualcomm, cùng những tệp riêng của từ
 | `cpus=4` | Dùng cả bốn nhân Gold |
 | `rd=ufsroot0 ufsrw=1` | Phân vùng gốc trong `userdata`, cho phép ghi |
 | `metal=1`, `metal_webgl=1`, `metal_align=1` | Thiết bị Metal, cho WebKit dùng Metal, và cách căn bề mặt mà GPU cần |
+| `metal_ca=1` | Metal và OpenGL luân phiên vẽ toàn màn hình qua mỗi lần khởi động. Không có tham số này thì luôn dùng OpenGL |
+| `-vid` | Khởi động chip video. Không có tham số này thì CPU giải mã video |
+| `svc_off=0` | Bật lại 14 dịch vụ nền đã bị tắt |
 | `poplar_inject=LIB,NAMES` | Các tiến trình nạp bản sửa của dự án |
 | `sweetfb_noconsole=1` | Ngừng in chữ của nhân khi iOS hiện hình đầu tiên |
 | `adsp=5` | Đưa âm thanh của iOS ra loa. Mặc định tắt; `1` đến `4` là các bước thử trước đó, trong đó `4` phát âm thử |
@@ -272,12 +277,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Kế hoạch
 
+Dự án đang tạm dừng. Dưới đây là những việc đã xong và những việc sẽ làm tiếp nếu dự án được nối lại.
+
 1. **Loa**: ~~khởi động DSP âm thanh~~, ~~truyền tín hiệu im lặng~~, ~~kết nối tới codec~~, ~~phát âm thử nhỏ~~, ~~âm thanh của iOS qua bộ giới hạn~~, ~~to hơn~~, ~~cả hai loa chạy ở mọi lần khởi động~~, ~~đường cong âm lượng của Android~~, ~~âm ngắn không còn bị mất~~, ~~tinh chỉnh âm thanh của Sony~~, ~~giảm tiếng khi mạch khuếch đại nóng~~, tiếp theo là phần bảo vệ loa của Android, rồi tai nghe, loa thoại và micro.
-2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~.
-3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, ~~không đọc lại những hình chưa thay đổi~~, ~~vẽ nhãn chữ nhẹ hơn~~, ~~chỉ đọc lại phần màn hình cần dùng~~, ~~giảm thời gian CPU cho mỗi hình, phần đầu~~, tiếp theo là giảm thêm nữa, bớt số lượt vẽ cả màn hình, và chạy CoreAnimation trên Metal.
+2. **Màn hình**: ~~iOS theo đúng tỉ lệ tấm nền~~, ~~GPU lo việc thu phóng~~, ~~hình khớp nhịp với tấm nền~~, ~~giảm một nửa số hình khi phát video 30 hình mỗi giây~~.
+3. **Tốc độ**: ~~xung CPU giới hạn theo nhiệt độ~~, ~~bớt số lần xả lệnh giữa một hình~~, ~~đo xem thời gian vẽ mất vào đâu~~, ~~kiểm tra bề mặt thay đổi nhanh hơn~~, ~~chỉ vẽ trong phần màn hình cần vẽ~~, ~~không đọc lại những hình chưa thay đổi~~, ~~vẽ nhãn chữ nhẹ hơn~~, ~~chỉ đọc lại phần màn hình cần dùng~~, ~~giảm thời gian CPU cho mỗi hình, phần đầu~~, ~~chạy CoreAnimation trên Metal~~, ~~bớt số lượt vẽ cả màn hình~~, ~~bắt đầu hình kế tiếp khi GPU còn đang vẽ hình trước~~, ~~đọc thẳng hình của video, không chép lại~~, tiếp theo là lần chạm đầu tiên sau khi khởi động, giảm thời gian GPU cho video toàn màn hình, và đưa video vào một lớp hiển thị riêng.
 4. **Tweak**: ~~bộ nạp~~, ~~ElleKit~~, ~~Sileo cùng các gói Procursus~~, ~~tweak trong màn hình chính và các ứng dụng~~.
-5. **Chip video**: ~~khởi động firmware~~, ~~mở phiên làm việc~~, ~~giải mã H.264~~, ~~đưa vào iOS~~, ~~HEVC~~, ~~nén H.264~~, ~~quay màn hình~~, tiếp theo là hai video cùng lúc.
-6. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
+5. **Metal**: ~~Bản đồ và Safari~~, ~~toàn màn hình~~, ~~Bản đồ không còn nhấp nháy hay bị treo~~, tiếp theo là các mặt đồng hồ trong ứng dụng Watch (đã build, chưa thử), và Metal cho mọi ứng dụng.
+6. **Điện năng**: ~~nghỉ khi tắt màn hình~~, ~~tắt các dịch vụ không cần thiết~~, tiếp theo là cho các nhân tắt nguồn.
+7. **Chip video**: ~~khởi động firmware~~, ~~mở phiên làm việc~~, ~~giải mã H.264~~, ~~đưa vào iOS~~, ~~HEVC~~, ~~nén H.264~~, ~~quay màn hình~~, tiếp theo là hai video cùng lúc.
+8. **Cả tám nhân**: XNU với trang nhớ 4K, dạng thử nghiệm.
 
 ## Ghi công
 

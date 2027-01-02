@@ -8,7 +8,7 @@
 
 This is a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Apple's open-source XNU kernel, xnu-8796, on a Redmi Note 10 Pro) to the Sony **Xperia XZ1** (`poplar`, Qualcomm **MSM8998** / Snapdragon 835), by way of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) and [NWylynko/ios-flame](https://github.com/NWylynko/ios-flame). On top of it runs the **iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd and SpringBoard.
 
-As of **2026-12-28** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, and a **Metal** driver runs Maps and Safari on the GPU. YouTube plays, with sound from **both speakers**.
+As of **2026-12-31** the phone boots to the **iOS home screen** on its four Gold cores, with **touch, buttons, Wi-Fi, USB networking, charging and brightness**. The Adreno 540 draws the interface through Mesa freedreno, with our **Metal** driver or with OpenGL ES, and Maps and Safari use Metal too. YouTube, Facebook and TikTok play video, with sound from **both speakers**.
 
 **Want to try it?** Go to [Easy install](#easy-install-windows): a Windows PC is enough, and GitHub does the building.
 
@@ -25,23 +25,25 @@ As of **2026-12-28** the phone boots to the **iOS home screen** on its four Gold
 | Storage | UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write. It grows by itself to 48 GB |
 | Display | 1080×1920 command-mode panel through MDP5. iOS sees 1125×2001, an iPhone X's width in the panel's own shape, scaled to fit. Pictures are sent in step with the panel's 60 Hz pulse, without tearing |
 | GUI | Lock screen, home screen, wallpaper, Settings, Safari, Maps and other apps |
-| GPU | Adreno 540: CoreAnimation's OpenGL ES renderer on Mesa freedreno, and a Metal device for Maps and WebKit. A hung GPU is reset and carries on |
+| GPU | Adreno 540 on Mesa freedreno. CoreAnimation draws the whole screen with our Metal driver or with OpenGL ES; with `metal_ca=1` the two take turns at each start, and OpenGL takes over if the Metal start crashes. Metal is the faster of the two. Maps, Weather and WebKit have a Metal device as well. A hung GPU is reset and carries on |
 | Touch and keys | Synaptics ClearPad touch, power and volume keys |
 | Wi-Fi | WCN3990, 2.4 and 5 GHz, joins on boot. The firmware comes from the phone's own partitions |
 | USB | Network link to a PC (`192.168.7.2`) with the live kernel log on UDP port 5140 |
-| Battery | Gauge, charging and USB-PD at 5 V and 9 V |
+| Battery | Gauge, charging and USB-PD at 5 V and 9 V. With the screen off, touch, sound and Wi-Fi go to rest |
 | Brightness | Backlight control through PMI8998 |
 | Clock | Time kept across reboots with the PMIC's real-time clock |
 | Sound | iOS plays through both speakers: CoreAudio plug-in → audio DSP → SLIMbus → WCD9335 codec → SoundWire → two WSA881x amplifiers, (`adsp=5`). It uses Sony's own equalizer settings for each speaker and the same 12 dB boost as Android, with a limiter against distortion and overload. The volume buttons follow Android's volume curve, and the sound is turned down if an amplifier gets hot. It is ready before the lock screen appears |
-| Video | The phone's own video chip (Venus) decodes **H.264 and HEVC** for iOS, up to 1080p, so the CPU no longer has to. Apps get it through VideoToolbox, with a plug-in of ours. **Making** H.264 with the chip, for screen recording and export, works too: **the screen can be recorded** and the recording is saved to Photos |
+| Video | The phone's own video chip (Venus) decodes **H.264 and HEVC** for iOS, up to 1080p, so the CPU no longer has to. Apps get it through VideoToolbox, with a plug-in of ours (`-vid`). While a video of 30 pictures a second plays, the screen is drawn 30 times a second too, which saves power. **Making** H.264 with the chip, for screen recording and export, works too: **the screen can be recorded** and the recording is saved to Photos |
+| Services | 14 background services that are of no use here are switched off at the start (`svc_off=0` brings them back) |
 | Tweaks | Work through [ElleKit](https://github.com/tealbathingsuit/ellekit), in the home screen and in apps. Sileo with the Procursus packages also runs and fetches its sources, but the easy install below does not include it: its pack is made separately with `tools/mk-jb.py` |
 
 ## What does not work (yet)
 
 - **Sound comes only from the speakers**: no headphones, earpiece or microphone. The tuning is Sony's, but Android's speaker protection, which measures the speakers while they play, isn't used here. A more careful power limit protects them instead, so loud music can get a little quieter after a while at full volume. On some boots the audio chip starts badly; the driver notices and restarts it, up to five times.
 - **No Bluetooth, cellular, camera, sensors, GPS or Secure Enclave.** `bluetoothd` and `fairplayd` keep relaunching.
-- **Speed**: swiping the home screen draws about 36 to 47 pictures a second. App Library, opening and closing apps and the app switcher still lag a little: their slow pictures take about 23 ms, and 60 a second needs 16.7 ms. The CPU (about 18 ms) and the GPU (about 21 ms) are both over that. Maps is slow.
-- **Small drawing faults**: the round "−" badges flicker while you edit the home screen, some of Maps' buttons and panels flicker while you move the map, and the lock screen's wallpaper comes about 6 seconds late after a start.
+- **Speed**: with Metal the home screen and scrolling are mostly smooth, at about 48 pictures a second in heavy moments, but the first tap after a start still stutters, and folders open slowly. A video keeps `backboardd`, which draws the screen, at about 40% of a core in fullscreen, 52% in the small player and 60% for a 1080p video of 60 pictures a second. The change to and from fullscreen is a little late.
+- **Heat and battery**: the phone gets warm in use. With the screen off it still takes about 2 W, as the cores never power down fully: about 5% of the battery in 15 minutes.
+- **Small drawing faults**: many watch faces in the Watch app's gallery are solid magenta (Stage 10C.88 should fix this, not tested yet), and a folder's box can turn white for a moment.
 - **Video chip**: it does one thing at a time. A second video, or a video that plays during a screen recording, is decoded by the CPU. VP9 always is.
 - **Only 4 of 8 cores.**
 - **Security is off**: permissive code signing and sandbox, no data protection.
@@ -203,7 +205,7 @@ python tools/im4p.py research/ipsw-x/Firmware/all_flash/DeviceTree.d22ap.im4p re
 Then pack everything:
 
 ```powershell
-$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
+$bootArgs = 'debug=0xc serial=3 cpus=4 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 launchd_unsecure_cache=1 wdt=-1 ufslogsecs=1 sweetfb_noconsole=1 metal=1 metal_webgl=1 metal_align=1 adsp=5 -vid metal_ca=1 poplar_inject=/poplar/lib/libpoplar-inject.dylib,backboardd,containermanagerd,PosterBoard,mediaserverd,MediaRemoteUI,com.apple.WebKit.GPU,com.apple.WebKit.WebContent'
 $env:EMBED_PAYLOAD = '0'
 python tools/mkadt.py build/poplar.adt
 python tools/mkpayload.py build/kernel.development.sweet build/poplar.adt build/payload.bin --stage build/poplar-stage9c.tar --cmdline $bootArgs
@@ -258,6 +260,9 @@ Apple's, Sony's and Qualcomm's files, and those that belong to one phone (`backu
 | `cpus=4` | All four Gold cores |
 | `rd=ufsroot0 ufsrw=1` | Root in `userdata`, writable |
 | `metal=1`, `metal_webgl=1`, `metal_align=1` | Metal device, its use by WebKit, and the surface alignment the GPU needs |
+| `metal_ca=1` | The whole screen is drawn by Metal at one start and by OpenGL at the next, in turns. Without it, always by OpenGL |
+| `-vid` | Starts the video chip. Without it the CPU decodes video |
+| `svc_off=0` | Brings back the 14 background services that are switched off |
 | `poplar_inject=LIB,NAMES` | Processes that load our fixes |
 | `sweetfb_noconsole=1` | Stop drawing kernel text once iOS shows its first frame |
 | `adsp=5` | iOS's sound to the speakers. Off by default; `1` to `4` are the earlier test steps, and `4` plays test tones |
@@ -272,12 +277,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\poplar-usbnet.ps1 -Out logs\xnu
 
 ## Roadmap
 
+The project is on hold. This is what was done, and what would come next.
+
 1. **Speaker**: ~~start the audio DSP~~, ~~stream silence~~, ~~reach the codec~~, ~~quiet test tones~~, ~~iOS's own sound through a limiter~~, ~~louder~~, ~~both speakers on every boot~~, ~~Android's volume curve~~, ~~short sounds no longer cut off~~, ~~Sony's sound tuning~~, ~~turned down when the amplifiers get hot~~, then Android's speaker protection, and headphones, earpiece and microphones.
-2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~.
-3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, ~~no re-reading of pictures that have not changed~~, ~~cheaper labels~~, ~~only the touched parts of the screen read back~~, ~~less CPU time for each picture, first part~~, then more of that, fewer full-screen passes, and CoreAnimation on Metal.
+2. **Display**: ~~iOS in the panel's own shape~~, ~~the GPU does the scaling~~, ~~pictures in step with the panel~~, ~~half the pictures for a video of 30~~.
+3. **Speed**: ~~CPU clock limited by temperature~~, ~~fewer flushes in the middle of a picture~~, ~~measure where a draw's time goes~~, ~~cheaper checks for changed surfaces~~, ~~draws kept to the part of the screen they cover~~, ~~no re-reading of pictures that have not changed~~, ~~cheaper labels~~, ~~only the touched parts of the screen read back~~, ~~less CPU time for each picture, first part~~, ~~CoreAnimation on Metal~~, ~~fewer full-screen passes~~, ~~the next picture begun while the GPU still draws the last~~, ~~video pictures read where they are~~, then the first tap after a start, fullscreen video for less GPU time, and video in a display layer of its own.
 4. **Tweaks**: ~~a loader~~, ~~ElleKit~~, ~~Sileo with the Procursus packages~~, ~~tweaks in the home screen and in apps~~.
-5. **Video chip**: ~~start its firmware~~, ~~open a session~~, ~~decode H.264~~, ~~give it to iOS~~, ~~HEVC~~, ~~make H.264~~, ~~screen recording~~, then two videos at once.
-6. **All eight cores**: an XNU with 4K pages, as an experiment.
+5. **Metal**: ~~Maps and Safari~~, ~~the whole screen~~, ~~Maps without flicker or hangs~~, then the Watch app's faces (built, not tested), and Metal for all apps.
+6. **Power**: ~~rest with the screen off~~, ~~unneeded services off~~, then cores that power down.
+7. **Video chip**: ~~start its firmware~~, ~~open a session~~, ~~decode H.264~~, ~~give it to iOS~~, ~~HEVC~~, ~~make H.264~~, ~~screen recording~~, then two videos at once.
+8. **All eight cores**: an XNU with 4K pages, as an experiment.
 
 ## Credits
 
